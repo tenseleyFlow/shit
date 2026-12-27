@@ -205,10 +205,11 @@ class VaryingOutcomesTest(unittest.TestCase):
                 self.assertIsNotNone(gate_result(case, report, {}, SHIPPED, FIXTURE)[1])
 
     def test_shipped_rules_name_what_each_configuration_did(self):
-        restored = {"outcome": "dir-mtime"}
-        self.assertIsNotNone(gate_result("ebpf-lsm/nested/hook/off/0", restored, {}, SHIPPED, None)[1])
-        self.assertIsNone(gate_result("ebpf-lsm/nested/static/off/0", restored, {}, SHIPPED, None)[1])
-        self.assertEqual(len(SHIPPED["ebpf-lsm/nested/hook/off/0"]), 2)
+        hook, static = (SHIPPED[f"ebpf-lsm/nested/{config}/off/0"] for config in ("hook", "static"))
+        self.assertEqual(hook.outcomes - static.outcomes, {"partial"})
+        self.assertLess(static.fingerprints, hook.fingerprints)
+        # With the preload library every run was restored, so any wrong one fails.
+        self.assertNotIn("ebpf-lsm/nested/preload/off/0", SHIPPED)
 
     def test_rejects_rules_that_name_no_variation_or_no_evidence(self):
         for rule in (
