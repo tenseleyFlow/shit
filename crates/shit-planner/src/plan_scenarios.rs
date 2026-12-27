@@ -2963,3 +2963,21 @@ fn projected_append_source_from_an_unrelated_inode_refuses_before_dispatch() {
         assert_eq!(s.snapshot(), post);
     }
 }
+
+#[test]
+fn dangling_symlink_parent_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.seed_file("d/f", b"x", 0o644);
+    std::os::unix::fs::symlink("d", s.p("link")).unwrap();
+    s.mv("link/f", "out");
+    let split = s.events.len();
+    s.write("newer", b"x");
+    std::fs::remove_dir(s.p("d")).unwrap();
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "path-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}

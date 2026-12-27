@@ -435,6 +435,22 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             if !applies || op.tier() != InverseTier::Files {
                 continue;
             }
+            if let InverseOp::Rename { to: path, .. }
+            | InverseOp::CreateHardlink { target: path, .. }
+            | InverseOp::CreateSymlink { path, .. }
+            | InverseOp::EnsureDir { path, .. }
+            | InverseOp::RecreatePath { path, .. }
+            | InverseOp::RestoreContent { path, .. } = op
+                && let Err(err) = state.verify_parent_links(path)
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "path-unverified",
+                    format!("{}: {err}", path.display()),
+                    None,
+                ));
+                continue;
+            }
             match op {
                 InverseOp::Unlink { path }
                     if state.stat(path).is_some_and(|stat| is_dir(&stat)) =>

@@ -82,17 +82,43 @@ impl<'a> ProjectedState<'a> {
     }
 
     fn key_with_leaf(&self, path: &Path, follow_leaf: bool) -> io::Result<PathBuf> {
+        self.resolve_key(path, follow_leaf, false)
+    }
+
+    pub(crate) fn verify_parent_links(&self, path: &Path) -> io::Result<()> {
+        // Implicit parent creation hits the symlink itself, so its target
+        // must already be a directory in the projected tree.
+        self.resolve_key(path, false, true).map(|_| ())
+    }
+
+    fn resolve_key(
+        &self,
+        path: &Path,
+        follow_leaf: bool,
+        require_directory_links: bool,
+    ) -> io::Result<PathBuf> {
         if !self.live.may_alias_paths() {
             return Ok(path.to_path_buf());
         }
         if path.is_absolute() {
-            self.resolve(path, follow_leaf, 0)
+            self.resolve(path, follow_leaf, require_directory_links, 0)
         } else {
-            self.resolve(&std::env::current_dir()?.join(path), follow_leaf, 0)
+            self.resolve(
+                &std::env::current_dir()?.join(path),
+                follow_leaf,
+                require_directory_links,
+                0,
+            )
         }
     }
 
-    fn resolve(&self, path: &Path, follow_leaf: bool, depth: u8) -> io::Result<PathBuf> {
+    fn resolve(
+        &self,
+        path: &Path,
+        follow_leaf: bool,
+        require_directory_links: bool,
+        depth: u8,
+    ) -> io::Result<PathBuf> {
         if depth >= 40 {
             return Err(io::Error::other("too many symbolic links"));
         }
@@ -114,8 +140,21 @@ impl<'a> ProjectedState<'a> {
                                 return Err(io::Error::other("unknown projected symlink target"));
                             }
                         };
-                        key.pop();
-                        key = self.resolve(&key.join(target), true, depth + 1)?;
+                        let through_link = key.parent().unwrap().join(target);
+                        let resolved =
+                            self.resolve(&through_link, true, require_directory_links, depth + 1)?;
+                        if require_directory_links
+                            && parts.peek().is_some()
+                            && !self
+                                .entry_at_key(&resolved)?
+                                .is_some_and(|entry| is_dir(&entry.stat))
+                        {
+                            return Err(io::Error::other(format!(
+                                "parent symlink {} does not resolve to a directory",
+                                key.display()
+                            )));
+                        }
+                        key = resolved;
                         self.followed_alias.set(true);
                     }
                 }
