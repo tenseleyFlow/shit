@@ -535,6 +535,16 @@ fn check_birth_requests(
     expected: &BTreeMap<PathBuf, Entry>,
     exact: bool,
 ) {
+    check_birth_requests_with_options(sim, splits, expected, exact, UndoOptions::default());
+}
+
+fn check_birth_requests_with_options(
+    sim: &Sim,
+    splits: &[usize],
+    expected: &BTreeMap<PathBuf, Entry>,
+    exact: bool,
+    mut options: UndoOptions,
+) {
     let post = sim.snapshot();
     let mut boundaries = vec![0];
     boundaries.extend_from_slice(splits);
@@ -554,26 +564,41 @@ fn check_birth_requests(
         })
         .collect();
     for dry_run in [true, false] {
+        options.dry_run = dry_run;
         let reports = run_undo_request(
             commands.clone(),
             &sim.store,
             &sim.blobs,
             &LiveStateProbe::new(),
             |_| FileExecutor::new(&sim.blobs),
-            &UndoOptions {
-                dry_run,
-                ..UndoOptions::default()
-            },
+            &options,
         );
         assert!(
             if exact {
-                reports.iter().all(crate::ExecutionReport::fully_applied)
+                if options.paths_filter.is_some() {
+                    let records: Vec<_> = reports.iter().flat_map(|r| &r.records).collect();
+                    records.iter().all(|record| {
+                        matches!(
+                            record.outcome_kind,
+                            OutcomeKind::Applied | OutcomeKind::WouldApply
+                        ) || (record.outcome_kind == OutcomeKind::Skipped
+                            && record
+                                .detail
+                                .as_deref()
+                                .is_some_and(|detail| detail.starts_with("filtered out:")))
+                    })
+                } else {
+                    reports.iter().all(crate::ExecutionReport::fully_applied)
+                }
             } else {
-                reports.iter().any(|r| !r.records.is_empty())
-                    && reports
-                        .iter()
-                        .flat_map(|r| &r.records)
-                        .all(|r| matches!(r.op, crate::InverseOp::Refuse { .. }))
+                reports
+                    .iter()
+                    .flat_map(|r| &r.records)
+                    .any(|r| matches!(r.op, crate::InverseOp::Refuse { .. }))
+                    && reports.iter().flat_map(|r| &r.records).all(|r| {
+                        matches!(r.op, crate::InverseOp::Refuse { .. })
+                            || (options.allow_partial && r.outcome_kind == OutcomeKind::Skipped)
+                    })
             },
             "{reports:#?}"
         );
@@ -741,6 +766,127 @@ fn split_rmdir_requires_the_transfer_that_used_the_directory() {
         removal,
         &LiveStateProbe::new(),
     ));
+}
+
+#[test]
+fn temporary_transfer_undo_preserves_drift_and_path_selections() {
+    for case in [
+        "single-dir",
+        "single-file",
+        "single-renamed",
+        "single-replaced",
+        "single-linked",
+        "split-dir",
+        "split-file",
+        "split-renamed",
+        "split-replaced",
+        "extra",
+        "three",
+        "intervening",
+        "filter-all",
+        "filter-dest",
+        "filter-tmp",
+    ] {
+        let mut sim = Sim::new();
+        sim.seed_dir("g", 0o755);
+        sim.seed_file("dest", b"old", 0o751);
+        let before = sim.snapshot();
+        let mut cuts = Vec::new();
+        if case == "three" {
+            sim.recorded_write("first", b"1");
+            cuts.push(sim.events.len());
+        }
+        sim.recorded_mkdir("g/tmp");
+        sim.recorded_write("g/tmp/x", b"new");
+        sim.recorded_move("g/tmp/x", "dest", RenameImage::Shim);
+        if !case.starts_with("single") {
+            cuts.push(sim.events.len());
+        }
+        if case == "intervening" {
+            sim.recorded_write("middle", b"2");
+            cuts.push(sim.events.len());
+        }
+        sim.rm_rf("g/tmp");
+        if case == "extra" {
+            sim.recorded_write("extra", b"3");
+        }
+        match case.rsplit('-').next().unwrap() {
+            "dir" => sim.seed_dir("g/tmp", 0o711),
+            "file" => sim.seed_file("g/tmp", b"drift", 0o600),
+            "renamed" | "replaced" => {
+                std::fs::rename(sim.p("g"), sim.p("moved")).unwrap();
+                if case.ends_with("replaced") {
+                    sim.seed_dir("g", 0o755);
+                }
+            }
+            "linked" => std::fs::hard_link(sim.p("dest"), sim.p("keep")).unwrap(),
+            _ => {}
+        }
+        let filter = match case {
+            "filter-all" => Some("**"),
+            "filter-dest" => Some("**/dest"),
+            "filter-tmp" => Some("**/tmp"),
+            _ => None,
+        };
+        let mut expected = sim.snapshot();
+        if case != "filter-tmp" {
+            expected.insert(PathBuf::from("dest"), before[Path::new("dest")].clone());
+        }
+        for name in ["extra", "middle", "first"] {
+            expected.remove(Path::new(name));
+        }
+        check_birth_requests_with_options(
+            &sim,
+            &cuts,
+            &expected,
+            !matches!(case, "split-dir" | "split-file" | "split-renamed"),
+            UndoOptions {
+                paths_filter: filter
+                    .and_then(|glob| crate::compile_paths_filter(&[glob.to_owned()]).unwrap()),
+                ..UndoOptions::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn split_transfer_partial_does_not_recreate_a_dependent_directory() {
+    for case in [
+        "normal",
+        "destination-drift",
+        "source-alias",
+        "missing-file-birth",
+    ] {
+        let mut sim = Sim::new();
+        sim.seed_dir("g", 0o755);
+        sim.seed_file("dest", b"original", 0o751);
+        let before = sim.snapshot();
+        sim.recorded_mkdir("g/tmp");
+        sim.recorded_write("g/tmp/x", b"replacement");
+        if case == "source-alias" {
+            std::fs::hard_link(sim.p("g/tmp/x"), sim.p("keep")).unwrap();
+        }
+        if case == "missing-file-birth" {
+            sim.events.pop();
+        }
+        sim.recorded_move("g/tmp/x", "dest", RenameImage::Shim);
+        let cut = sim.events.len();
+        sim.rm_rf("g/tmp");
+        if case == "destination-drift" {
+            sim.seed_file("outside", b"drift", 0o600);
+            std::fs::rename(sim.p("outside"), sim.p("dest")).unwrap();
+        }
+        check_birth_requests_with_options(
+            &sim,
+            &[cut],
+            &before,
+            case == "normal",
+            UndoOptions {
+                allow_partial: true,
+                ..UndoOptions::default()
+            },
+        );
+    }
 }
 
 #[test]

@@ -45,7 +45,6 @@ pub(crate) fn proves_removed_transfer_parent(
         return false;
     };
     if removal.partial
-        || !matches!(probe.checked_stat(path), Ok(None))
         || !earlier.iter().any(|row| {
             matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Rename { from, .. })
                 if from.parent() == Some(path))
@@ -60,9 +59,8 @@ pub(crate) fn proves_removed_transfer_parent(
     fold_identical_births(&mut events);
     events.sort_by_key(|row| std::cmp::Reverse((row.ts, row.id)));
     LiveBirths::resolve(&events, probe)
-        .transfers
-        .iter()
-        .any(|transfer| transfer.source_removal == Some(removal.id))
+        .removed_parents
+        .contains(&removal.id)
 }
 
 pub(crate) struct DisplacedRestore {
@@ -433,8 +431,7 @@ type MoveIndex<'a> =
     HashMap<(&'a Path, &'a Path, InodeRef), Vec<(&'a Obs, &'a Endpoint, &'a Endpoint)>>;
 
 pub(crate) struct LiveTransfer {
-    pub source_guard: EntryGuard,
-    source_removal: Option<EventId>,
+    pub source_guard: Option<EntryGuard>,
     pub to: PathBuf,
     pub to_parent: InodeRef,
     pub object: InodeRef,
@@ -447,6 +444,7 @@ pub(crate) struct LiveBirths {
     pub creates: HashMap<EventId, InodeRef>,
     pub consumed: HashSet<EventId>,
     pub transfers: Vec<LiveTransfer>,
+    removed_parents: HashSet<EventId>,
     pub replaced_births: Vec<(EventId, InodeRef, InodeRef)>,
     pub refused: HashMap<EventId, String>,
 }
@@ -691,6 +689,7 @@ impl LiveBirths {
             if !has_local_create && !births.contains_key(object) {
                 continue;
             }
+            let mut proved_removed_parent = false;
             let move_result = (|| {
                 let [(obs, src, dst)] = moves
                     .get(&(from.as_path(), to.as_path(), *object))?
@@ -706,6 +705,41 @@ impl LiveBirths {
                 if calls.contains_key(&event.id) && obs.call_id.is_none() {
                     return None;
                 }
+                let source_guard =
+                    if let Some(gone) = removed_source_parent(src, obs, event, &births, &rows)? {
+                        let other_children = rows.keys().any(|&path| {
+                            path != gone.path && path != from && path.starts_with(gone.path)
+                        });
+                        if !other_children {
+                            proved_removed_parent = true;
+                            out.removed_parents.insert(gone.removal.id);
+                            out.consumed.extend(gone.creates);
+                            out.consumed.insert(gone.removal.id);
+                        }
+                        // Staging other child inverses needs the original empty
+                        // slot. For a split transfer, protect the later occupant
+                        // and require the current grandparent to exist.
+                        let split = gone.removal.command != event.command;
+                        (other_children || split).then(|| EntryGuard {
+                            path: gone.path.to_owned(),
+                            parent: if split {
+                                probe
+                                    .checked_parent_identity(gone.path)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(gone.parent)
+                            } else {
+                                gone.parent
+                            },
+                            expected: EntryBinding::Absent,
+                        })
+                    } else {
+                        Some(EntryGuard {
+                            path: src.path.0.clone(),
+                            parent: inode(src.parent?),
+                            expected: EntryBinding::Absent,
+                        })
+                    };
                 let (birth, born) = birth_at_slot(births.get(object)?, src)?;
                 if !ordered_before(birth, obs)
                     || src.before != born.after
@@ -740,8 +774,6 @@ impl LiveBirths {
                 }
 
                 let mut restore = None;
-                let (source_guard, source_removal) =
-                    transfer_source_guard(src, birth, event, &births, &rows)?;
                 let to_parent = inode(dst.parent?);
                 let parent_born = births.get(&to_parent).is_some_and(|entries| {
                     unique(entries.iter().filter(|(mkdir, ep)| {
@@ -856,7 +888,6 @@ impl LiveBirths {
                 Some((
                     LiveTransfer {
                         source_guard,
-                        source_removal,
                         to: to.clone(),
                         to_parent,
                         object: *object,
@@ -870,9 +901,10 @@ impl LiveBirths {
             if let Some((transfer, consumed)) = move_result {
                 out.transfers.push(transfer);
                 out.consumed.extend(consumed);
-            } else if probe.stat(from).is_none()
-                && probe.stat(to).is_some()
-                && !known_original_source(events, from, *object)
+            } else if proved_removed_parent
+                || (probe.stat(from).is_none()
+                    && probe.stat(to).is_some()
+                    && !known_original_source(events, from, *object))
             {
                 out.refused.insert(event.id, format!(
                     "Cannot undo the move from {} to {}. Capture did not establish whether the source was created by the command.",
@@ -925,13 +957,22 @@ impl LiveBirths {
     }
 }
 
-fn transfer_source_guard(
+struct RemovedSourceParent<'a> {
+    path: &'a Path,
+    parent: InodeRef,
+    creates: Vec<EventId>,
+    removal: &'a CaptureEvent,
+}
+
+// A contradictory removal invalidates the transfer. With no removal
+// receipt, the still-existing parent needs the ordinary binding guard.
+fn removed_source_parent<'a>(
     source: &Endpoint,
-    file_birth: &Obs,
+    transfer: &Obs,
     rename: &CaptureEvent,
-    births: &BirthIndex<'_>,
-    rows: &Rows<'_>,
-) -> Option<(EntryGuard, Option<EventId>)> {
+    births: &BirthIndex<'a>,
+    rows: &Rows<'a>,
+) -> Option<Option<RemovedSourceParent<'a>>> {
     let path = source.path.0.as_path();
     let dir = path.parent()?;
     let dir_inode = inode(source.parent?);
@@ -945,21 +986,14 @@ fn transfer_source_guard(
             })
         ) && (rename.ts, rename.id) < (row.ts, row.id)
     });
-    if !matches!(file_birth.tier, Tier::Preload | Tier::Dyld) || removals.clone().next().is_none() {
-        return Some((
-            EntryGuard {
-                path: path.to_owned(),
-                parent: dir_inode,
-                expected: EntryBinding::Absent,
-            },
-            None,
-        ));
+    if !matches!(transfer.tier, Tier::Preload | Tier::Dyld) || removals.clone().next().is_none() {
+        return Some(None);
     }
     let (mkdir, directory) = unique(births.get(&dir_inode)?.iter().copied().filter(
         |(mkdir, directory)| {
             directory.path.0 == dir
                 && mkdir.op == Operation::Mkdir
-                && ordered_before(mkdir, file_birth)
+                && ordered_before(mkdir, transfer)
         },
     ))?;
     let create = creation_rows(rows, dir, dir_inode, Operation::Mkdir, mkdir.tier)?;
@@ -972,16 +1006,12 @@ fn transfer_source_guard(
     {
         return None;
     }
-    // The rename inverse never writes through the vanished source path.
-    // Guard the directory's empty slot in its captured grandparent.
-    Some((
-        EntryGuard {
-            path: dir.to_owned(),
-            parent: inode(directory.parent?),
-            expected: EntryBinding::Absent,
-        },
-        Some(removal.id),
-    ))
+    Some(Some(RemovedSourceParent {
+        path: &directory.path.0,
+        parent: inode(directory.parent?),
+        creates: create,
+        removal,
+    }))
 }
 
 fn departure_between<'a>(
@@ -1310,12 +1340,11 @@ fn dyld_replacements(
     }
     Some((
         LiveTransfer {
-            source_guard: EntryGuard {
+            source_guard: Some(EntryGuard {
                 path: last.2.path.0.clone(),
                 parent: inode(last.2.parent?),
                 expected: EntryBinding::Absent,
-            },
-            source_removal: None,
+            }),
             to: path.to_owned(),
             to_parent: inode(parent),
             object: last.4,

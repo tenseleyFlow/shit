@@ -105,6 +105,76 @@ pub struct UndoOptions {
     pub allow_partial: bool,
 }
 
+fn pair_temporary_parent_removals(
+    commands: &mut [(CommandRecord, Vec<CaptureEvent>)],
+    probe: &dyn StateProbe,
+) {
+    use crate::events::{CaptureEventKind, TreeOp};
+    use std::path::Path;
+
+    let touches = |row: &CaptureEvent, dir: &Path| {
+        let overlaps = |path: &Path| path.starts_with(dir) || dir.starts_with(path);
+        match &row.kind {
+            CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) => {
+                overlaps(from) || overlaps(to)
+            }
+            CaptureEventKind::TreeOp(TreeOp::Link { target, .. }) => overlaps(target),
+            CaptureEventKind::TreeOp(TreeOp::DeviceNodeMeta { path, .. }) => overlaps(path),
+            CaptureEventKind::CaptureRefused { path, .. } => overlaps(path),
+            _ => crate::plan::event_path(row).is_some_and(|path| overlaps(path)),
+        }
+    };
+
+    for index in 0..commands.len() {
+        let (newer, earlier) = commands.split_at_mut(index + 1);
+        let (command, events) = &mut newer[index];
+        if command.ended_at.is_none() {
+            continue;
+        }
+        let mut paired = Vec::new();
+        for removal in events.iter() {
+            let CaptureEventKind::TreeOp(TreeOp::Unlink {
+                path: dir,
+                kind: crate::FileKind::Directory,
+                ..
+            }) = &removal.kind
+            else {
+                continue;
+            };
+            if removal.partial
+                || removal.command != command.command
+                || events
+                    .iter()
+                    .any(|row| row.id != removal.id && touches(row, dir))
+            {
+                continue;
+            }
+            let mut next = command.command;
+            for (candidate, prior) in earlier.iter_mut() {
+                if candidate.ended_at.is_none()
+                    || candidate.command.session != next.session
+                    || candidate.command.seq.checked_add(1) != Some(next.seq)
+                {
+                    break;
+                }
+                if crate::birth::proves_removed_transfer_parent(prior, removal, probe) {
+                    // Both directory receipts are in this undo range. They
+                    // cancel at the same path even when a filter excludes
+                    // restoring the transfer's destination.
+                    prior.push(removal.clone());
+                    paired.push(removal.id);
+                    break;
+                }
+                if prior.iter().any(|row| touches(row, dir)) {
+                    break;
+                }
+                next = candidate.command;
+            }
+        }
+        events.retain(|event| !paired.contains(&event.id));
+    }
+}
+
 /// A projected request retains one plan per command so the caller can
 /// route shell-state operations to the correct session. The gate covers
 /// all of the plans together, before any of them dispatch an inverse.
@@ -118,24 +188,9 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
 ) -> Vec<ExecutionReport> {
     let mut state = ProjectedState::new(probe).with_blobs(Some(blobs));
     let mut prepared = Vec::new();
-    let mut commands = commands.into_iter().peekable();
-    while let Some((command, mut events)) = commands.next() {
-        // A command consisting of the rmdir can close the preceding
-        // transfer's temporary parent lifetime. Keep that receipt with
-        // the transfer during planning so neither plan recreates it.
-        if !options.allow_partial
-            && options.paths_filter.is_none()
-            && command.ended_at.is_some()
-            && let [removal] = events.as_slice()
-            && let Some((earlier, prior)) = commands.peek_mut()
-            && earlier.ended_at.is_some()
-            && earlier.command.session == command.command.session
-            && earlier.command.seq.checked_add(1) == Some(command.command.seq)
-            && crate::birth::proves_removed_transfer_parent(prior, removal, &state)
-            && let Some(removal) = events.pop()
-        {
-            prior.push(removal);
-        }
+    let mut commands: Vec<_> = commands.into_iter().collect();
+    pair_temporary_parent_removals(&mut commands, &state);
+    for (command, events) in commands {
         let executor = executor_for(&command);
         let plan = crate::plan::plan_for_paths(
             command,
