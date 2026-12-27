@@ -649,6 +649,38 @@ fn reused_inode_restores_the_image_before_direct_birth_or_move() {
 }
 
 #[test]
+fn duplicated_or_conflicting_births_refuse_before_unlinking() {
+    for conflict in ["duplicate", "object", "parent", "invalid", "unmatched"] {
+        let mut sim = Sim::new();
+        let before = sim.snapshot();
+        sim.recorded_write("f", b"new entry");
+        let mut other = sim.events.last().unwrap().kind.clone();
+        let CaptureEventKind::EntryEvidence(Fact::Birth { obs }) = &mut other else {
+            unreachable!();
+        };
+        let entry = obs.to.as_mut().unwrap();
+        match conflict {
+            "object" | "unmatched" => {
+                obs.begin_ns = obs.begin_ns.map(|time| time + 100);
+                obs.end_ns = obs.end_ns.map(|time| time + 100);
+                obs.serial += 1;
+                entry.after = regular(InodeRef::new(2, 10));
+            }
+            "parent" => entry.parent = Some(id(InodeRef::new(2, 10))),
+            "invalid" => entry.before = State::Unknown,
+            _ => {}
+        }
+        if conflict == "unmatched" {
+            sim.events.pop();
+        }
+        sim.emit(other);
+        sim.seed_file("outside", b"unrelated", 0o640);
+        std::fs::rename(sim.p("outside"), sim.p("f")).unwrap();
+        check_birth_request(&sim, None, &before, false);
+    }
+}
+
+#[test]
 fn dyld_replacement_chain_preserves_the_first_image() {
     for (wrong_binding, earlier_image) in [(false, false), (true, false), (false, true)] {
         let mut sim = Sim::new();

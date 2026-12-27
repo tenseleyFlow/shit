@@ -373,7 +373,9 @@ fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
 type Obs = shit_proto::entry_evidence::Observation<EvidencePath>;
 type Endpoint = shit_proto::entry_evidence::Endpoint<EvidencePath>;
 type Rows<'a> = HashMap<&'a Path, Vec<&'a CaptureEvent>>;
-type BirthIndex<'a> = HashMap<InodeRef, Vec<(&'a Obs, &'a Endpoint)>>;
+type EntryObservation<'a> = (&'a Obs, &'a Endpoint);
+type BirthIndex<'a> = HashMap<InodeRef, Vec<EntryObservation<'a>>>;
+type EntrySlot<'a> = (Option<Id>, Option<&'a std::ffi::OsStr>);
 type ImageIndex = HashMap<EventId, Option<ImageObservation>>;
 type MoveIndex<'a> =
     HashMap<(&'a Path, &'a Path, InodeRef), Vec<(&'a Obs, &'a Endpoint, &'a Endpoint)>>;
@@ -400,6 +402,9 @@ pub(crate) struct LiveBirths {
 impl LiveBirths {
     pub(crate) fn resolve(events: &[&CaptureEvent], probe: &dyn crate::StateProbe) -> Self {
         let mut births = BirthIndex::new();
+        let mut birth_paths: HashMap<&Path, Vec<EntryObservation<'_>>> = HashMap::new();
+        let mut birth_slots: HashMap<EntrySlot<'_>, Vec<EntryObservation<'_>>> = HashMap::new();
+        let mut departures: HashMap<EntrySlot<'_>, Vec<EntryObservation<'_>>> = HashMap::new();
         let mut moves = MoveIndex::new();
         let mut images = ImageIndex::new();
         let mut boundaries: HashMap<&Path, Vec<_>> = HashMap::new();
@@ -410,19 +415,12 @@ impl LiveBirths {
         for &event in events {
             match &event.kind {
                 CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => {
-                    if valid_observation(obs)
-                        && let Some(to) = &obs.to
-                        && let Some(object) = present(to.after)
-                        && to.before == State::Absent
-                        && to.parent.is_some()
-                        && obs.from.is_none()
-                        && matches!(
-                            (obs.op, object.1),
-                            (Operation::Create, FileKindWire::Regular)
-                                | (Operation::Mkdir, FileKindWire::Directory)
-                        )
-                    {
-                        births.entry(object.0).or_default().push((obs, to));
+                    if let Some(to) = &obs.to {
+                        birth_paths.entry(&to.path.0).or_default().push((obs, to));
+                        birth_slots.entry(slot(to)).or_default().push((obs, to));
+                        if let Some(object) = valid_birth(obs, to) {
+                            births.entry(object).or_default().push((obs, to));
+                        }
                     }
                 }
                 CaptureEventKind::EntryEvidence(Fact::Transfer { obs }) => {
@@ -433,10 +431,21 @@ impl LiveBirths {
                         && present(to.after) == Some(object)
                         && from.after == State::Absent
                     {
+                        departures.entry(slot(from)).or_default().push((obs, from));
                         moves
                             .entry((&from.path.0, &to.path.0, object.0))
                             .or_default()
                             .push((obs.as_ref(), from, to));
+                    }
+                }
+                CaptureEventKind::EntryEvidence(Fact::Removal { obs }) => {
+                    if valid_observation(obs)
+                        && matches!(obs.op, Operation::Unlink | Operation::Rmdir)
+                        && let Some(from) = &obs.from
+                        && from.after == State::Absent
+                        && obs.to.is_none()
+                    {
+                        departures.entry(slot(from)).or_default().push((obs, from));
                     }
                 }
                 CaptureEventKind::EntryEvidence(fact @ Fact::Boundary { path, .. }) => {
@@ -483,6 +492,41 @@ impl LiveBirths {
         }
 
         let mut out = Self::default();
+        let mut ambiguous = HashSet::new();
+        for at_slot in birth_paths.values_mut().chain(birth_slots.values_mut()) {
+            at_slot.sort_unstable_by_key(|(obs, _)| obs.begin_ns);
+            if at_slot
+                .iter()
+                .any(|(obs, to)| valid_birth(obs, to).is_none())
+                || at_slot.windows(2).any(|pair| {
+                    let (first, old) = pair[0];
+                    let (next, _) = pair[1];
+                    !ordered_before(first, next)
+                        || !departures.get(&slot(old)).is_some_and(|events| {
+                            events.iter().any(|(obs, entry)| {
+                                entry.before == old.after
+                                    && ordered_before(first, obs)
+                                    && ordered_before(obs, next)
+                            })
+                        })
+                })
+            {
+                ambiguous.extend(at_slot.iter().map(|(_, entry)| entry.path.0.as_path()));
+            }
+        }
+        for (&object, evidence) in &births {
+            for &(obs, to) in evidence {
+                if birth_at_slot(evidence, to).is_none()
+                    || creation_rows(&rows, &to.path.0, object, obs.op, obs.tier).is_none()
+                {
+                    ambiguous.insert(&to.path.0);
+                }
+            }
+        }
+        births.retain(|_, evidence| {
+            evidence.retain(|(_, to)| !ambiguous.contains(to.path.0.as_path()));
+            !evidence.is_empty()
+        });
         for (&object, evidence) in &births {
             for &(obs, to) in evidence {
                 let Some(parent) = to.parent.map(inode) else {
@@ -751,6 +795,17 @@ impl LiveBirths {
             }
         }
         out.refused.retain(|event, _| !out.consumed.contains(event));
+        for path in ambiguous {
+            for event in rows.get(path).into_iter().flatten() {
+                if matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Create { .. })) {
+                    out.consumed.remove(&event.id);
+                    out.refused.insert(event.id, format!(
+                        "Cannot undo creation of {}. Its creation records are duplicated or disagree with the recorded entry.",
+                        path.display(),
+                    ));
+                }
+            }
+        }
         out
     }
 }
@@ -989,11 +1044,32 @@ fn closed_slot(
 
 fn birth_at_slot<'a>(
     matches: &[(&'a Obs, &'a Endpoint)],
-    slot: &Endpoint,
+    entry: &Endpoint,
 ) -> Option<(&'a Obs, &'a Endpoint)> {
-    unique(matches.iter().copied().filter(|(_, candidate)| {
-        candidate.parent == slot.parent && candidate.path.0.file_name() == slot.path.0.file_name()
-    }))
+    unique(
+        matches
+            .iter()
+            .copied()
+            .filter(|(_, candidate)| slot(candidate) == slot(entry)),
+    )
+}
+
+fn slot(entry: &Endpoint) -> EntrySlot<'_> {
+    (entry.parent, entry.path.0.file_name())
+}
+
+fn valid_birth(obs: &Obs, to: &Endpoint) -> Option<InodeRef> {
+    let (object, kind) = present(to.after)?;
+    (valid_observation(obs)
+        && to.before == State::Absent
+        && to.parent.is_some()
+        && obs.from.is_none()
+        && matches!(
+            (obs.op, kind),
+            (Operation::Create, FileKindWire::Regular)
+                | (Operation::Mkdir, FileKindWire::Directory)
+        ))
+    .then_some(object)
 }
 
 fn present(state: State) -> Option<(InodeRef, FileKindWire)> {
