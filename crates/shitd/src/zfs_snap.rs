@@ -90,11 +90,18 @@ pub fn after_prune(index: &Index) {
     }
 }
 
-/// Snapshot the cwd's dataset for `command`, before it runs. `None`
-/// keeps the command on read-time pre-images; the reason is logged.
-pub fn take(command: CommandId, cwd: &Path) -> Option<shit_proto::ZfsSnapshotRef> {
+pub fn physical_watch_root(cwd: &Path, dev: u64, ino: u64) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let physical = cwd.canonicalize().ok()?;
+    let meta = physical.metadata().ok()?;
+    (physical.is_absolute() && meta.is_dir() && meta.dev() == dev && meta.ino() == ino)
+        .then_some(physical)
+}
+
+/// Snapshot the verified physical cwd before the command runs.
+pub fn take(command: CommandId, root: &Path) -> Option<shit_proto::ZfsSnapshotRef> {
     let m = manager()?;
-    match m.take(command, cwd) {
+    match m.take(command, root) {
         PreImageSource::Snapshot(t) => {
             tracing::info!(
                 %command,
@@ -277,6 +284,22 @@ mod tests {
     use shit_capture::zfs_snapshot::SnapshotId;
     use shit_planner::time::TimePoint;
 
+    #[test]
+    fn logical_watch_root_resolves_to_the_physical_directory_with_the_reported_identity() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        let meta = real.metadata().unwrap();
+        assert_eq!(
+            physical_watch_root(&alias, meta.dev(), meta.ino()),
+            Some(real.canonicalize().unwrap())
+        );
+        assert!(physical_watch_root(&alias, meta.dev(), meta.ino() + 1).is_none());
+    }
+
     fn setup(dir: &Path) -> (Index, BlobStore, Taken, CommandId) {
         let index = Index::open(dir.join("db.sqlite")).unwrap();
         let blobs = BlobStore::open(dir.join("blobs")).unwrap();
@@ -331,7 +354,7 @@ mod tests {
     #[test]
     fn small_pre_image_comes_from_the_snapshot_and_is_stored() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let (index, blobs, taken, command) = setup(dir.path());
         let snap_file = dir.path().join("w/.zfs/snapshot/s/f");
         std::fs::write(&snap_file, b"before").unwrap();
@@ -366,7 +389,7 @@ mod tests {
     #[test]
     fn large_pre_image_stays_in_the_snapshot_for_undo() {
         use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let (index, blobs, taken, command) = setup(dir.path());
         let snap_file = dir.path().join("w/.zfs/snapshot/s/big");
         let f = std::fs::File::create(&snap_file).unwrap();

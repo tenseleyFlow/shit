@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -231,9 +231,11 @@ impl Taken {
     /// `live` is not under the dataset's mountpoint.
     pub fn path_in_snapshot(&self, live: &Path) -> Option<PathBuf> {
         let rel = live.strip_prefix(&self.mountpoint).ok()?;
-        if rel
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        if rel.components().any(|c| !matches!(c, Component::Normal(_)))
+            || !matches!(
+                Path::new(&self.id.name).components().next(),
+                Some(Component::Normal(name)) if name == self.id.name.as_str()
+            )
         {
             return None;
         }
@@ -283,6 +285,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
     /// Snapshot the dataset holding `cwd` for `command`, before it runs.
     /// Also releases the oldest snapshots past the cap.
     pub fn take(&self, command: CommandId, cwd: &Path) -> PreImageSource {
+        use std::os::unix::fs::MetadataExt;
         let dataset = match self.zfs.dataset_for(cwd) {
             Ok(Some(d)) => d,
             Ok(None) => {
@@ -295,12 +298,25 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         {
             return PreImageSource::ReadTime(why.clone());
         }
-        let dev = match std::fs::metadata(&dataset.mountpoint) {
-            Ok(m) => std::os::unix::fs::MetadataExt::dev(&m),
+        let mountpoint = match dataset.mountpoint.canonicalize() {
+            Ok(path) => path,
             Err(e) => {
                 return PreImageSource::ReadTime(format!(
                     "cannot stat {}: {e}",
                     dataset.mountpoint.display()
+                ));
+            }
+        };
+        let dev = match (std::fs::metadata(&mountpoint), std::fs::metadata(cwd)) {
+            (Ok(mount), Ok(root)) if cwd.starts_with(&mountpoint) && mount.dev() == root.dev() => {
+                mount.dev()
+            }
+            _ => {
+                return PreImageSource::ReadTime(format!(
+                    "{} cannot be mapped to dataset {} at {}",
+                    cwd.display(),
+                    dataset.name,
+                    mountpoint.display()
                 ));
             }
         };
@@ -319,7 +335,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         self.denied.lock().unwrap().remove(&dataset.name);
         let taken = Taken {
             id,
-            mountpoint: dataset.mountpoint,
+            mountpoint,
             dev,
         };
         self.taken.lock().unwrap().insert(command, taken.clone());
@@ -335,7 +351,12 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         }
         let name = snapshot_name(&self.owner, command);
         let id = self.zfs.list().ok()?.into_iter().find(|s| s.name == name)?;
-        let mountpoint = self.zfs.mountpoint(&id.dataset).ok()??;
+        let mountpoint = self
+            .zfs
+            .mountpoint(&id.dataset)
+            .ok()??
+            .canonicalize()
+            .ok()?;
         let dev = std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(&mountpoint).ok()?);
         let taken = Taken {
             id,
@@ -430,6 +451,38 @@ pub struct SnapshotFile {
     pub meta: std::fs::Metadata,
 }
 
+fn open_without_symlinks(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let invalid_path =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid snapshot path");
+    let mut components = path.components().peekable();
+    if components.next() != Some(Component::RootDir) {
+        return Err(invalid_path());
+    }
+    let mut file = std::fs::File::open("/")?;
+    while let Some(Component::Normal(name)) = components.next() {
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let flags = if components.peek().is_some() {
+            flags | libc::O_DIRECTORY
+        } else {
+            flags
+        };
+        // SAFETY: file is open and name is NUL-terminated. No mode argument is
+        // needed without O_CREAT. A successful call returns a new owned fd.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if components.peek().is_none() {
+            return Ok(file);
+        }
+    }
+    Err(invalid_path())
+}
+
 /// Open the snapshot's copy of the file at `live`. When `inode` is
 /// given, the snapshot's file must be that inode: ZFS keeps object
 /// numbers in a snapshot, so a different number means `live` names a
@@ -439,7 +492,7 @@ pub fn open_in_snapshot(
     live: &Path,
     inode: Option<u64>,
 ) -> Result<SnapshotFile, SnapshotReadError> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     let path = taken
         .path_in_snapshot(live)
         .ok_or_else(|| SnapshotReadError::OffDataset(live.to_path_buf()))?;
@@ -447,11 +500,7 @@ pub fn open_in_snapshot(
         path: path.clone(),
         err,
     };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(io)?;
+    let file = open_without_symlinks(&path).map_err(io)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.file_type().is_file() {
         return Err(SnapshotReadError::NotRegular(path));
@@ -567,6 +616,11 @@ pub fn probe_source(zfs: &impl ZfsOps, cwd: &Path) -> PreImageSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    fn tempdir() -> TempDir {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
 
     /// In-memory `zfs`: one dataset mounted at `root`, snapshots kept
     /// in creation order. `deny` makes `snapshot` fail.
@@ -650,7 +704,7 @@ mod tests {
 
     #[test]
     fn owner_id_persists_in_the_state_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let a = load_owner_id(dir.path()).unwrap();
         assert!(is_owner_id(&a), "{a}");
         assert_eq!(load_owner_id(dir.path()).unwrap(), a);
@@ -658,7 +712,7 @@ mod tests {
 
     #[test]
     fn take_snapshots_a_zfs_cwd_and_maps_paths_into_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8);
         let PreImageSource::Snapshot(t) = m.take(cmd(1), dir.path()) else {
             panic!("expected a snapshot");
@@ -680,7 +734,7 @@ mod tests {
 
     #[test]
     fn off_zfs_and_denied_datasets_stay_read_time() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8);
         assert!(matches!(
             m.take(cmd(1), Path::new("/not/zfs")),
@@ -698,7 +752,7 @@ mod tests {
 
     #[test]
     fn the_cap_releases_the_oldest_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 2);
         for seq in 1..=4 {
             assert!(matches!(
@@ -718,7 +772,7 @@ mod tests {
 
     #[test]
     fn reconcile_releases_pruned_commands_and_leaves_other_owners_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let z = FakeZfs::new(dir.path());
         let other = SnapshotId {
             dataset: "pool/w".into(),
@@ -746,7 +800,7 @@ mod tests {
     #[test]
     fn snapshot_reads_check_inode_and_hash() {
         use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let taken = Taken {
             id: SnapshotId {
                 dataset: "pool/w".into(),
@@ -789,8 +843,35 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_opener_refuses_absolute_symlink_to_the_matching_live_inode() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = tempdir();
+        let taken = Taken {
+            id: SnapshotId {
+                dataset: "pool/w".into(),
+                name: "s".into(),
+            },
+            mountpoint: dir.path().to_path_buf(),
+            dev: 0,
+        };
+        let live_dir = dir.path().join("real");
+        let snap_dir = dir.path().join(".zfs/snapshot/s");
+        std::fs::create_dir(&live_dir).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        symlink(&live_dir, dir.path().join("logical")).unwrap();
+        symlink(&live_dir, snap_dir.join("logical")).unwrap();
+        let live = live_dir.join("f");
+        std::fs::write(&live, b"post-write bytes").unwrap();
+        let ino = std::fs::metadata(&live).unwrap().ino();
+        assert!(matches!(
+            open_in_snapshot(&taken, &dir.path().join("logical/f"), Some(ino)),
+            Err(SnapshotReadError::Io { .. })
+        ));
+    }
+
+    #[test]
     fn probe_reports_the_dataset_or_why_not() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir();
         let z = FakeZfs::new(dir.path());
         assert!(matches!(
             probe_source(&z, dir.path()),

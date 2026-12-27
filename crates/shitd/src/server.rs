@@ -441,13 +441,21 @@ fn handle(
             // events arrive with the helper or wrapper pid and walk
             // ancestors to find this one.
             active.insert(*pid, command);
+            let cwd = shit_proto::wire_path::decode(cwd_path);
+            // Keep capture paths and the baseline's cwd key in the same
+            // physical namespace as the dataset snapshot.
+            let physical_root = if cfg!(target_os = "freebsd") && helper_link.is_some() {
+                crate::zfs_snap::physical_watch_root(&cwd, *cwd_dev, *cwd_inode)
+            } else {
+                None
+            };
             let cmd = CommandRecord {
                 command,
                 // AU26: shell hooks ship `$BASH_COMMAND` (or the zsh
                 // / fish equivalent) so the planner's refuse-list
                 // match has the command string to operate on.
                 cmd_string: cmd_string.clone(),
-                cwd: shit_proto::wire_path::decode(cwd_path),
+                cwd: physical_root.clone().unwrap_or(cwd),
                 pid: *pid,
                 shell_kind: *shell_kind,
                 started_at: ts,
@@ -464,27 +472,23 @@ fn handle(
             // B05.10: forward cwd_path so the helper doesn't need
             // cross-pid sysctl(KERN_PROC_CWD) (blocked under cap_enter).
             if let Some(link) = helper_link {
+                // Take the snapshot only after journaling the command, so
+                // its owner survives restart until the command is pruned.
+                let zfs_snapshot = physical_root
+                    .as_deref()
+                    .and_then(|root| crate::zfs_snap::take(command, root));
                 let req = shit_proto::HelperRequest::WatchTree {
                     root_pid: *pid,
                     descendants_too: true,
                     session: command.session,
                     command_seq: command.seq,
                     shell_kind: *shell_kind,
-                    cwd_path: cwd_path.clone(),
-                    // B6: taken after put_command, so a crash right
-                    // after leaves a snapshot whose command is journaled
-                    // (released on prune) or none at all.
-                    zfs_snapshot: crate::zfs_snap::take(
-                        command,
-                        &shit_proto::wire_path::decode(cwd_path),
-                    ),
+                    cwd_path: shit_proto::wire_path::encode(&cmd.cwd),
+                    zfs_snapshot,
                 };
-                request_watch(
-                    &close_ctx.live_baseline,
-                    command,
-                    shit_proto::wire_path::decode(cwd_path),
-                    || link.send_request(&req),
-                );
+                request_watch(&close_ctx.live_baseline, command, cmd.cwd, || {
+                    link.send_request(&req)
+                });
             }
         }
         HookMessage::PostExec { seq, exit_code, .. } => {
