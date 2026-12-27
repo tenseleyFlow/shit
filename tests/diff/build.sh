@@ -18,9 +18,13 @@ case "${1:-all}" in
                 install -m 0755 "$target_dir/release/$file" "$bin/$file"
             done
         fi
-        # A copy that may be given cap_dac_read_search, for trees a command
-        # leaves unreadable to their owner. Nobody else may run it.
-        install -m 0700 "$target_dir/release/shit-tree" "$bin/shit-tree-dac"
+        # The one program that may be given cap_dac_read_search, for trees a
+        # command leaves unreadable to their owner. Nobody else may run it.
+        if [[ "$bin" -ef "$target_dir/release" ]]; then
+            chmod 0700 "$bin/shit-tree-dac"
+        else
+            install -m 0700 "$target_dir/release/shit-tree-dac" "$bin/shit-tree-dac"
+        fi
         ;;
     static) ;;
     *) echo "usage: $0 [all|native|static]" >&2; exit 2 ;;

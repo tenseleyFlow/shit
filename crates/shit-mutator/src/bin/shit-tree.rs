@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-#[path = "../tree_metadata.rs"]
-mod tree_metadata;
-
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use shit_mutator::tree::{Kind, Tree, print_json, snapshot};
 
 #[derive(Parser)]
 struct Args {
@@ -41,160 +37,6 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         commands: u64,
     },
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Kind {
-    File,
-    Directory,
-    Symlink,
-    Fifo,
-    Socket,
-    BlockDevice,
-    CharDevice,
-}
-
-type Bytes = String;
-type Attrs = BTreeMap<Bytes, Bytes>;
-type Tree = BTreeMap<Bytes, Node>;
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Node {
-    kind: Kind,
-    content: Option<String>,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    xattrs: Attrs,
-    acl: Attrs,
-    target: Option<Bytes>,
-    links: Vec<Bytes>,
-    mtime: (i64, i64),
-    rdev: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unreadable: Vec<String>,
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> Bytes {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        result.push(HEX[(byte >> 4) as usize] as char);
-        result.push(HEX[(byte & 0xf) as usize] as char);
-    }
-    result
-}
-
-fn snapshot(root: &Path) -> Result<Tree> {
-    ensure!(
-        root.symlink_metadata()?.is_dir(),
-        "root must be a directory"
-    );
-    let mut tree = Tree::new();
-    let mut inodes = BTreeMap::<(u64, u64), Vec<Bytes>>::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(path) = pending.pop() {
-        let relative = path.strip_prefix(root)?;
-        let name = if relative.as_os_str().is_empty() {
-            hex(b".")
-        } else {
-            hex(relative.as_os_str().as_bytes())
-        };
-        let meta = path
-            .symlink_metadata()
-            .with_context(|| format!("stat {}", path.display()))?;
-        let kind = meta.file_type();
-        let mut unreadable = Vec::new();
-        let (kind, content, target, rdev) = if kind.is_file() {
-            let content = capture(hash_file(&path), &path, "content", &mut unreadable)?;
-            (Kind::File, content, None, None)
-        } else if kind.is_dir() {
-            if let Some(children) = capture(path.read_dir(), &path, "children", &mut unreadable)? {
-                for child in children {
-                    pending.push(child?.path());
-                }
-            }
-            (Kind::Directory, None, None, None)
-        } else if kind.is_symlink() {
-            let target = fs::read_link(&path)?;
-            (
-                Kind::Symlink,
-                None,
-                Some(hex(target.as_os_str().as_bytes())),
-                None,
-            )
-        } else if kind.is_fifo() {
-            (Kind::Fifo, None, None, None)
-        } else if kind.is_socket() {
-            (Kind::Socket, None, None, None)
-        } else if kind.is_block_device() {
-            (Kind::BlockDevice, None, None, Some(meta.rdev()))
-        } else if kind.is_char_device() {
-            (Kind::CharDevice, None, None, Some(meta.rdev()))
-        } else {
-            anyhow::bail!("unsupported file type at {}", path.display());
-        };
-        if kind != Kind::Directory && meta.nlink() > 1 {
-            inodes
-                .entry((meta.dev(), meta.ino()))
-                .or_default()
-                .push(name.clone());
-        }
-        let (xattrs, acl) = capture(
-            tree_metadata::read(&path, kind == Kind::Directory),
-            &path,
-            "attributes",
-            &mut unreadable,
-        )?
-        .unwrap_or_default();
-        tree.insert(
-            name,
-            Node {
-                kind,
-                content,
-                mode: meta.mode() & 0o7777,
-                uid: meta.uid(),
-                gid: meta.gid(),
-                xattrs,
-                acl,
-                target,
-                links: Vec::new(),
-                mtime: (meta.mtime(), meta.mtime_nsec()),
-                rdev,
-                unreadable,
-            },
-        );
-    }
-    for mut paths in inodes.into_values().filter(|paths| paths.len() > 1) {
-        paths.sort_unstable();
-        for name in &paths {
-            tree.get_mut(name).unwrap().links.clone_from(&paths);
-        }
-    }
-    Ok(tree)
-}
-
-fn hash_file(path: &Path) -> io::Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    io::copy(&mut File::open(path)?, &mut hasher)?;
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-fn capture<T>(
-    result: io::Result<T>,
-    path: &Path,
-    field: &str,
-    unreadable: &mut Vec<String>,
-) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            unreadable.push(field.to_owned());
-            Ok(None)
-        }
-        Err(error) => Err(error).with_context(|| format!("read {field} of {}", path.display())),
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -349,12 +191,6 @@ fn read_tree(path: &Path) -> Result<Tree> {
         .with_context(|| format!("read snapshot {}", path.display()))
 }
 
-fn print_json(value: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(io::stdout().lock(), value)?;
-    println!();
-    Ok(())
-}
-
 fn main() -> Result<()> {
     match Args::parse().command {
         Command::Snapshot { root } => print_json(&snapshot(&root)?),
@@ -381,6 +217,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use shit_mutator::tree::{Node, hex};
 
     use super::*;
 

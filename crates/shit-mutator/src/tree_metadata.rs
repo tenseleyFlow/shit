@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::{Attrs, hex};
+use crate::tree::{Attrs, hex};
 
 pub(crate) fn read(path: &Path, directory: bool) -> io::Result<(Attrs, Attrs)> {
     let path = CString::new(path.as_os_str().as_bytes())?;

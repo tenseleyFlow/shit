@@ -89,10 +89,10 @@ plan=(--seed "$seed" --profile "$profile" --ops "$ops")
 shape="$("$mutator" "${plan[@]}" --shape)"
 commands="$(jq '.commands | length' <<< "$shape")"
 casefold="$(jq -r .casefold <<< "$shape")"
-tree="$tools/shit-tree"
+snapshot_tool="$tools/shit-tree"
 if [[ "$(jq -r .restricted <<< "$shape")" == true ]]; then
-    tree="$tools/shit-tree-dac"
-    [[ -x "$tree" ]] || { echo "missing $tree" >&2; exit 2; }
+    snapshot_tool="$tools/shit-tree-dac"
+    [[ -x "$snapshot_tool" ]] || { echo "missing $snapshot_tool" >&2; exit 2; }
 fi
 if [[ "$undo_last" == 1 && "$commands" == 1 ]]; then
     echo "--undo-last needs more than one command" >&2
@@ -126,7 +126,7 @@ run_case() (
         fi
         # A command may have left directories its owner cannot enter.
         [[ ! -d "$scratch" ]] || chmod -R u+rwX -- "$scratch"
-        rm -rf -- "$scratch" "$SHIT_SMOKE_TMP"
+        rm -rf -- "$scratch" "$scratch.shit-diff-root" "$SHIT_SMOKE_TMP"
         exit "$rc"
     }
     trap finish EXIT
@@ -152,10 +152,12 @@ run_case() (
     fi
     common=(--root "$scratch" "${plan[@]}")
     "$mutator" "${common[@]}" --prepare
+    # The privileged reader reads only a directory that this marker names.
+    stat -c '%d:%i' -- "$scratch" > "$scratch.shit-diff-root"
     snapshot() {
-        "$tree" snapshot "$scratch" > "$output/$1.json"
-        if [[ "$tree" == *-dac ]] && jq -e 'any(.[]; has("unreadable"))' "$output/$1.json" >/dev/null; then
-            smoke_fail "$tree needs cap_dac_read_search to compare restricted entries"
+        "$snapshot_tool" snapshot "$scratch" > "$output/$1.json"
+        if [[ "$snapshot_tool" == *-dac ]] && jq -e 'any(.[]; has("unreadable"))' "$output/$1.json" >/dev/null; then
+            smoke_fail "$snapshot_tool needs cap_dac_read_search to compare restricted entries"
         fi
     }
     snapshot before
@@ -261,7 +263,7 @@ run_case() (
         smoke_fail "undo did not return a command result (status $undo_status)"
     fi
     snapshot after
-    "$tree" classify "$output/before.json" "$output/post.json" "$output/after.json" \
+    "$tools/shit-tree" classify "$output/before.json" "$output/post.json" "$output/after.json" \
         --commands "$undone" --status "$undo_status" --undo-log "$output/undo.log" > "$output/report.json"
 )
 
