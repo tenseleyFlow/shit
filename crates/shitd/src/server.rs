@@ -353,16 +353,16 @@ fn journal_closed_entry_evidence(
 fn finalize_post_exec(
     ctx: &CloseCtx,
     command: CommandId,
-    exit_code: i32,
-    ended_at: TimePoint,
+    completion: Option<(i32, TimePoint)>,
     barrier: Result<(), crate::helper_link::UnwatchError>,
 ) {
     let index = ctx.index.as_ref();
     match &barrier {
         Ok(()) => debug!(%command, "close barrier flushed"),
-        Err(e) => warn!(%command, err = %e, "close barrier failed; finalizing anyway"),
+        Err(e) => warn!(%command, err = %e, "close barrier failed"),
     }
-    if let Some(detail) = strict_close_refusal(ctx, command, &barrier)
+    if completion.is_some()
+        && let Some(detail) = strict_close_refusal(ctx, command, &barrier)
         && let Err(je) = crate::helper_link::journal_capture_refused(index, command, None, detail)
     {
         warn!(%command, err = %je, "strict close CaptureRefused journal failed");
@@ -371,10 +371,12 @@ fn finalize_post_exec(
     // Fetch the existing row to preserve started_at.
     if let Some(mut existing) = <Index as shit_planner::PlannerStore>::command_by_id(index, command)
     {
-        existing.ended_at = Some(ended_at);
-        existing.exit_code = Some(exit_code);
-        if let Err(e) = index.put_command(&existing) {
-            warn!(err = %e, "put_command (post) failed");
+        if let Some((exit_code, ended_at)) = completion {
+            existing.ended_at = Some(ended_at);
+            existing.exit_code = Some(exit_code);
+            if let Err(e) = index.put_command(&existing) {
+                warn!(err = %e, "put_command (post) failed");
+            }
         }
         // R3 slice B — the walk's failed ingests belonged to this command.
         ctx.live_baseline
@@ -581,23 +583,24 @@ fn handle(
             }
             // DR-25: drain the active map entry now that the command is
             // closed. Tier events that arrive later no longer attribute.
-            if let Some(existing) =
+            let may_close = if let Some(existing) =
                 <Index as shit_planner::PlannerStore>::command_by_id(index, command)
             {
                 active.remove(existing.pid, command);
                 #[cfg(target_os = "macos")]
-                if let Some((checkpoints, blobs)) = &close_ctx.checkpoint {
-                    let ready = close_ctx
-                        .watch_ready
-                        .as_ref()
-                        .is_some_and(|map| map.checkpoint_was_confirmed(command));
-                    let cwd = _cwd.map(|id| shit_planner::InodeRef::new(id.dev, id.inode));
-                    if !checkpoints.finish(&existing, cwd, ready, index, blobs) {
-                        warn!(%command, "leaving command open without durable folder checkpoint evidence");
-                        close_ctx.closing.finish(command);
-                        return;
-                    }
-                }
+                let may_close = close_ctx
+                    .checkpoint
+                    .as_ref()
+                    .is_none_or(|(checkpoints, blobs)| {
+                        let ready = close_ctx
+                            .watch_ready
+                            .as_ref()
+                            .is_some_and(|map| map.checkpoint_was_confirmed(command));
+                        let cwd = _cwd.map(|id| shit_planner::InodeRef::new(id.dev, id.inode));
+                        checkpoints.finish(&existing, cwd, ready, index, blobs)
+                    });
+                #[cfg(not(target_os = "macos"))]
+                let may_close = true;
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
                 // can't observe xattr changes under cap_enter
                 // (extattr_*_fd blocked at the syscall level), so the
@@ -613,7 +616,14 @@ fn handle(
                     &close_ctx.live_baseline,
                     index,
                 );
+                may_close
+            } else {
+                true
+            };
+            if !may_close {
+                warn!(%command, "leaving command open without durable folder checkpoint evidence");
             }
+            let completion = may_close.then_some((*exit_code, ts));
             // R3 close barrier: tell the helper to stop watching and wait
             // for its UnwatchTreeFlushed marker before writing ended_at.
             // Capture responses for this command that were already on the
@@ -624,7 +634,6 @@ fn handle(
                     let pending = link.begin_unwatch_tree(command);
                     let link = Arc::clone(link);
                     let ctx = close_ctx.clone();
-                    let exit_code = *exit_code;
                     tokio::spawn(async move {
                         let barrier = match pending {
                             Ok(pending) => link
@@ -633,10 +642,10 @@ fn handle(
                                 .map(|facts| journal_closed_entry_evidence(&ctx, command, facts)),
                             Err(e) => Err(e),
                         };
-                        finalize_post_exec(&ctx, command, exit_code, ts, barrier);
+                        finalize_post_exec(&ctx, command, completion, barrier);
                     });
                 }
-                None => finalize_post_exec(close_ctx, command, *exit_code, ts, Ok(())),
+                None => finalize_post_exec(close_ctx, command, completion, Ok(())),
             }
         }
         HookMessage::PreExecEnv { seq, env_block, .. } => {
@@ -911,6 +920,77 @@ mod close_barrier_tests {
         assert_eq!(refusal_details(&index, cmd(31)).len(), 1);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn checkpoint_write_failure_flushes_helper_and_clears_readiness() {
+        use shit_planner::PlannerStore;
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let command = cmd(32);
+        let index = index_with(dir.path(), &[command]);
+        let record = index.command_by_id(command).unwrap();
+        index.put_command_with_checkpoint(&record, true).unwrap();
+        index
+            .conn_for_test()
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON events
+             WHEN new.discriminant IN ('FolderCheckpointPending', 'FolderCheckpointRefused')
+             BEGIN SELECT RAISE(ABORT, 'scratch checkpoint write failure'); END",
+            )
+            .unwrap();
+        let (link, mut peer) = HelperLink::for_test();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let link = Arc::new(link);
+        let ready = Arc::new(WatchReadyMap::new());
+        ready.mark_failed(command, "scratch checkpoint write failure".into());
+        let mut ctx = ctx_with(&index, Some(link.clone()), Some(ready.clone()), false);
+        let cfg = crate::config::Config {
+            state_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        ctx.checkpoint = Some((
+            Arc::new(crate::folder_checkpoint::Checkpoints::new(&cfg)),
+            Arc::new(shit_store::BlobStore::open(dir.path().join("blobs")).unwrap()),
+        ));
+        handle(
+            HookMessage::PostExec {
+                session: command.session,
+                seq: command.seq,
+                exit_code: 0,
+                ts_unix_nanos: 0,
+                cwd: None,
+            },
+            &index,
+            &EnvPreStash::new(),
+            &crate::shell_state_track::ShellStatePreStash::new(),
+            &shit_planner::EnvFilter::default(),
+            &ActiveCommands::new(),
+            Some(link.as_ref()),
+            &ctx,
+        );
+        let mut size = [0; 4];
+        peer.read_exact(&mut size).unwrap();
+        let mut frame = vec![0; 4 + u32::from_be_bytes(size) as usize];
+        frame[..4].copy_from_slice(&size);
+        peer.read_exact(&mut frame[4..]).unwrap();
+        assert_eq!(
+            shit_proto::decode_frame::<shit_proto::HelperRequest>(&frame).unwrap(),
+            shit_proto::HelperRequest::UnwatchTree {
+                session: command.session,
+                command_seq: command.seq
+            },
+        );
+        link.complete_unwatch(command);
+        assert_eq!(ctx.closing.wait_for_drain(Duration::from_secs(1)).await, 0);
+        assert_eq!(ready.failure_reason(command), None);
+        assert!(index.command_by_id(command).unwrap().ended_at.is_none());
+    }
+
     #[tokio::test]
     async fn strict_refuses_readiness_no_hook_observed() {
         let dir = tempfile::tempdir().unwrap();
@@ -920,7 +1000,7 @@ mod close_barrier_tests {
         map.mark_ready(cmd(10));
         let ctx = ctx_with(&index, Some(Arc::new(link)), Some(map), true);
         assert!(ctx.closing.begin(cmd(10)));
-        finalize_post_exec(&ctx, cmd(10), 0, TimePoint::new(9, 9), Ok(()));
+        finalize_post_exec(&ctx, cmd(10), Some((0, TimePoint::new(9, 9))), Ok(()));
         let rows = refusal_details(&index, cmd(10));
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].contains("readiness was not proven"), "{rows:?}");
@@ -936,7 +1016,7 @@ mod close_barrier_tests {
         map.note_wait_succeeded(cmd(11));
         let ctx = ctx_with(&index, Some(Arc::new(link)), Some(map), true);
         assert!(ctx.closing.begin(cmd(11)));
-        finalize_post_exec(&ctx, cmd(11), 0, TimePoint::new(9, 9), Ok(()));
+        finalize_post_exec(&ctx, cmd(11), Some((0, TimePoint::new(9, 9))), Ok(()));
         assert!(refusal_details(&index, cmd(11)).is_empty());
     }
 
@@ -951,7 +1031,7 @@ mod close_barrier_tests {
             .unwrap();
         let ctx = ctx_with(&index, Some(Arc::new(link)), Some(map), true);
         assert!(ctx.closing.begin(cmd(12)));
-        finalize_post_exec(&ctx, cmd(12), 0, TimePoint::new(9, 9), Ok(()));
+        finalize_post_exec(&ctx, cmd(12), Some((0, TimePoint::new(9, 9))), Ok(()));
         assert_eq!(refusal_details(&index, cmd(12)), ["attach failed"]);
     }
 
@@ -961,7 +1041,7 @@ mod close_barrier_tests {
         let index = index_with(dir.path(), &[cmd(13)]);
         let ctx = ctx_with(&index, None, None, false);
         assert!(ctx.closing.begin(cmd(13)));
-        finalize_post_exec(&ctx, cmd(13), 0, TimePoint::new(9, 9), Ok(()));
+        finalize_post_exec(&ctx, cmd(13), Some((0, TimePoint::new(9, 9))), Ok(()));
         assert!(refusal_details(&index, cmd(13)).is_empty());
     }
 
@@ -975,13 +1055,12 @@ mod close_barrier_tests {
         let frame_20 = next_ts();
         let frame_21 = next_ts();
         // 21 ended second but closes first, as when 20's barrier times out.
-        finalize_post_exec(&ctx, cmd(21), 0, frame_21, Ok(()));
+        finalize_post_exec(&ctx, cmd(21), Some((0, frame_21)), Ok(()));
         std::thread::sleep(Duration::from_millis(2));
         finalize_post_exec(
             &ctx,
             cmd(20),
-            0,
-            frame_20,
+            Some((0, frame_20)),
             Err(crate::helper_link::UnwatchError::Timeout(
                 UNWATCH_FLUSH_TIMEOUT,
             )),
@@ -1069,7 +1148,7 @@ mod close_barrier_tests {
             checkpoint: None,
         };
         assert!(ctx.closing.begin(cmd(5)));
-        finalize_post_exec(&ctx, cmd(5), 3, TimePoint::new(9, 9), Ok(()));
+        finalize_post_exec(&ctx, cmd(5), Some((3, TimePoint::new(9, 9))), Ok(()));
         assert_eq!(
             refusal_details(&index, cmd(5)),
             vec!["no capture helper was running for this command".to_string()],
@@ -1120,8 +1199,7 @@ mod close_barrier_tests {
             finalize_post_exec(
                 &ctx,
                 cmd(6),
-                0,
-                TimePoint::new(9, 9),
+                Some((0, TimePoint::new(9, 9))),
                 Err(crate::helper_link::UnwatchError::Timeout(
                     UNWATCH_FLUSH_TIMEOUT,
                 )),

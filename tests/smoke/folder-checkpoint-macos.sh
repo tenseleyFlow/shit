@@ -456,6 +456,25 @@ def assert_refused_session_close(instance):
     assert_gap("checkpoint-subdirectory", steps=2)
 
 
+reset(watched)
+for name in ("a", "b", "c"):
+    (watched / name).write_bytes(b"old")
+with daemon("session-close-order") as instance, contextlib.chdir(watched):
+    bracket(instance, 1, watched, ["/bin/rm", "a"])
+    Path("dir").mkdir()
+    Path("dir/child").write_bytes(b"old")
+    assert "checkpoint-subdirectory" in pre_hook(instance, 2).stderr
+    run("/bin/rm", "b", "dir/child")
+    run("/bin/rmdir", "dir")
+    bracket(instance, 3, watched, ["/bin/rm", "c"])
+    hook_send("session-close", "--session", instance[0])
+    wait_for(lambda: ended(instance, 2), "interrupted command did not close")
+    assert_gap("checkpoint-subdirectory", steps=2)
+    assert_gap("checkpoint-subdirectory", steps=3)
+    undo()
+    assert list(watched.iterdir()) == [watched / "c"]
+    assert Path("c").read_bytes() == b"old"
+
 for restart in (False, True):
     reset(watched)
     (watched / "a").write_bytes(b"old")
@@ -507,6 +526,56 @@ for fail_refusal in (False, True):
                 db.execute("DROP TRIGGER reject_checkpoint")
             post_hook(instance, 2)
             assert_gap("checkpoint-journal: no durable folder checkpoint evidence at close")
+
+
+def assert_gc_preserves_gap(instance, reason):
+    assert_gap(reason, steps=2)
+    cli("gc", "--size-cap", "1", "--ctl-sock", ctl)
+    assert_gap(reason)
+    assert_gap(reason, steps=2)
+    with sqlite3.connect(instance[1] / "index.sqlite") as db:
+        assert db.execute("SELECT seq FROM commands ORDER BY seq").fetchall() == [(1,), (2,)]
+        db.execute("DELETE FROM pins")
+    cli("gc", "--size-cap", "1", "--ctl-sock", ctl)
+    with sqlite3.connect(instance[1] / "index.sqlite") as db:
+        assert db.execute("SELECT seq FROM commands").fetchall() == []
+    assert not (watched / "a").exists()
+
+
+for blocked in ("unresolved", "unresolved-reopened", "refused"):
+    reset(watched)
+    (watched / "a").write_bytes(b"old a")
+    with daemon(f"checkpoint-gc-{blocked}") as instance, contextlib.chdir(watched):
+        bracket(instance, 1, watched, ["/bin/rm", "a"])
+        cli("pin", f"{instance[0]}:1", "--ctl-sock", ctl)
+        Path("a").write_bytes(b"new a")
+        if blocked == "refused":
+            Path("dir").mkdir()
+            Path("dir/child").write_bytes(b"old")
+            bracket(instance, 2, watched, ["/bin/rm", "a"])
+            reason = "checkpoint-subdirectory"
+            assert_gc_preserves_gap(instance, reason)
+        else:
+            reason = "checkpoint-journal: no durable folder checkpoint evidence at close"
+            with sqlite3.connect(instance[1] / "index.sqlite") as db:
+                db.execute("""CREATE TRIGGER reject_checkpoint BEFORE INSERT ON events
+                              WHEN new.discriminant IN ('FolderCheckpointPending', 'FolderCheckpointRefused')
+                              BEGIN SELECT RAISE(ABORT, 'scratch checkpoint write failure'); END""")
+                assert "could not record pending checkpoint" in pre_hook(instance, 2).stderr
+                run("/bin/rm", "a")
+                hook_send("post-exec", "--session", instance[0], "--seq", "2", "--exit-code", "0")
+                hook_send("session-close", "--session", instance[0])
+                wait_for(lambda: db.execute("SELECT closed_logical FROM sessions").fetchone()[0]
+                         is not None, "session did not close")
+                assert not ended(instance, 2)
+                db.execute("DROP TRIGGER reject_checkpoint")
+            show = cli("show", f"{instance[0]}:2", "--ctl-sock", ctl)
+            assert reason in show.stdout, show.stdout
+            if blocked == "unresolved":
+                assert_gc_preserves_gap(instance, reason)
+    if blocked == "unresolved-reopened":
+        with daemon("checkpoint-gc-reopen", state=instance[1], opt_in=False):
+            assert_gc_preserves_gap(instance, reason)
 
 reset(watched)
 (watched / "a").write_bytes(b"old")

@@ -1307,7 +1307,7 @@ fn handle_cmd_detail(
         Some(r) => r,
         None => return CtlResponse::CmdNotFound { id },
     };
-    let all_events = index.events_for_command(command_id);
+    let all_events = command_events_with_checkpoint_gap(index, &record);
     let events_total = all_events.len();
     let checkpoint_scope = folder_checkpoint_scope(&all_events);
 
@@ -1518,6 +1518,45 @@ fn folder_checkpoint_scope(events: &[shit_planner::events::CaptureEvent]) -> Opt
     })
 }
 
+fn command_events_with_checkpoint_gap(
+    index: &Index,
+    command: &shit_planner::CommandRecord,
+) -> Vec<shit_planner::events::CaptureEvent> {
+    use shit_planner::events::{COMMAND_CAPTURE_GAP, CaptureEvent, CaptureEventKind, EventId};
+    let gap = |detail| CaptureEvent {
+        id: EventId(0),
+        command: command.command,
+        ts: command.started_at,
+        partial: false,
+        kind: CaptureEventKind::CaptureRefused {
+            class: COMMAND_CAPTURE_GAP.into(),
+            path: command.cwd.clone(),
+            detail,
+        },
+    };
+    let mut events = match index.checked_events_for_command(command.command) {
+        Ok(events) => events,
+        Err(err) => return vec![gap(format!("cannot read command events: {err}"))],
+    };
+    if command.ended_at.is_none()
+        && !events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                CaptureEventKind::CaptureRefused { class, .. } if class == COMMAND_CAPTURE_GAP
+            )
+        })
+    {
+        match index.checkpoint_state(command.command) {
+            Ok((true, false)) => events.push(gap(
+                "checkpoint-journal: no durable folder checkpoint evidence at close".into(),
+            )),
+            Ok(_) => {}
+            Err(err) => events.push(gap(format!("cannot read command checkpoint state: {err}"))),
+        }
+    }
+    events
+}
+
 fn handle_undo(
     req: UndoRequest,
     allow_partial: bool,
@@ -1627,38 +1666,7 @@ fn handle_undo(
     };
 
     let commands = commands.into_iter().map(|cmd| {
-        use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
-        let mut events = index
-            .checked_events_for_command(cmd.command)
-            .unwrap_or_else(|err| {
-                vec![CaptureEvent {
-                    id: EventId(0),
-                    command: cmd.command,
-                    ts: crate::server::next_ts(),
-                    partial: false,
-                    kind: CaptureEventKind::CaptureRefused {
-                        class: shit_planner::COMMAND_CAPTURE_GAP.to_string(),
-                        path: cmd.cwd.clone(),
-                        detail: format!("cannot read command events: {err}"),
-                    },
-                }]
-            });
-        if cmd.ended_at.is_none() && !events.iter().any(|event| matches!(
-            &event.kind,
-            CaptureEventKind::CaptureRefused { class, .. } if class == shit_planner::COMMAND_CAPTURE_GAP
-        )) {
-            events.push(CaptureEvent {
-                id: EventId(0),
-                command: cmd.command,
-                ts: crate::server::next_ts(),
-                partial: false,
-                kind: CaptureEventKind::CaptureRefused {
-                    class: shit_planner::COMMAND_CAPTURE_GAP.to_string(),
-                    path: cmd.cwd.clone(),
-                    detail: "checkpoint-journal: no durable folder checkpoint evidence at close".into(),
-                },
-            });
-        }
+        let events = command_events_with_checkpoint_gap(index, &cmd);
         if let Some(scope) = folder_checkpoint_scope(&events) {
             detail_lines.push(scope);
         }
