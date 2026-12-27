@@ -52,23 +52,27 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.runner-preflight.outputs.tiers) }}
     runs-on: ${{ fromJSON(matrix.runner) }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       SHIT_DIFF_BIN_DIR: ${{ github.workspace }}/target/diff-bin
 
     steps:
-      - name: Check for stale helper capabilities
+      - name: Check for stale capabilities
         run: |
-          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
-          if [[ -f "$helper" ]]; then
-            caps=$(getcap "$helper")
+          stale=0
+          for file in "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"; do
+            [[ -f "$file" ]] || continue
+            caps=$(getcap "$file")
             if [[ -n "$caps" ]]; then
-              sudo setcap -r "$helper"
-              caps=$(getcap "$helper")
+              sudo setcap -r "$file"
+              caps=$(getcap "$file")
               test -z "$caps"
-              echo '::error::Cleared stale capabilities from the previous scoreboard run'
-              exit 1
+              stale=1
             fi
+          done
+          if [[ "$stale" == 1 ]]; then
+            echo '::error::Cleared stale capabilities from the previous scoreboard run'
+            exit 1
           fi
       - uses: actions/checkout@v4
       - name: Test scoreboard gate
@@ -81,7 +85,7 @@ jobs:
       - name: Install musl and runner tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools libcap2-bin jq binutils
+          sudo apt-get install -y --no-install-recommends musl-tools libcap2-bin jq binutils e2fsprogs
 
       - name: Check chown fixture prerequisite
         run: |
@@ -98,12 +102,13 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: tests/diff/build.sh
 
-      - name: Verify known failures reference open issues
+      - name: Verify known failures and accepted changes reference open issues
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          jq -e 'all(keys[]; test("^[1-9][0-9]*$"))' tests/diff/known-failures.json
-          for issue in $(jq -r 'keys[]' tests/diff/known-failures.json); do
+          files=(tests/diff/known-failures.json tests/diff/accepted-changes.json)
+          jq -es 'all(.[] | keys[]; test("^[1-9][0-9]*$"))' "${files[@]}"
+          for issue in $(jq -r 'keys[]' "${files[@]}" | sort -un); do
             state=$(gh api "repos/$GITHUB_REPOSITORY/issues/$issue" --jq 'select(.pull_request == null) | .state')
             test "$state" = open || { echo "Known failure issue #$issue is not open"; exit 1; }
           done
@@ -115,10 +120,14 @@ jobs:
         run: |
           set -euo pipefail
           helper="$SHIT_DIFF_BIN_DIR/shit-helper"
+          # Reads what a command left unreadable to its owner.
+          snapshot="$SHIT_DIFF_BIN_DIR/shit-tree-dac"
           clear_caps() {
-            caps=$(getcap "$helper") || return 1
-            if [[ -n "$caps" ]]; then sudo setcap -r "$helper" || return 1; fi
-            caps=$(getcap "$helper") && [[ -z "$caps" ]]
+            for file in "$helper" "$snapshot"; do
+              caps=$(getcap "$file") || return 1
+              if [[ -n "$caps" ]]; then sudo setcap -r "$file" || return 1; fi
+              caps=$(getcap "$file") && [[ -z "$caps" ]] || return 1
+            done
           }
           trap 'status=$?; clear_caps || status=1; exit "$status"' EXIT
           trap 'exit 130' INT
@@ -126,19 +135,21 @@ jobs:
           mkdir -p diff-evidence
           uname -a | tee diff-evidence/kernel.txt
           sudo setcap "$HELPER_CAPS+ep" "$helper"
+          sudo setcap cap_dac_read_search+ep "$snapshot"
           SHIT_HELPER_BIN="$helper" "$SHIT_DIFF_BIN_DIR/shit" doctor --json | tee diff-evidence/doctor.json
-          tests/diff/scoreboard.sh --tier "$SHIT_FORCE_TIER" --output diff-evidence/scoreboard
+          tests/diff/casefold.sh "$RUNNER_TEMP" \
+            tests/diff/scoreboard.sh --tier "$SHIT_FORCE_TIER" --output diff-evidence/scoreboard
 
-      - name: Clear helper capabilities
+      - name: Clear capabilities
         if: always()
         run: |
-          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
-          if [[ -f "$helper" ]]; then
-            caps=$(getcap "$helper")
-            if [[ -n "$caps" ]]; then sudo setcap -r "$helper"; fi
-            caps=$(getcap "$helper")
+          for file in "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"; do
+            [[ -f "$file" ]] || continue
+            caps=$(getcap "$file")
+            if [[ -n "$caps" ]]; then sudo setcap -r "$file"; fi
+            caps=$(getcap "$file")
             test -z "$caps"
-          fi
+          done
 
       - name: Publish scoreboard
         if: always()
