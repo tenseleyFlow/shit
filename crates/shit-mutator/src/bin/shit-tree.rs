@@ -423,19 +423,38 @@ mod tests {
     fn snapshots_bytes_and_link_topology() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let unusual = root.join(OsStr::from_bytes(b"\xff"));
+        let raw_name = OsStr::from_bytes(b"\xff");
+        let name = match fs::write(root.join(raw_name), b"bytes") {
+            Ok(()) => raw_name,
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                let name = OsStr::new("target");
+                fs::write(root.join(name), b"bytes")?;
+                name
+            }
+            Err(error) => return Err(error.into()),
+        };
         let link = root.join("link");
-        fs::write(&unusual, b"bytes")?;
-        fs::hard_link(&unusual, &link)?;
-        std::os::unix::fs::symlink(OsStr::from_bytes(b"\xff"), root.join("symlink"))?;
+        fs::hard_link(root.join(name), &link)?;
+        std::os::unix::fs::symlink(name, root.join("symlink"))?;
+
+        let source_key = hex(name.as_bytes());
+        let link_key = hex(b"link");
+        let group = [link_key.clone(), source_key.clone()];
+        let content = Some(blake3::hash(b"bytes").to_hex().to_string());
         let tree = snapshot(root)?;
-        assert_eq!(tree[&hex(b"\xff")].links, [hex(b"link"), hex(b"\xff")]);
-        assert_eq!(tree[&hex(b"symlink")].target, Some(hex(b"\xff")));
+        assert_eq!(tree[&source_key].links, group);
+        assert_eq!(tree[&link_key].links, group);
+        assert_eq!(tree[&source_key].content, content);
+        assert_eq!(tree[&link_key].content, content);
+        assert_eq!(tree[&hex(b"symlink")].target.as_ref(), Some(&source_key));
+
         fs::remove_file(&link)?;
         fs::write(&link, b"bytes")?;
         let after = snapshot(root)?;
-        assert!(after[&hex(b"\xff")].links.is_empty());
-        assert_eq!(tree[&hex(b"link")].content, after[&hex(b"link")].content);
+        assert!(after[&source_key].links.is_empty());
+        assert!(after[&link_key].links.is_empty());
+        assert_eq!(after[&source_key].content, content);
+        assert_eq!(after[&link_key].content, content);
         Ok(())
     }
 
