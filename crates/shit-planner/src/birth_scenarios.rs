@@ -1008,6 +1008,8 @@ fn cargo_relinks_a_build_output_before_the_staged_install() {
         sim.recorded_move("bin/stage/program", "bin/program", RenameImage::Shim);
         sim.rm_rf("bin/stage");
         check_birth_request(&sim, None, &before, true);
+        // The unlink captured the old bytes and link count, but no name for
+        // the surviving inode. Trunk restores the output as a separate file.
         assert_eq!(Sim::inode_of(&survivor), old);
         assert_eq!(std::fs::read(survivor).unwrap(), b"built v1");
     }

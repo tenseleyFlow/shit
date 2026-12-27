@@ -1553,7 +1553,7 @@ fn consecutive_replacements(
             earlier_sources.push((src.path.0.clone(), source_parent));
         }
     }
-    for &(src, object, birth, obs) in &source_lifetimes {
+    for &(src, object, _, obs) in &source_lifetimes {
         let mut twin = None;
         for &row in rows.get(src.path.0.as_path())? {
             if consumed.contains(&row.id) {
