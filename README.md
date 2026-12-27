@@ -253,11 +253,13 @@ of a result that `known-failures.json` does not list. `tests/diff/stability.py
 RESULTS...` computes the estimate: the runs whose result was seen in no other
 run, as a share of all runs of the case. The cases it moves are named in
 `UNSTABLE` in `scoreboard.py`. The full set (`--suite all`) and the comparison of
-two builds still run them.
+two builds (`--suite compare`, the sequences and all moved cases) still run them.
 
 | Moved case, all eBPF | Runs | Results | Seen once | Estimate |
 | --- | ---: | ---: | ---: | ---: |
-| `pip-shape/hook/off/0` | 31 | 6 | 3 | 9.7% |
+| `mixed/hook/off/19` | 10 | 2 | 1 | 10.0% |
+| `mixed/static/off/19` | 10 | 4 | 3 | 30.0% |
+| `pip-shape/hook/off/0` | 191 | 11 | 6 | 3.1% |
 | `dir-churn/hook/off/19` | 31 | 9 | 5 | 16.1% |
 | `repeat-path/hook/off/19` | 31 | 5 | 3 | 9.7% |
 | `uncaptured-step/hook/off/19` | 31 | 14 | 9 | 29.0% |
