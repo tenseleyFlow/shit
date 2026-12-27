@@ -148,18 +148,25 @@ def in_ci_shape(case):
     return case.config == "hook" or (case.config == "preload" and case.profile == "uncaptured-step")
 
 
-def in_ci(case):
-    return in_ci_shape(case) and case.id not in UNSTABLE
-
-
 SUITES = {
     "operations": operation_cases,
     "review": lambda tier: [c for c in sequence_cases(tier) if c.profile in REVIEW_SEQUENCES],
     "sequences": sequence_cases,
-    "ci": lambda tier: [c for c in SUITES["all"](tier) if in_ci(c)],
-    "compare": lambda tier: [c for c in operation_cases(tier) if c.id in UNSTABLE] + sequence_cases(tier),
+    "ci": lambda tier: suite_cases("ci", tier, UNSTABLE),
+    "compare": lambda tier: suite_cases("compare", tier, UNSTABLE),
     "all": lambda tier: operation_cases(tier) + sequence_cases(tier),
 }
+
+
+def suite_cases(suite, tier, unstable):
+    """The suite as these unstable cases make it. Only two depend on them."""
+    if suite == "ci":
+        return [c for c in SUITES["all"](tier) if in_ci_shape(c) and c.id not in unstable]
+    if suite == "compare":
+        return [c for c in operation_cases(tier) if c.id in unstable] + sequence_cases(tier)
+    return SUITES[suite](tier)
+
+
 CASE_IDS = frozenset(case.id for tier in TIERS for case in SUITES["all"](tier))
 COMPARISONS = ("before_to_after", "post_to_after")
 NODE_KEYS = {"type": "kind", "link-group": "links"}

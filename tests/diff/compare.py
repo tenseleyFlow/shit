@@ -11,7 +11,7 @@
 What the base does is known from its runs in this comparison, of any stage, and
 from two files of the base commit: --base-catalog, its known-failures.json, and
 --base-runs, its trunk-runs.json. Never pass those of the head: a change
-could then list its own results. The head fails at once with
+could then list its own results or take a case out of a suite. The head fails at once with
   - a class of wrong result (silent, partly applied, or failed without a change)
     that neither shows for the case,
   - a wrong result with an unknown fingerprint in a closed case: one with 100
@@ -54,7 +54,7 @@ import sys
 
 from scoreboard import (
     CASE_IDS, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, VaryingResult, are_fingerprints, build_identity,
-    load_known, load_runs, one_line, unstable_cases, wrong_kind,
+    load_known, load_runs, one_line, suite_cases, unstable_cases, wrong_kind,
 )
 
 
@@ -703,13 +703,13 @@ def check_first(directories, tier, bin_dirs):
 
 
 def select(args, tier, record):
-    """The cases that the options ask for."""
+    """The cases that the options ask for. The counts of the base decide which
+    ones a suite has, so that a change cannot take a case out of it."""
     suite = args.suite or "compare"
-    chosen, unstable = set(SUITES[suite](tier)), unstable_cases(record.runs)
+    chosen = suite_cases(suite, tier, unstable_cases(record.runs)) if args.base_runs else SUITES[suite](tier)
     return [
-        case for case in SUITES["all"](tier)
-        if (case in chosen or (suite == "compare" and case.id in unstable))
-        and (not args.config or case.config in args.config)
+        case for case in chosen
+        if (not args.config or case.config in args.config)
         and (not args.profile or case.profile in args.profile)
     ]
 

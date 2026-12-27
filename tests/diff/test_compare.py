@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 import compare
+import scoreboard
 from compare import CaseResult, Record, blob_id, damaged_entries, fisher, load_allowed, load_read, report
 from scoreboard import HERE, VaryingResult, digest
 
@@ -636,9 +637,27 @@ class GateTest(unittest.TestCase):
                 self.assertIn(f"{file} is not the", result.stderr)
         # A file that cannot be used is no verdict either.
         self.assertEqual(self.run_gate(base, head, "--base-runs", own).returncode, 2)
-        # A base commit from before the files exist.
+        # A base commit from before the files existed.
         (self.tmp / "base-blobs/trunk-runs.json").unlink()
         self.assertIn("cannot read trunk-runs.json", self.run_gate(base, head).stderr)
+
+    def test_the_base_counts_decide_which_cases_a_suite_has(self):
+        """New counts of the change put the case over 2%, out of the CI set."""
+        moved = "ebpf-lsm/carried-move/hook/off/0"
+        self.files["trunk-runs.json"].write_text(json.dumps({moved: {"runs": 79, "once": 0}}))
+        (self.tmp / "base-blobs/trunk-runs.json").write_text(blob_id(self.files["trunk-runs.json"]) + "\n")
+        base = self.batch("base", rows("exact", 10, moved), BASE_COMMIT)
+        head = self.batch("head", mix({**SILENT, "case": moved}, 1), HEAD_COMMIT)
+        argv = [
+            "compare.py", base, head, "--gate", "--base-commit", BASE_COMMIT, "--head-commit", HEAD_COMMIT,
+            "--base-catalog", self.files["known-failures.json"], "--base-runs", self.files["trunk-runs.json"],
+            "--suite", "ci", "--config", "hook", "--profile", "carried-move",
+        ]
+        path = {"PATH": f"{self.tmp}:{os.environ['PATH']}"}
+        with mock.patch.object(scoreboard, "UNSTABLE", frozenset({moved})), mock.patch.dict(os.environ, path), \
+                mock.patch.object(sys, "argv", list(map(str, argv))), contextlib.redirect_stdout(io.StringIO()):
+            self.assertNotIn(moved, {case.id for case in scoreboard.SUITES["ci"]("ebpf-lsm")})
+            self.assertEqual(compare.main(), 1)
 
     def test_does_not_run_without_the_files_of_the_base(self):
         base = self.batch("base", rows("exact", 10), BASE_COMMIT)

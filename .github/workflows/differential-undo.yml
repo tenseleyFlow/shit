@@ -73,6 +73,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test scoreboard gate
         run: python3 -m unittest discover -s tests/diff
+      - name: Report cases removed from the CI set
+        env:
+          TIER: ${{ matrix.tier }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # A pull request runs on its merge with the current base, the first
+          # parent. The checkout is shallow, but the commit still names it.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(git cat-file commit HEAD | awk '$1 == "parent" { print $2; exit }')
+          else
+            base=$BEFORE
+          fi
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            echo "CI set, $TIER: no base commit to compare with." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          checkout=$(mktemp -d "$RUNNER_TEMP/ci-base.XXXXXX")
+          git fetch --quiet --depth 1 origin "$base"
+          git archive "$base" tests/diff | tar -x -C "$checkout"
+          python3 tests/diff/ci_changes.py --tier "$TIER" "$checkout" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.88
       - name: Install Rust musl target
         run: rustup target add x86_64-unknown-linux-musl

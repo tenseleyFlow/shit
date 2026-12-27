@@ -234,7 +234,9 @@ What the base does is known from its runs in the comparison, of any stage, and
 from its catalog and the counts of its saved runs. Both files have to come from
 the base commit, so that a change cannot list its own results. `--gate` does not
 run without them, checks them against the base commit on GitHub, and prints their
-git blob ids. The base has to be a commit that has both files.
+git blob ids. The base has to be a commit that has both files. The counts also
+decide which cases `--suite ci` and `--suite compare` have, so that a change
+cannot take a case out of a gated suite.
 
 The head fails at once with
 
@@ -298,6 +300,10 @@ run, as a share of all runs of the case. `--write trunk-runs.json` saves the
 counts of every gated case, given all saved results of one trunk build. The full
 set (`--suite all`) and the comparison of two builds (`--suite compare`, the
 sequences and all unstable cases) still run the unstable ones.
+
+New counts can move a case out of the CI set. The job summary of each tier lists
+every case that the base commit's set has and the new one has not
+(`tests/diff/ci_changes.py`). A removal does not fail the job.
 
 | Case left out of the CI set, all eBPF | Runs | Results | Seen once | Estimate |
 | --- | ---: | ---: | ---: | ---: |
