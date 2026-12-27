@@ -37,6 +37,9 @@ enum Command {
         status: u8,
         #[arg(long)]
         undo_log: PathBuf,
+        /// Number of commands the undo was asked to cover.
+        #[arg(long, default_value_t = 1)]
+        commands: u64,
     },
 }
 
@@ -285,7 +288,7 @@ fn classify<'a>(
     }
 }
 
-fn undo_refused(status: u8, log: &str) -> Result<bool> {
+fn undo_refused(status: u8, log: &str, commands: u64) -> Result<bool> {
     let summary = log
         .lines()
         .find_map(|line| line.strip_prefix("undo report: "))
@@ -301,7 +304,11 @@ fn undo_refused(status: u8, log: &str) -> Result<bool> {
             .parse()
             .context("invalid undo report count value")
     };
-    ensure!(count("commands")? == 1, "expected one undo command");
+    let reported = count("commands")?;
+    ensure!(
+        reported == commands,
+        "expected {commands} undo command(s), not {reported}"
+    );
     let applied = count("applied")?;
     count("skipped")?;
     let refused = count("refused")?;
@@ -358,12 +365,13 @@ fn main() -> Result<()> {
             after,
             status,
             undo_log,
+            commands,
         } => print_json(&classify(
             &read_tree(&before)?,
             &read_tree(&post)?,
             &read_tree(&after)?,
             status,
-            undo_refused(status, &fs::read_to_string(undo_log)?)?,
+            undo_refused(status, &fs::read_to_string(undo_log)?, commands)?,
         )),
     }
 }
@@ -482,12 +490,18 @@ mod tests {
     #[test]
     fn requires_a_valid_undo_report_and_a_reason() -> Result<()> {
         let header = "undo report: commands=1 applied=0 skipped=0 refused=0 failed=0 conflicts=1 dry_run=false";
-        assert!(undo_refused(2, "error: unrecognized option --yes").is_err());
-        assert!(undo_refused(1, header).is_err());
+        assert!(undo_refused(2, "error: unrecognized option --yes", 1).is_err());
+        assert!(undo_refused(1, header, 1).is_err());
         assert!(undo_refused(
             1,
-            &format!("{header}\n  conflict (ConflictMissing): path is missing\n")
+            &format!("{header}\n  conflict (ConflictMissing): path is missing\n"),
+            1,
         )?);
+        let applied = header
+            .replace("commands=1", "commands=3")
+            .replace("conflicts=1", "conflicts=0");
+        assert!(!undo_refused(0, &applied, 3)?);
+        assert!(undo_refused(0, &applied, 1).is_err());
         Ok(())
     }
 
