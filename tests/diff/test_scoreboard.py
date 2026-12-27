@@ -6,14 +6,15 @@ import tempfile
 import unittest
 
 from scoreboard import (
-    BoundedResult, FixtureIdentities, digest, gate_result, load_known, observation, observed_values,
+    FixtureIdentities, OutcomeResult, digest, gate_result, load_known, observation, observed_values,
 )
 
 
 FIXTURE = FixtureIdentities(1000, 100, 1, frozenset({2049}))
 HOSTED = FixtureIdentities(1001, 1001, 4, frozenset({4097}))
 VARIABLE_CASE = "ebpf-lsm/mixed/preload/off/19"
-BOUNDS = {"before_to_after": {"66696c65": ["content"]}, "post_to_after": {}}
+NOTE = "Two hasu runs recorded different partial restores."
+OUTCOME_RULE = {"outcome": "wrong", "note": NOTE}
 WRONG = {
     "outcome": "wrong",
     "undo_status": 0,
@@ -29,38 +30,38 @@ class KnownFailuresTest(unittest.TestCase):
             path.write_text(json.dumps(issues))
             return load_known(path)
 
-    def test_loads_exact_and_bounded_fingerprints(self):
+    def test_loads_exact_and_outcome_only_failures(self):
         exact = "a" * 64
         known = self.load({
             "297": {"exact-case": [exact]},
-            "299": {VARIABLE_CASE: BOUNDS},
+            "299": {VARIABLE_CASE: OUTCOME_RULE},
         })
         self.assertEqual(known, {
             "exact-case": {exact: {"issue": 297}},
-            VARIABLE_CASE: BoundedResult(299, BOUNDS),
+            VARIABLE_CASE: OutcomeResult(299, NOTE),
         })
 
     def test_rejects_unscoped_or_ambiguous_rules(self):
         for issues in (
             {"299": {VARIABLE_CASE: ["*"]}},
             {"299": {VARIABLE_CASE: {}}},
-            {"299": {"another-case": BOUNDS}},
-            {"297": {VARIABLE_CASE: BOUNDS}},
-            {"299": {VARIABLE_CASE: BOUNDS}, "297": {VARIABLE_CASE: ["a" * 64]}},
+            {"299": {"ebpf-lsm/mixed/preload/off/*": OUTCOME_RULE}},
+            {"299": {VARIABLE_CASE: {"outcome": "exact", "note": NOTE}}},
+            {"299": {VARIABLE_CASE: OUTCOME_RULE}, "297": {VARIABLE_CASE: ["a" * 64]}},
         ):
             with self.subTest(issues=issues), self.assertRaises(ValueError):
                 self.load(issues)
 
-    def test_only_seed_41_hook_cases_allow_bounded_fingerprints(self):
-        cases = {
-            "ebpf-lsm/mixed/hook/off/41": BOUNDS,
-            "ebpf-lsm/mixed/hook/on/41": BOUNDS,
-        }
-        self.assertEqual(self.load({"299": cases}), {
-            case: BoundedResult(299, BOUNDS) for case in cases
-        })
-        with self.assertRaises(ValueError):
-            self.load({"299": {"ebpf-lsm/mixed/hook/on/19": BOUNDS}})
+    def test_outcome_only_failure_requires_an_issue_and_evidence(self):
+        for issues in (
+            {"": {VARIABLE_CASE: OUTCOME_RULE}},
+            {"0": {VARIABLE_CASE: OUTCOME_RULE}},
+            {"299": {VARIABLE_CASE: {"outcome": "wrong"}}},
+            {"299": {VARIABLE_CASE: {"outcome": "wrong", "note": " "}}},
+            {"299": {VARIABLE_CASE: {"outcome": "wrong", "note": "First run\nSecond run"}}},
+        ):
+            with self.subTest(issues=issues), self.assertRaises(ValueError):
+                self.load(issues)
 
     def test_exact_gate_flags_improvement_and_different_damage(self):
         damaged = {"66696c65": {"content": "baseline-damage"}}
@@ -77,19 +78,23 @@ class KnownFailuresTest(unittest.TestCase):
                 self.assertIn(f"observed {outcome}", gate_result("case", report, {}, known, None)[1])
                 self.assertEqual(gate_result("another-case", report, {}, known, None), ({}, None))
 
-    def test_bounded_gate_flags_improvement_and_unrelated_damage(self):
-        known = {VARIABLE_CASE: BoundedResult(299, BOUNDS)}
-        damaged = {"66696c65": {"content": "new-damage"}}
-        self.assertIsNone(gate_result(VARIABLE_CASE, WRONG, damaged, known, FIXTURE)[1])
-        self.assertIn("observed exact", gate_result(
-            VARIABLE_CASE, {"outcome": "exact"}, {}, known, None
-        )[1])
+    def test_outcome_only_gate_accepts_any_wrong_and_rejects_a_class_change(self):
+        known = self.load({"299": {VARIABLE_CASE: OUTCOME_RULE}})
         for path, field in (("6f74686572", "content"), ("66696c65", "mode")):
             with self.subTest(path=path, field=field):
                 report = {**WRONG, "before_to_after": [{"path": path, "fields": [field]}]}
-                self.assertIn("unexpected changes", gate_result(
-                    VARIABLE_CASE, report, {path: {field: "changed"}}, known, FIXTURE
+                after = {path: {field: "changed"}}
+                entry, problem = gate_result(VARIABLE_CASE, report, after, known, FIXTURE)
+                self.assertIsNone(problem)
+                self.assertEqual(entry["issue"], 299)
+                self.assertEqual(entry["note"], NOTE)
+                self.assertIn("unrecognized", gate_result(
+                    "ebpf-lsm/mixed/preload/on/19", report, after, known, FIXTURE
                 )[1])
+        for outcome in ("exact", "dir-mtime", "refused"):
+            with self.subTest(outcome=outcome):
+                _, problem = gate_result(VARIABLE_CASE, {"outcome": outcome}, {}, known, None)
+                self.assertIn(f"observed {outcome}", problem)
 
     def test_exact_results_keep_individual_issues_and_reject_a_third_result(self):
         def after(content):

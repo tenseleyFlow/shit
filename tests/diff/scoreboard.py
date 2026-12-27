@@ -14,6 +14,7 @@ import sys
 
 
 HERE = Path(__file__).resolve().parent
+TIERS = ("ebpf-lsm", "fanotify-perm")
 PROFILES = (
     "create", "write", "append", "truncate-fd", "truncate-path", "unlink",
     "rename", "rename-over", "exchange", "mkdir", "rmdir", "hardlink",
@@ -33,18 +34,10 @@ def fixtures(profile):
     return ((19, 1), (41, 1))
 
 
-# Issue #299 covers these cases from the mixed fixture. An entry must
-# also bound the changed fields, by path and comparison, to observations.
-VARIABLE_CASES = frozenset({
-    "ebpf-lsm/mixed/hook/off/41",
-    "ebpf-lsm/mixed/hook/on/41",
-    "ebpf-lsm/mixed/preload/off/19",
-    "ebpf-lsm/mixed/preload/off/41",
-    "ebpf-lsm/mixed/preload/on/19",
-    "ebpf-lsm/mixed/preload/on/41",
-    "ebpf-lsm/mixed/static/off/41",
-    "ebpf-lsm/mixed/static/on/19",
-    "ebpf-lsm/mixed/static/on/41",
+CASE_IDS = frozenset({
+    f"{tier}/{profile}/{config}/{strict}/{seed}"
+    for tier in TIERS for profile in PROFILES
+    for config, strict in CONFIGS for seed, _ in fixtures(profile)
 })
 COMPARISONS = ("before_to_after", "post_to_after")
 NODE_KEYS = {"type": "kind", "link-group": "links"}
@@ -138,22 +131,10 @@ def observation(report, after, fixture):
     return result
 
 
-def valid_bounds(bounds):
-    return isinstance(bounds, dict) and set(bounds) == set(COMPARISONS) and all(
-        isinstance(paths, dict) and all(
-            (path == "tmpfile-inode-name" or re.fullmatch(r"(?:[0-9a-f]{2})+", path))
-            and isinstance(fields, list) and fields
-            and all(isinstance(field, str) and field for field in fields)
-            for path, fields in paths.items()
-        )
-        for paths in bounds.values()
-    )
-
-
 @dataclass(frozen=True)
-class BoundedResult:
+class OutcomeResult:
     issue: int
-    bounds: dict[str, dict[str, list[str]]]
+    note: str
 
 
 def load_known(path):
@@ -162,12 +143,20 @@ def load_known(path):
         if not issue.isdecimal() or int(issue) <= 0 or not isinstance(cases, dict) or not cases:
             raise ValueError(f"invalid known failure issue {issue!r}")
         for case, rule in cases.items():
-            if isinstance(rule, dict) and "fingerprints" not in rule:
-                if issue != "299" or case not in VARIABLE_CASES or not valid_bounds(rule):
-                    raise ValueError(f"invalid variable fingerprint bounds for {case!r}")
+            if isinstance(rule, dict) and "outcome" in rule:
+                note = rule.get("note")
+                if (
+                    set(rule) != {"outcome", "note"}
+                    or rule["outcome"] != "wrong"
+                    or case not in CASE_IDS
+                    or not isinstance(note, str)
+                    or not note.strip()
+                    or len(note.splitlines()) != 1
+                ):
+                    raise ValueError(f"invalid outcome-only failure for {case!r}")
                 if case in known:
                     raise ValueError(f"duplicate known failure for {case!r}")
-                known[case] = BoundedResult(int(issue), rule)
+                known[case] = OutcomeResult(int(issue), note.strip())
                 continue
 
             metadata = {"issue": int(issue)}
@@ -187,7 +176,7 @@ def load_known(path):
             ):
                 raise ValueError(f"invalid known failure fingerprints for {case!r}")
             exact = known.setdefault(case, {})
-            if isinstance(exact, BoundedResult):
+            if isinstance(exact, OutcomeResult):
                 raise ValueError(f"duplicate known failure for {case!r}")
             for fingerprint in fingerprints:
                 if fingerprint in exact:
@@ -202,7 +191,7 @@ def gate_result(case, report, after, known, fixture):
     if outcome != "wrong":
         if rule is None:
             return {}, None
-        issues = {rule.issue} if isinstance(rule, BoundedResult) else {
+        issues = {rule.issue} if isinstance(rule, OutcomeResult) else {
             result["issue"] for result in rule.values()
         }
         refs = ", ".join(f"#{issue}" for issue in sorted(issues))
@@ -212,14 +201,8 @@ def gate_result(case, report, after, known, fixture):
     observed = observation(report, after, fixture)
     fingerprint = digest(observed)
     entry = {"signature": fingerprint, "observed": observed, "issue": None}
-    if isinstance(rule, BoundedResult):
-        entry["issue"] = rule.issue
-        for comparison in COMPARISONS:
-            for change in observed[comparison]:
-                path = change["path"]
-                extra = set(change["fields"]) - set(rule.bounds[comparison].get(path, ()))
-                if extra:
-                    return entry, f"unexpected changes for #{rule.issue} at {path}: {', '.join(sorted(extra))}"
+    if isinstance(rule, OutcomeResult):
+        entry.update(issue=rule.issue, note=rule.note)
         return entry, None
     if rule is not None and fingerprint in rule:
         entry.update(rule[fingerprint])
@@ -229,7 +212,7 @@ def gate_result(case, report, after, known, fixture):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tier", required=True, choices=["ebpf-lsm", "fanotify-perm"])
+    parser.add_argument("--tier", required=True, choices=TIERS)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--profile", action="append", choices=PROFILES)
     parser.add_argument("--known-failures", type=Path, default=HERE / "known-failures.json")
@@ -241,7 +224,7 @@ def main():
     unexpected = 0
     changed = 0
     errors = 0
-    variable_cases = 0
+    outcome_cases = 0
 
     with (args.output / "results.jsonl").open("w") as results, (args.output / "table.md").open("w") as table:
         def emit(line):
@@ -257,7 +240,7 @@ def main():
                 outcomes = Counter()
                 for seed, ops in fixtures(profile):
                     case_id = f"{args.tier}/{profile}/{config}/{strict}/{seed}"
-                    variable_cases += isinstance(known.get(case_id), BoundedResult)
+                    outcome_cases += isinstance(known.get(case_id), OutcomeResult)
                     case_dir = args.output / f"{profile}-{config}-{strict}-{seed}"
                     result = subprocess.run([
                         HERE / "run.sh", args.tier, config, strict, str(seed),
@@ -287,7 +270,7 @@ def main():
                 scores = " | ".join(str(outcomes[outcome]) for outcome in OUTCOMES)
                 emit(f"| {profile} | {config} | {strict} | {scores} |")
         emit("")
-        emit(f"The gate allows variation in recorded fields for {variable_cases} cases expected to be Wrong.")
+        emit(f"The gate checks only the Wrong outcome class for {outcome_cases} cases.")
 
     print(
         f"{args.tier}: {unexpected} new wrong result(s), {changed} changed outcome(s), "

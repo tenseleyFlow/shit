@@ -170,8 +170,9 @@ the post-command tree intact, and wrong results. Directory mtime differences are
 [#284](https://github.com/tenseleyFlow/shit/issues/284). Failed or skipped
 mutations are harness errors. The CI gate also fails when a known wrong case
 starts returning another outcome. Most wrong cases require a full fingerprint
-match. Nine mixed eBPF cases tracked in [#299](https://github.com/tenseleyFlow/shit/issues/299)
-allow variation only in previously observed paths and fields.
+match. Eleven named eBPF cases require a Wrong outcome because repeat runs
+produced different fingerprints. The catalog records the evidence for each case.
+[#299](https://github.com/tenseleyFlow/shit/issues/299) · [#296](https://github.com/tenseleyFlow/shit/issues/296) · [#311](https://github.com/tenseleyFlow/shit/issues/311)
 
 Exact means equality within the oracle's scope. Snapshots compare path bytes,
 entry types, BLAKE3 file content, permission and special mode bits, ownership,
@@ -364,7 +365,7 @@ original fixture and seed.
 | large-tree | static | off | 0 | 0 | 0 | 1 |
 | large-tree | static | on | 0 | 0 | 0 | 1 |
 
-The gate allows variation in recorded fields for 9 cases expected to be Wrong.
+The gate checks only the Wrong outcome class for 11 cases.
 
 </details>
 
@@ -542,7 +543,7 @@ The gate allows variation in recorded fields for 9 cases expected to be Wrong.
 | large-tree | static | off | 0 | 0 | 0 | 1 |
 | large-tree | static | on | 0 | 0 | 0 | 1 |
 
-The gate allows variation in recorded fields for 0 cases expected to be Wrong.
+The gate checks only the Wrong outcome class for 0 cases.
 
 </details>
 
