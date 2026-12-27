@@ -202,7 +202,11 @@ if [ "${POST_SHA}" = "${V1_SHA}" ] && [ "${POST_OUTPUT}" = "hello shit v1" ]; th
     exit 0
 fi
 
-# Outcome B — loud refusal acceptable.
+if [ "${SHIT_REQUIRE_OUTCOME_A:-}" = "1" ]; then
+    smoke_fail "SHIT_REQUIRE_OUTCOME_A=1: cargo install --force did not restore the v1 binary"
+fi
+
+# Outcome B — loud refusal acceptable outside strict verification.
 if [ "${UNDO_RC}" -ne 0 ] && grep -qE "out-of-scope|outside|refus|cargo-root|${CRATE_NAME}" "${SHIT_SMOKE_TMP}/undo.log"; then
     smoke_log "OUTCOME B — loud refusal (undo non-zero, log named the out-of-scope path)"
     smoke_log "PASS: cargo-install-force-undo-linux (Outcome B)"
