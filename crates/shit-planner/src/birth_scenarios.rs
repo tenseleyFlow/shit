@@ -974,6 +974,72 @@ fn staged_replacement_chain_binds_each_use_of_the_same_source_name() {
 }
 
 #[test]
+fn staged_replacement_chain_reuses_only_displaced_incoming_inodes() {
+    for (order, ordered) in [
+        ([0, 1], true),
+        ([1, 0], true),
+        ([0, 1], false),
+        ([1, 0], false),
+    ] {
+        let mut sim = Sim::new();
+        sim.seed_file("data", b"original", 0o640);
+        let before = sim.snapshot();
+        let mut held = vec![std::fs::File::open(sim.p("data")).unwrap()];
+        let mut incoming = Vec::new();
+        for index in 0..5 {
+            let temp = format!(".t{index}");
+            sim.recorded_write(&temp, temp.as_bytes());
+            held.push(std::fs::File::open(sim.p(&temp)).unwrap());
+            incoming.push(Sim::inode_of(&sim.p(&temp)));
+            sim.recorded_move(&temp, "data", RenameImage::Shim);
+        }
+        sim.recorded_image(&sim.p("data"), Clock::KernelMonotonic);
+        std::fs::write(sim.p("data"), b"later write").unwrap();
+
+        // Reconstruct the recorded numbers without depending on the host's
+        // allocator. Both earlier incoming files had one name at displacement.
+        let reuse = BTreeMap::from([
+            (incoming[order[0]], incoming[3]),
+            (incoming[order[1]], incoming[4]),
+        ]);
+        for row in &mut sim.events {
+            match &mut row.kind {
+                CaptureEventKind::FilePreImage { inode, .. }
+                | CaptureEventKind::RenameOutcome { source: inode, .. }
+                | CaptureEventKind::TreeOp(
+                    TreeOp::Create { inode, .. } | TreeOp::Rename { inode, .. },
+                ) => {
+                    if let Some(new) = reuse.get(inode) {
+                        *inode = *new;
+                    }
+                }
+                CaptureEventKind::EntryEvidence(Fact::Birth { obs } | Fact::Transfer { obs }) => {
+                    if !ordered
+                        && obs.op == Operation::Create
+                        && obs.to.as_ref().is_some_and(|ep| ep.path.0.ends_with(".t3"))
+                    {
+                        obs.begin_ns = Some(1);
+                        obs.end_ns = Some(2);
+                    }
+                    for endpoint in [&mut obs.from, &mut obs.to].into_iter().flatten() {
+                        for state in [&mut endpoint.before, &mut endpoint.after] {
+                            if let State::Present(identity) = state
+                                && let Some(old) = identity.id
+                                && let Some(new) = reuse.get(&InodeRef::new(old.dev, old.inode))
+                            {
+                                identity.id = Some(id(*new));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        check_birth_request(&sim, None, &before, ordered);
+    }
+}
+
+#[test]
 fn cargo_relinks_a_build_output_before_the_staged_install() {
     for survivor_outside in [false, true] {
         let mut sim = Sim::new();

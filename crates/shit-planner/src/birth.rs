@@ -1551,20 +1551,24 @@ fn consecutive_replacements(
     }
     let mut earlier_sources = Vec::new();
     let mut consumed = HashSet::new();
-    let mut incoming = HashMap::new();
+    let mut seen = HashSet::from([original_inode]);
+    let mut released = HashMap::new();
     let mut original_image = None;
     let mut displacement_markers = replacements.len();
     let mut source_lifetimes = Vec::new();
     for (index, &(id, obs, src, dst, object)) in replacements.iter().enumerate() {
         let (birth, born) = birth_at_slot(births.get(&object)?, src)?;
         let source_parent = inode(src.parent?);
-        // A proved replacement of the original one-link file releases that
-        // inode. An exclusive birth after that call can reuse its number.
-        let recycled = obs.tier == Tier::Preload && ordered_before(first.1, birth);
+        // Each successful replacement displaces a one-link file. Require
+        // that specific departure before accepting a birth that reuses its
+        // inode, and consume the departure when opening the next lifetime.
+        let recycled = obs.tier == Tier::Preload
+            && released
+                .remove(&object)
+                .is_some_and(|departure| ordered_before(departure, birth));
         if src.path.0 == path
             || dst.parent != Some(parent)
-            || (object == original_inode && !recycled)
-            || incoming.insert(object, obs).is_some()
+            || (!seen.insert(object) && !recycled)
             || !earlier(birth, obs)
             || born.after != src.before
             || !matches!(
@@ -1578,6 +1582,8 @@ fn consecutive_replacements(
         {
             return None;
         }
+        let (vacated, _) = present(dst.before)?;
+        released.insert(vacated, obs);
         let creates = creation_rows(rows, &born.path.0, object, Operation::Create, obs.tier)?;
         consumed.insert(id);
         consumed.extend(creates.iter().copied());
@@ -1630,9 +1636,14 @@ fn consecutive_replacements(
                 }
             }
             CaptureEventKind::FilePreImage { inode, .. }
-                if incoming.get(inode).is_some_and(|arrival| {
-                    birth_intermediate(row, *inode, images, arrival, None)
-                }) => {}
+                if unique(replacements.iter().enumerate().filter(
+                    |(index, (_, arrival, _, _, object))| {
+                        let departure = replacements.get(index + 1).map(|next| next.1);
+                        *inode == *object
+                            && birth_intermediate(row, *object, images, arrival, departure)
+                    },
+                ))
+                .is_some() => {}
             // FSEvents may also report the loss of a name at a replacement.
             // The consecutive successful calls account for its occupancies.
             CaptureEventKind::TreeOp(TreeOp::Unlink {
