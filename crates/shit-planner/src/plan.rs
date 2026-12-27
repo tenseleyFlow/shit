@@ -233,7 +233,7 @@ fn plan_inner(
     let recovery_images: BTreeMap<_, _> = live.iter().map(|event| (event.id, *event)).collect();
     let mut entry_guards = BTreeMap::new();
     for transfer in &shim_births.transfers {
-        let guards = vec![
+        let mut guards = vec![
             EntryGuard {
                 path: transfer.from.clone(),
                 parent: transfer.from_parent,
@@ -248,6 +248,16 @@ fn plan_inner(
                 },
             },
         ];
+        guards.extend(
+            transfer
+                .earlier_sources
+                .iter()
+                .map(|(path, parent)| EntryGuard {
+                    path: path.clone(),
+                    parent: *parent,
+                    expected: EntryBinding::Absent,
+                }),
+        );
         if let Some(image) = transfer.restore {
             emit_displaced_image(
                 &mut nodes,

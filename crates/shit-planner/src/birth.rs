@@ -376,6 +376,10 @@ fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
 
 type Obs = shit_proto::entry_evidence::Observation<EvidencePath>;
 type Endpoint = shit_proto::entry_evidence::Endpoint<EvidencePath>;
+type Rows<'a> = HashMap<&'a Path, Vec<&'a CaptureEvent>>;
+type BirthIndex<'a> = HashMap<InodeRef, Vec<(&'a Obs, &'a Endpoint)>>;
+type MoveIndex<'a> =
+    HashMap<(&'a Path, &'a Path, InodeRef), Vec<(&'a Obs, &'a Endpoint, &'a Endpoint)>>;
 
 pub(crate) struct LiveTransfer {
     pub from: PathBuf,
@@ -384,6 +388,7 @@ pub(crate) struct LiveTransfer {
     pub to_parent: InodeRef,
     pub object: InodeRef,
     pub restore: Option<EventId>,
+    pub earlier_sources: Vec<(PathBuf, InodeRef)>,
 }
 
 #[derive(Default)]
@@ -396,11 +401,11 @@ pub(crate) struct LiveBirths {
 
 impl LiveBirths {
     pub(crate) fn resolve(events: &[&CaptureEvent], probe: &dyn crate::StateProbe) -> Self {
-        let mut births: HashMap<InodeRef, Vec<(&Obs, &Endpoint)>> = HashMap::new();
-        let mut moves: HashMap<(&Path, &Path, InodeRef), Vec<_>> = HashMap::new();
+        let mut births = BirthIndex::new();
+        let mut moves = MoveIndex::new();
         let mut boundaries: HashMap<&Path, Vec<_>> = HashMap::new();
         let mut calls: HashMap<EventId, (u32, u64)> = HashMap::new();
-        let mut rows: HashMap<&Path, Vec<&CaptureEvent>> = HashMap::new();
+        let mut rows = Rows::new();
         let mut create_names: HashMap<&std::ffi::OsStr, Vec<&CaptureEvent>> = HashMap::new();
 
         for &event in events {
@@ -483,11 +488,45 @@ impl LiveBirths {
                         creation_row(&rows, &to.path.0, object, obs.op, obs.tier == Tier::Lsm)
                 {
                     out.creates.insert(create, parent);
+                    if obs.tier != Tier::Lsm
+                        && obs.op == Operation::Create
+                        && probe
+                            .stat(&to.path.0)
+                            .is_some_and(|stat| stat.inode == object)
+                        && probe.checked_parent_identity(&to.path.0).ok().flatten() == Some(parent)
+                    {
+                        let entries = &rows[to.path.0.as_path()];
+                        if entries.iter().all(|row| {
+                            row.id == create
+                                || matches!(
+                                    row.kind,
+                                    CaptureEventKind::FilePreImage { .. }
+                                        | CaptureEventKind::MetadataChange { .. }
+                                )
+                        }) {
+                            out.consumed.extend(entries.iter().filter_map(|row| {
+                                birth_intermediate(row, object).then_some(row.id)
+                            }));
+                        }
+                    }
                 }
             }
         }
 
+        for (&path, dest_rows) in &rows {
+            if let Some((transfer, mut consumed)) =
+                dyld_replacements(path, dest_rows, &rows, &births, &moves, &calls)
+            {
+                consumed.extend(ancestor_diff_creates(path, &rows, probe, &out.creates));
+                out.transfers.push(transfer);
+                out.consumed.extend(consumed);
+            }
+        }
+
         for &event in events {
+            if out.consumed.contains(&event.id) {
+                continue;
+            }
             let CaptureEventKind::TreeOp(TreeOp::Rename {
                 from,
                 to,
@@ -535,12 +574,19 @@ impl LiveBirths {
                     obs.tier == Tier::Lsm,
                 )?;
                 let mut consumed = vec![event.id, source_create];
+                let mut twin = None;
                 for &row in rows.get(from.as_path())? {
                     if consumed.contains(&row.id) {
                         continue;
                     }
-                    if matches!(&row.kind, CaptureEventKind::MetadataChange { inode, .. }
-                        if inode == object)
+                    if birth_intermediate(row, *object)
+                        || (obs.tier == Tier::Dyld
+                            && obs.call_id.is_some()
+                            && !calls.contains_key(&row.id)
+                            && matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Rename {
+                                from: origin, to: target, inode,
+                            }) if origin == from && target == to && inode == object)
+                            && twin.replace(row.id).is_none())
                     {
                         consumed.push(row.id);
                     } else {
@@ -609,20 +655,7 @@ impl LiveBirths {
                         consumed.push(image.id);
                         // A raw Create of a directory carrying the owed entry
                         // supplies no authority to remove that directory.
-                        for ancestor in to.ancestors().skip(1) {
-                            let Some(stat) = probe.stat(ancestor) else {
-                                break;
-                            };
-                            for dir in rows.get(ancestor).into_iter().flatten() {
-                                if matches!(&dir.kind, CaptureEventKind::TreeOp(TreeOp::Create {
-                                    inode, kind: FileKind::Directory, ..
-                                }) if *inode == stat.inode)
-                                    && !out.creates.contains_key(&dir.id)
-                                {
-                                    consumed.push(dir.id);
-                                }
-                            }
-                        }
+                        consumed.extend(ancestor_diff_creates(to, &rows, probe, &out.creates));
                     }
                 } else if dst.before != State::Absent {
                     return None;
@@ -644,6 +677,7 @@ impl LiveBirths {
                         {
                             consumed.push(row.id);
                         }
+                        _ if birth_intermediate(row, *object) => consumed.push(row.id),
                         CaptureEventKind::TreeOp(TreeOp::Unlink {
                             inode,
                             kind: FileKind::Regular,
@@ -665,6 +699,7 @@ impl LiveBirths {
                         to_parent,
                         object: *object,
                         restore,
+                        earlier_sources: Vec::new(),
                     },
                     consumed,
                 ))
@@ -683,8 +718,177 @@ impl LiveBirths {
                 ));
             }
         }
+        out.refused.retain(|event, _| !out.consumed.contains(event));
         out
     }
+}
+
+fn ancestor_diff_creates(
+    path: &Path,
+    rows: &Rows<'_>,
+    probe: &dyn crate::StateProbe,
+    proved_creates: &HashMap<EventId, InodeRef>,
+) -> Vec<EventId> {
+    let mut unproved = Vec::new();
+    for ancestor in path.ancestors().skip(1) {
+        let Some(stat) = probe.stat(ancestor) else {
+            break;
+        };
+        for dir in rows.get(ancestor).into_iter().flatten() {
+            if matches!(&dir.kind, CaptureEventKind::TreeOp(TreeOp::Create {
+                inode, kind: FileKind::Directory, ..
+            }) if *inode == stat.inode)
+                && !proved_creates.contains_key(&dir.id)
+            {
+                unproved.push(dir.id);
+            }
+        }
+    }
+    unproved
+}
+
+// A sequence of successful replacements into one slot can keep its first
+// image only if every source was born here and each observed destination
+// binding continues into the next call.
+fn dyld_replacements(
+    path: &Path,
+    dest_rows: &[&CaptureEvent],
+    rows: &Rows<'_>,
+    births: &BirthIndex<'_>,
+    moves: &MoveIndex<'_>,
+    calls: &HashMap<EventId, (u32, u64)>,
+) -> Option<(LiveTransfer, HashSet<EventId>)> {
+    let mut replacements = Vec::new();
+    for &row in dest_rows {
+        if let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }) = &row.kind
+            && to == path
+            && let Some(call) = calls.get(&row.id)
+        {
+            let [(obs, src, dst)] = moves.get(&(from.as_path(), path, *inode))?.as_slice() else {
+                return None;
+            };
+            if obs.tier != Tier::Dyld || *call != (obs.pid?, obs.call_id?) {
+                return None;
+            }
+            replacements.push((row.id, *obs, *src, *dst, *inode));
+        }
+    }
+    if replacements.len() < 2 {
+        return None;
+    }
+    replacements.sort_by_key(|(_, obs, _, _, _)| obs.begin_ns);
+    let [first, .., last] = replacements.as_slice() else {
+        return None;
+    };
+    let parent = last.3.parent?;
+    let original = first.3.before;
+    let (original_inode, FileKindWire::Regular) = present(original)? else {
+        return None;
+    };
+    if !matches!(original, State::Present(Identity { links: Some(1), .. }))
+        || replacements.windows(2).any(|pair| {
+            let (previous, next) = (&pair[0], &pair[1]);
+            previous.3.after != next.3.before || !ordered_before(previous.1, next.1)
+        })
+    {
+        return None;
+    }
+    let mut earlier_sources = Vec::new();
+    let mut consumed = HashSet::new();
+    let mut incoming = HashSet::new();
+    let mut original_image = None;
+    let mut displacement_markers = replacements.len();
+    for &(id, obs, src, dst, object) in &replacements {
+        let (birth, born) = birth_at_slot(births.get(&object)?, src)?;
+        let source_parent = inode(src.parent?);
+        if src.path.0 == path
+            || dst.parent != Some(parent)
+            || object == original_inode
+            || !incoming.insert(object)
+            || !earlier(birth, obs)
+            || born.after != src.before
+            || !matches!(
+                born.after,
+                State::Present(Identity {
+                    kind: Some(FileKindWire::Regular),
+                    links: Some(1),
+                    ..
+                })
+            )
+        {
+            return None;
+        }
+        let create = creation_row(rows, &born.path.0, object, Operation::Create, false)?;
+        consumed.extend([id, create]);
+        let mut twin = None;
+        for &row in rows.get(src.path.0.as_path())? {
+            if row.id == id || row.id == create {
+                continue;
+            }
+            if birth_intermediate(row, object)
+                || (!calls.contains_key(&row.id)
+                    && matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode })
+                    if *from == src.path.0 && to == path && *inode == object)
+                    && twin.replace(row.id).is_none())
+            {
+                consumed.insert(row.id);
+            } else {
+                return None;
+            }
+        }
+        if id != last.0 {
+            earlier_sources.push((src.path.0.clone(), source_parent));
+        }
+    }
+    for &row in dest_rows {
+        if consumed.contains(&row.id) {
+            continue;
+        }
+        match &row.kind {
+            CaptureEventKind::FilePreImage {
+                inode,
+                source: crate::FilePreImageSource::ShimPreMutation,
+                ..
+            } if *inode == original_inode && calls.get(&row.id) == calls.get(&first.0) => {
+                if original_image.replace(row.id).is_some() {
+                    return None;
+                }
+            }
+            CaptureEventKind::FilePreImage { inode, .. }
+            | CaptureEventKind::MetadataChange { inode, .. }
+                if incoming.contains(inode) && birth_intermediate(row, *inode) => {}
+            // FSEvents may also report the loss of a name at a replacement.
+            // The consecutive successful calls account for its occupancies.
+            CaptureEventKind::TreeOp(TreeOp::Unlink {
+                inode,
+                kind: FileKind::Regular,
+                ..
+            }) if *inode == InodeRef::new(0, 0) && displacement_markers > 0 => {
+                displacement_markers -= 1;
+            }
+            _ => return None,
+        }
+        consumed.insert(row.id);
+    }
+    Some((
+        LiveTransfer {
+            from: last.2.path.0.clone(),
+            to: path.to_owned(),
+            from_parent: inode(last.2.parent?),
+            to_parent: inode(parent),
+            object: last.4,
+            restore: Some(original_image?),
+            earlier_sources,
+        },
+        consumed,
+    ))
+}
+
+fn birth_intermediate(event: &CaptureEvent, object: InodeRef) -> bool {
+    matches!(&event.kind,
+        CaptureEventKind::MetadataChange { inode, .. }
+        | CaptureEventKind::FilePreImage { inode, source: crate::FilePreImageSource::ShimPreMutation, .. }
+            if *inode == object)
 }
 
 fn closed_slot(
@@ -751,7 +955,6 @@ fn ordered_before(before: &Obs, after: &Obs) -> bool {
     before.tier == after.tier
         && before.clock == after.clock
         && before.clock != Clock::Unknown
-        && (before.instance == after.instance || before.clock == Clock::KernelMonotonic)
         && (before.tier != Tier::Lsm || before.instance == after.instance)
         && before.end_ns < after.begin_ns
 }

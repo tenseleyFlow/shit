@@ -539,6 +539,55 @@ fn check_birth_request(
 }
 
 #[test]
+fn dyld_replacement_chain_preserves_the_first_image() {
+    for exact in [true, false] {
+        let mut sim = Sim::new();
+        sim.seed_dir("d", 0o755);
+        sim.seed_file("d/main", b"original", 0o640);
+        let before = sim.snapshot();
+        for (index, name) in ["d/temp1", "d/temp2"].into_iter().enumerate() {
+            let first = sim.events.len();
+            sim.recorded_write(name, name.as_bytes());
+            sim.pre_image(&sim.p(name), FilePreImageSource::ShimPreMutation);
+            sim.recorded_move(name, "d/main", RenameImage::Shim);
+            for row in &mut sim.events[first..] {
+                if let CaptureEventKind::EntryEvidence(
+                    Fact::Birth { obs } | Fact::Transfer { obs },
+                ) = &mut row.kind
+                {
+                    obs.tier = Tier::Dyld;
+                    obs.clock = Clock::HostMonotonic;
+                    obs.instance = index as u64 + 1;
+                    if !exact && index == 1 && obs.op == Operation::Rename {
+                        obs.to.as_mut().unwrap().before = regular(InodeRef::new(2, 1));
+                    }
+                }
+            }
+            if index == 0 {
+                journal_diff(&mut sim, "d", FileKind::Directory);
+                let duplicate = sim.events[first..]
+                    .iter()
+                    .find(|row| matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Rename { .. })))
+                    .unwrap()
+                    .kind
+                    .clone();
+                sim.emit(duplicate);
+                sim.emit(CaptureEventKind::TreeOp(TreeOp::Unlink {
+                    path: sim.p("d/main"),
+                    inode: InodeRef::new(0, 0),
+                    kind: FileKind::Regular,
+                    mode: 0o100644,
+                }));
+            }
+        }
+        journal_diff(&mut sim, "d", FileKind::Directory);
+        sim.recorded_write("d/output", b"created");
+        sim.pre_image(&sim.p("d/output"), FilePreImageSource::ShimPreMutation);
+        check_birth_request(&sim, None, &before, exact);
+    }
+}
+
+#[test]
 fn surviving_kernel_birth_preserves_a_preexisting_destination() {
     for (existing, hash_matches) in [(false, true), (true, true), (true, false)] {
         let mut sim = Sim::new();
