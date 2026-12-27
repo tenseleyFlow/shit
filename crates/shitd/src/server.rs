@@ -514,11 +514,7 @@ fn handle(
                     command,
                     &cmd.cwd,
                     shit_planner::InodeRef::new(*cwd_dev, *cwd_inode),
-                    std::time::Duration::from_nanos(
-                        ts.wallclock_unix_nanos
-                            .checked_sub(*_sent)
-                            .unwrap_or(u64::MAX),
-                    ),
+                    *_sent,
                     index,
                 ) {
                     Some(Err(reason)) => ready.mark_failed(command, reason),

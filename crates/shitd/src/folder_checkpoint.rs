@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shit_planner::events::{
     COMMAND_CAPTURE_GAP, CaptureEvent, CaptureEventKind as Kind, CommandId, EventId, EvidencePath,
@@ -95,13 +95,16 @@ impl Checkpoints {
         command: CommandId,
         cwd: &Path,
         expected: InodeRef,
-        queued: Duration,
+        sent_unix_nanos: u64,
         index: &Index,
     ) -> Option<std::result::Result<Instant, String>> {
         if self.roots.is_empty() {
             return None;
         }
         let received = Instant::now();
+        let queued = SystemTime::now()
+            .duration_since(UNIX_EPOCH + Duration::from_nanos(sent_unix_nanos))
+            .unwrap_or(Duration::MAX);
         let physical = fs::canonicalize(cwd);
         let root = physical.as_deref().unwrap_or(cwd);
         let opt_in = self
