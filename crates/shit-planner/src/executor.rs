@@ -430,12 +430,14 @@ pub trait InverseOpExecutor {
     /// - returning `Applied` or `Failed { err }` after the mutate.
     fn execute(&self, op: &InverseOp, dry_run: bool, policy: ConflictPolicy) -> ExecutionOutcome;
 
-    /// Also return the installed inode when a content restore succeeds.
-    fn execute_with_inode(
+    /// Share staging directories across commands in this undo request and
+    /// return the installed inode when a content restore succeeds.
+    fn execute_in_request(
         &self,
         op: &InverseOp,
         dry_run: bool,
         policy: ConflictPolicy,
+        _staging: &crate::executors::file::StagingDirectories,
     ) -> (ExecutionOutcome, Option<crate::InodeRef>) {
         (self.execute(op, dry_run, policy), None)
     }

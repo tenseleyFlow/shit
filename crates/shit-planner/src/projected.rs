@@ -21,6 +21,7 @@ struct Entry {
     backing: Option<PathBuf>,
     restored_content: Option<(InodeRef, BlobHash)>,
     link: Option<PathBuf>,
+    staging: bool,
 }
 
 #[derive(Default)]
@@ -291,6 +292,7 @@ impl<'a> ProjectedState<'a> {
             backing: Some(backing),
             restored_content: None,
             link: None,
+            staging: false,
         }))
     }
 
@@ -377,6 +379,7 @@ impl<'a> ProjectedState<'a> {
                 backing: None,
                 restored_content,
                 link: None,
+                staging: false,
             }),
         );
     }
@@ -391,6 +394,9 @@ impl<'a> ProjectedState<'a> {
             .collect();
         for parent in missing.into_iter().rev() {
             self.create(parent, FileKind::Directory.mode_bits() | 0o700, None);
+            if let Some(Some(entry)) = self.entries.get_mut(parent) {
+                entry.staging = true;
+            }
         }
     }
 
@@ -432,14 +438,17 @@ impl<'a> ProjectedState<'a> {
                 self.put(&self.key(path)?, None);
             }
             InverseOp::Rename { from, to } => self.rename(&self.key(from)?, &self.key(to)?),
-            InverseOp::EnsureDir { path, mode } if !self.exists(path) => {
+            InverseOp::EnsureDir { path, mode } => {
                 let path = self.key(path)?;
-                self.ensure_parents(&path);
-                self.create(
-                    &path,
-                    FileKind::Directory.mode_bits() | (mode & 0o7777),
-                    None,
-                );
+                if !self.exists(&path) {
+                    self.ensure_parents(&path);
+                    self.create(
+                        &path,
+                        FileKind::Directory.mode_bits() | (mode & 0o7777),
+                        None,
+                    );
+                }
+                self.keep_dir(&path);
             }
             InverseOp::RecreatePath {
                 path, kind, mode, ..
@@ -451,6 +460,7 @@ impl<'a> ProjectedState<'a> {
                         let mut metadata = stat.meta;
                         metadata.mode = FileKind::Directory.mode_bits() | (mode & 0o7777);
                         self.set_metadata(stat.inode, metadata);
+                        self.keep_dir(&path);
                     }
                 } else {
                     self.create(&path, kind.mode_bits() | (mode & 0o7777), None);
@@ -508,12 +518,33 @@ impl<'a> ProjectedState<'a> {
         changes.metadata = Some(target);
     }
 
+    fn keep_dir(&mut self, path: &Path) {
+        if let Some(Some(entry)) = self.entries.get_mut(path) {
+            entry.staging = false;
+        }
+    }
+
     pub(crate) fn first_child(&self, dir: &Path) -> io::Result<Option<PathBuf>> {
         Ok(self
             .children(dir)?
             .into_iter()
             .next()
             .map(|name| dir.join(name)))
+    }
+
+    pub(crate) fn first_child_after_staging_cleanup(
+        &self,
+        dir: &Path,
+    ) -> io::Result<Option<PathBuf>> {
+        for name in self.children(dir)? {
+            let child = dir.join(name);
+            if !self.entry(&child)?.is_some_and(|entry| entry.staging)
+                || self.first_child_after_staging_cleanup(&child)?.is_some()
+            {
+                return Ok(Some(child));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn append_source_size(

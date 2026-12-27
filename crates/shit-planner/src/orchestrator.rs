@@ -26,6 +26,7 @@ use crate::executor::{
     ConflictPolicy, ExecutionOutcome, ExecutionRecord, ExecutionReport, InverseOpExecutor,
     OutcomeKind, PlanSummary,
 };
+use crate::executors::file::StagingDirectories;
 use crate::inode::InodeRef;
 use crate::inverse::{
     Conflict, EntryBinding, EntryGuard, InverseOp, InverseTier, PlanNode, UndoPlan,
@@ -145,7 +146,7 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     }
 
     let mut reports = Vec::new();
-    let restored = Mutex::new(HashMap::new());
+    let dispatch_state = DispatchState::default();
     let mut prepared = prepared.into_iter();
     while let Some((plan, executor, preflight)) = prepared.next() {
         let orch =
@@ -153,7 +154,7 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
         let report = orch.run_prepared(
             &plan,
             &preflight,
-            &restored,
+            &dispatch_state,
             options.dry_run,
             options.policy,
         );
@@ -168,7 +169,14 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
             break;
         }
     }
+    dispatch_state.staging.finish();
     reports
+}
+
+#[derive(Default)]
+struct DispatchState {
+    restored: Mutex<HashMap<InodeRef, InodeRef>>,
+    staging: StagingDirectories,
 }
 
 #[derive(Default)]
@@ -281,7 +289,7 @@ fn refusal_record(
 }
 
 fn directory_leftover(state: &ProjectedState<'_>, path: &std::path::Path) -> Option<String> {
-    match state.first_child(path) {
+    match state.first_child_after_staging_cleanup(path) {
         Ok(None) => None,
         Ok(Some(entry)) => Some(format!(
             "{}: no planned removal or move out for {}",
@@ -639,7 +647,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<Option<ExecutionRecord>> = vec![None; plan.nodes.len()];
         let mut aborted = false;
-        let restored = Mutex::new(HashMap::new());
+        let dispatch_state = DispatchState::default();
 
         // Group node indices by cohort. We rely on the planner's
         // topological order: cohorts appear in non-decreasing order
@@ -660,7 +668,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 let cap = max_parallel.max(1);
 
                 let preflight = &preflight;
-                let restored = &restored;
+                let dispatch_state = &dispatch_state;
                 for op_index in cohort_indices.iter().copied() {
                     let sem = std::sync::Arc::clone(&semaphore);
                     let records_slot = &records_slot;
@@ -679,8 +687,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                             drop(g);
                             std::thread::yield_now();
                         }
-                        let record =
-                            self.execute_one(plan, op_index, preflight, restored, dry_run, policy);
+                        let record = self.execute_one(
+                            plan,
+                            op_index,
+                            preflight,
+                            dispatch_state,
+                            dry_run,
+                            policy,
+                        );
                         // Track whether this record triggers abort.
                         if matches!(policy, ConflictPolicy::Abort)
                             && matches!(
@@ -714,6 +728,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         if aborted {
             tracing::warn!("orchestrator (parallel): abort policy halted plan");
         }
+        dispatch_state.staging.finish();
 
         ExecutionReport {
             plan_summary,
@@ -736,7 +751,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         plan: &UndoPlan,
         op_index: usize,
         preflight: &Preflight,
-        restored: &Mutex<HashMap<InodeRef, InodeRef>>,
+        dispatch_state: &DispatchState,
         dry_run: bool,
         policy: ConflictPolicy,
     ) -> ExecutionRecord {
@@ -774,7 +789,12 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                             .restores_required_by_guard
                             .get(&(op_index, guard_index))
                         {
-                            let Some(actual) = restored.lock().unwrap().get(projected).copied()
+                            let Some(actual) = dispatch_state
+                                .restored
+                                .lock()
+                                .unwrap()
+                                .get(projected)
+                                .copied()
                             else {
                                 return Some(format!(
                                     "{}: corresponding content restore did not create an entry",
@@ -803,7 +823,8 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         };
         let (outcome, installed_inode) = match (conflict, policy) {
             (None, _) | (Some(_), ConflictPolicy::Force) => {
-                self.executor.execute_with_inode(op, dry_run, policy)
+                self.executor
+                    .execute_in_request(op, dry_run, policy, &dispatch_state.staging)
             }
             (Some(c), ConflictPolicy::Skip) => (
                 ExecutionOutcome::Skipped {
@@ -818,7 +839,11 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             && let Some(actual) = installed_inode
             && let Some(&projected) = preflight.restored_by_op.get(&op_index)
         {
-            restored.lock().unwrap().insert(projected, actual);
+            dispatch_state
+                .restored
+                .lock()
+                .unwrap()
+                .insert(projected, actual);
         }
         let detail = match &outcome {
             ExecutionOutcome::AppliedWithNote { note }
@@ -848,20 +873,17 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }
-        self.run_prepared(
-            plan,
-            &preflight,
-            &Mutex::new(HashMap::new()),
-            dry_run,
-            policy,
-        )
+        let dispatch_state = DispatchState::default();
+        let report = self.run_prepared(plan, &preflight, &dispatch_state, dry_run, policy);
+        dispatch_state.staging.finish();
+        report
     }
 
     fn run_prepared(
         &self,
         plan: &UndoPlan,
         preflight: &Preflight,
-        restored: &Mutex<HashMap<InodeRef, InodeRef>>,
+        dispatch_state: &DispatchState,
         dry_run: bool,
         policy: ConflictPolicy,
     ) -> ExecutionReport {
@@ -874,7 +896,8 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             // was already applied; the recovery path re-runs the
             // plan starting after the last recorded record.
             shit_proto::fault_inject::maybe_inject("orchestrator.run.before_op");
-            let record = self.execute_one(plan, op_index, preflight, restored, dry_run, policy);
+            let record =
+                self.execute_one(plan, op_index, preflight, dispatch_state, dry_run, policy);
             shit_proto::fault_inject::maybe_inject("orchestrator.run.after_op");
             let outcome_kind = record.outcome_kind;
             records.push(record);

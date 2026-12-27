@@ -2228,37 +2228,37 @@ fn older_create_is_visible_at_its_original_name_after_projecting_a_newer_rename(
 }
 
 #[test]
-fn implicit_parent_blocks_older_directory_removal_before_any_command_runs() {
-    let mut s = Sim::new();
-    s.seed_file("f", b"bytes", 0o644);
-    s.mkdir("d");
-    let split = s.events.len();
-    s.mkdir_unseen("d/sub");
-    s.mv("f", "d/sub/f");
-    s.rmtree_top_unseen("d/sub");
-    let post = s.snapshot();
-    for dry_run in [true, false] {
-        assert_request_refused(&undo_two(&s, split, dry_run), "directory-not-empty");
-        assert_eq!(s.snapshot(), post);
+fn undo_prunes_its_empty_staging_parents_in_one_or_two_commands() {
+    for split in [false, true] {
+        let mut s = Sim::new();
+        s.seed_file("f", b"bytes", 0o644);
+        let before = s.snapshot();
+        s.mkdir("d");
+        let cut = s.events.len();
+        s.mkdir_unseen("d/sub");
+        s.mkdir_unseen("d/sub/nested");
+        s.mv("f", "d/sub/nested/f");
+        s.rm_rf("d/sub/nested/f");
+        std::fs::remove_dir(s.p("d/sub/nested")).unwrap();
+        std::fs::remove_dir(s.p("d/sub")).unwrap();
+        if split {
+            let post = s.snapshot();
+            let dry = undo_two(&s, cut, true);
+            assert!(
+                dry.iter().all(crate::ExecutionReport::fully_applied),
+                "{dry:#?}"
+            );
+            assert_eq!(s.snapshot(), post);
+            let real = undo_two(&s, cut, false);
+            assert!(
+                real.iter().all(crate::ExecutionReport::fully_applied),
+                "{real:#?}"
+            );
+            assert_eq!(s.snapshot(), before);
+        } else {
+            assert_restored(&s, &before);
+        }
     }
-}
-
-#[test]
-fn implicit_parent_in_the_same_command_blocks_undo() {
-    let mut s = Sim::new();
-    s.seed_file("f", b"bytes", 0o644);
-    s.mkdir("d");
-    s.mkdir_unseen("d/sub");
-    s.mv("f", "d/sub/f");
-    s.rmtree_top_unseen("d/sub");
-    let post = s.snapshot();
-    let log = s.undo();
-    assert!(
-        log.iter()
-            .any(|l| l.contains("refused (directory-not-empty)")),
-        "{log:?}"
-    );
-    assert_eq!(s.snapshot(), post, "{log:?}");
 }
 
 #[test]
