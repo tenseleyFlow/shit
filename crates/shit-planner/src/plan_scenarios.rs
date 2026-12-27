@@ -2458,3 +2458,53 @@ fn projected_append_truncation_keeps_the_older_content_drift_check() {
         assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
 }
+
+fn report_existing_path_as_create(s: &mut Sim, name: &str, kind: FileKind) {
+    let path = s.p(name);
+    s.emit(CaptureEventKind::TreeOp(TreeOp::Create {
+        inode: Sim::inode_of(&path),
+        mode: std::fs::symlink_metadata(&path).unwrap().mode(),
+        path,
+        kind,
+    }));
+}
+
+#[test]
+fn directory_diff_create_does_not_delete_a_carried_child() {
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.seed_file("d/f", b"precious", 0o644);
+    let before = s.snapshot();
+    s.mv_walk_skipping("d", "e", Some("d/f"));
+    report_existing_path_as_create(&mut s, "e/f", FileKind::Regular);
+    s.mv("e/f", "out");
+    assert_restored(&s, &before);
+}
+
+#[test]
+fn directory_diff_birth_keeps_an_original_destination_image() {
+    for nested in [false, true] {
+        let mut s = Sim::new();
+        let (parent, moved) = if nested {
+            ("d/sub", "e/sub")
+        } else {
+            ("d", "e")
+        };
+        s.seed_dir(parent, 0o755);
+        s.seed_file(&format!("{parent}/f"), b"precious", 0o644);
+        let before = s.snapshot();
+        s.mv_walk_skipping("d", "e", Some(&format!("{parent}/f")));
+        report_existing_path_as_create(&mut s, moved, FileKind::Directory);
+        report_existing_path_as_create(&mut s, &format!("{moved}/f"), FileKind::Regular);
+        s.write(&format!("{moved}/t"), b"temp");
+        let from = s.p(&format!("{moved}/t"));
+        let to = s.p(&format!("{moved}/f"));
+        let inode = Sim::inode_of(&from);
+        s.pre_image(&to, FilePreImageSource::ShimPreMutation);
+        let stamp = s.events.last().unwrap().ts;
+        std::fs::rename(&from, &to).unwrap();
+        s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
+        s.events.last_mut().unwrap().ts = stamp;
+        assert_restored(&s, &before);
+    }
+}

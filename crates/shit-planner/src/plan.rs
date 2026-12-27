@@ -963,12 +963,20 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     dropped_events.extend(disproved);
     dropped_events.extend(duplicate_device_unlinks);
     dropped_events.extend(symlink_removal_markers(&chrono));
-    let mut scratch_renames_to_reverse =
-        renames_over_earlier_walks(&chrono, &atomic, &provenance.scratch_rename_sources);
+    let independent_creates = independent_creates(&chrono);
+    let mut scratch_rename_sources = provenance.scratch_rename_sources;
+    scratch_rename_sources.retain(|_, create| independent_creates.contains(create));
+    let mut scratch_renames_to_reverse = renames_over_earlier_walks(
+        &chrono,
+        &atomic,
+        &scratch_rename_sources,
+        &independent_creates,
+    );
     for (rename, image) in scratch_replacements_in_born_dirs(
         &chrono,
         &atomic,
-        &provenance.scratch_rename_sources,
+        &scratch_rename_sources,
+        &independent_creates,
         probe,
     ) {
         scratch_renames_to_reverse.insert(rename);
@@ -978,7 +986,7 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
         atomic_replace_paths: atomic,
         transient_paths: transient,
         absent_pure_creates,
-        scratch_rename_sources: provenance.scratch_rename_sources,
+        scratch_rename_sources,
         scratch_renames_to_reverse,
         rename_subsumed_creates,
         spurious_creates_with_preimage,
@@ -991,6 +999,29 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     }
 }
 
+/// A Create reported at or below an earlier rename destination may be
+/// the directory watcher discovering an entry the rename carried there.
+/// Its inode cannot distinguish discovery from birth. Leave it out of
+/// the scratch rules unless its birth is independent of those reports.
+fn independent_creates(events: &[&CaptureEvent]) -> HashSet<crate::EventId> {
+    let mut rename_destinations = HashSet::new();
+    let mut creates = HashSet::new();
+    for event in events {
+        match &event.kind {
+            CaptureEventKind::TreeOp(TreeOp::Rename { to, .. }) => {
+                rename_destinations.insert(to.as_path());
+            }
+            CaptureEventKind::TreeOp(TreeOp::Create { path, .. })
+                if !path.ancestors().any(|p| rename_destinations.contains(p)) =>
+            {
+                creates.insert(event.id);
+            }
+            _ => {}
+        }
+    }
+    creates
+}
+
 /// A walk at the old location of a directory is a backup of that tree.
 /// It cannot stand in for a reverse rename into a different directory
 /// later created at the same name (pip's temporary bytecode files).
@@ -998,6 +1029,7 @@ fn renames_over_earlier_walks(
     events: &[&CaptureEvent],
     atomic_paths: &HashSet<PathBuf>,
     scratch_sources: &std::collections::HashMap<crate::EventId, crate::EventId>,
+    independent_creates: &HashSet<crate::EventId>,
 ) -> HashSet<crate::EventId> {
     let mut renames = HashSet::new();
     for (i, event) in events.iter().enumerate() {
@@ -1023,6 +1055,9 @@ fn renames_over_earlier_walks(
         else {
             continue;
         };
+        if !independent_creates.contains(&events[birth].id) {
+            continue;
+        }
         let Some(moved) = events[..birth].iter().rposition(|event| {
             matches!(
                 &event.kind,
@@ -1068,6 +1103,7 @@ fn scratch_replacements_in_born_dirs(
     events: &[&CaptureEvent],
     atomic_paths: &HashSet<PathBuf>,
     scratch_sources: &std::collections::HashMap<crate::EventId, crate::EventId>,
+    independent_creates: &HashSet<crate::EventId>,
     probe: &dyn StateProbe,
 ) -> Vec<(crate::EventId, crate::EventId)> {
     let mut replacements = Vec::new();
@@ -1092,6 +1128,9 @@ fn scratch_replacements_in_born_dirs(
         )) else {
             continue;
         };
+        if !independent_creates.contains(&events[dir_birth].id) {
+            continue;
+        }
         let mut images = events.iter().enumerate().filter(|(_, event)| matches!(
             &event.kind,
             CaptureEventKind::FilePreImage { path, source, .. } if path == to && source.has_content()
@@ -1119,7 +1158,7 @@ fn scratch_replacements_in_born_dirs(
             .rev()
             .find(|event| event_touches_name(event, to));
         if born.iter().any(|event| event.id == *source_birth)
-            && dest_created.is_some_and(|event| matches!(
+            && dest_created.is_some_and(|event| independent_creates.contains(&event.id) && matches!(
                 &event.kind,
                 CaptureEventKind::TreeOp(TreeOp::Create { inode: created, kind: crate::FileKind::Regular, .. })
                     if created == inode || *created == InodeRef::new(0, 0)
