@@ -40,7 +40,7 @@ export SHIT_REPO_ROOT
 source "${SHIT_REPO_ROOT}/tests/smoke/lib.sh"
 
 if [ "$(uname)" != "Darwin" ]; then
-    smoke_log "not macOS (uname=$(uname)); skipping FSEvents smoke"
+    smoke_log "SKIP: fsevents-fallback-macos requires macOS (uname=$(uname))"
     exit 0
 fi
 
@@ -154,34 +154,37 @@ smoke_log "PostExec seq=${SEQ} exit=0"
     --sock "${SHIT_HOOK_SOCK}"
 
 # ─────────────────────────────────────────────────────────────────────
-# Part 3 — M02 doctor uplift (release-gate jq one-liner).
+# Part 3 — Verify the doctor reports a functional FSEvents fallback.
 # ─────────────────────────────────────────────────────────────────────
 
-# Verify the M02 DoD: `shit doctor --json | jq .macos.runtime_capture`
-# returns one of the documented enum values. This is the literal CI
-# release gate from the M02 sprint.
-if ! command -v jq >/dev/null 2>&1; then
-    smoke_log "jq not present; skipping M02 doctor-uplift assertion"
+DOCTOR_JSON="${SHIT_SMOKE_TMP}/doctor.json"
+if ! "${SHIT_BIN}" doctor --json >"${DOCTOR_JSON}" 2>&1; then
+    cat "${DOCTOR_JSON}" >&2
+    smoke_fail "shit doctor --json exited non-zero"
+fi
+
+if command -v jq >/dev/null 2>&1; then
+    if ! jq -e '.macos.runtime_capture == "fsevents-degraded"' "${DOCTOR_JSON}" >/dev/null; then
+        smoke_fail "doctor JSON did not report fsevents-degraded"
+    fi
+    if ! jq -e '.macos.fsevents.functional == true' "${DOCTOR_JSON}" >/dev/null; then
+        jq '.macos.fsevents' "${DOCTOR_JSON}" >&2 || true
+        smoke_fail "doctor FSEvents functional probe failed"
+    fi
+    smoke_log "doctor confirmed functional fsevents-degraded capture (jq)"
 else
-    if ! "${SHIT_BIN}" doctor --json >"${SHIT_SMOKE_TMP}/doctor.json" 2>&1; then
-        smoke_log "doctor output:"
-        sed 's/^/    /' "${SHIT_SMOKE_TMP}/doctor.json" >&2
-        smoke_fail "shit doctor --json exited non-zero"
-    fi
-    if ! jq -e '.macos.runtime_capture == "endpoint-security" or .macos.runtime_capture == "fsevents-degraded"' \
-            "${SHIT_SMOKE_TMP}/doctor.json" >/dev/null; then
-        smoke_log "doctor.json .macos block:"
-        jq '.macos' "${SHIT_SMOKE_TMP}/doctor.json" | sed 's/^/    /' >&2
-        smoke_fail "doctor JSON .macos.runtime_capture is not one of the M02 enum values"
-    fi
-    smoke_log "shit doctor --json .macos.runtime_capture ✓"
-    # FSEvents probe should be functional on any modern Mac; flag if not.
-    if ! jq -e '.macos.fsevents.functional' "${SHIT_SMOKE_TMP}/doctor.json" >/dev/null; then
-        smoke_log "WARNING: doctor FSEvents probe reported not-functional"
-        jq '.macos.fsevents' "${SHIT_SMOKE_TMP}/doctor.json" | sed 's/^/    /'
-    else
-        smoke_log "shit doctor --json .macos.fsevents.functional ✓"
-    fi
+    /usr/bin/python3 - "${DOCTOR_JSON}" <<'PY' || smoke_fail "doctor FSEvents assertions failed"
+import json
+import sys
+
+with open(sys.argv[1]) as report:
+    macos = json.load(report)["macos"]
+if macos["runtime_capture"] != "fsevents-degraded":
+    sys.exit(f"expected fsevents-degraded, got {macos['runtime_capture']!r}")
+if macos["fsevents"]["functional"] is not True:
+    sys.exit(f"FSEvents functional probe failed: {macos['fsevents']}")
+PY
+    smoke_log "doctor confirmed functional fsevents-degraded capture (Python)"
 fi
 
 smoke_log "PASS: fsevents-fallback-macos (M01 + M01.A + M02 doctor uplift)"
