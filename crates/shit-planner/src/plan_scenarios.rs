@@ -2413,16 +2413,28 @@ fn retained_child_without_mkdir_evidence_is_reported() {
 }
 
 #[test]
-fn an_unexplained_image_below_a_proved_scratch_directory_refuses_before_staging() {
+fn retained_scratch_directory_is_reported_as_skipped() {
     let mut s = Sim::new();
     s.recorded_mkdir("d");
     s.write_unseen("d/f", b"captured bytes");
     s.rm_rf("d");
-    let post = s.snapshot();
+    let probe = LiveStateProbe::new();
+    let plan = plan(command_record(), &s.events, &probe, &s.store);
+    let exec = FileExecutor::new(&s.blobs);
+    let orch = Orchestrator::new(&exec, &probe);
     for dry_run in [true, false] {
-        assert_request_refused(&undo_commands(&s, &[], dry_run), "ambiguous-generation");
-        assert_eq!(s.snapshot(), post);
+        let report = orch.run(&plan, dry_run, ConflictPolicy::Abort);
+        assert!(!report.fully_applied(), "{report:#?}");
+        assert!(
+            report
+                .records
+                .iter()
+                .any(|r| matches!(r.op, crate::InverseOp::RemoveBornDir { .. })
+                    && r.outcome_kind == OutcomeKind::Skipped),
+            "{report:#?}"
+        );
     }
+    assert_eq!(std::fs::read(s.p("d/f")).unwrap(), b"captured bytes");
 }
 
 #[test]
