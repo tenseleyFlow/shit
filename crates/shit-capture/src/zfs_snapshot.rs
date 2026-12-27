@@ -395,9 +395,9 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         }
         {
             let mut checked = self.permissions_checked.lock().unwrap();
-            if !checked
+            if checked
                 .get(&dataset.name)
-                .is_some_and(|at| at.elapsed() < DENIED_RETRY)
+                .is_none_or(|at| at.elapsed() >= DENIED_RETRY)
             {
                 if let Err(why) = probe_permissions(&self.zfs, &dataset.name) {
                     self.denied

@@ -2817,7 +2817,7 @@ mod tests {
                 CaptureEventKind::TreeOp(TreeOp::Create {
                     inode: InodeRef::new(1, 2),
                     path,
-                    kind: FileKind::Regular,
+                    kind: crate::FileKind::Regular,
                     mode: 0o100644,
                 }),
             ),
