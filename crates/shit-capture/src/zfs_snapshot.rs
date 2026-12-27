@@ -66,6 +66,10 @@ impl std::fmt::Display for SnapshotId {
 
 /// The `zfs(8)` operations the manager needs.
 pub trait ZfsOps {
+    /// Whether the snapshot root is a real ZFS mount.
+    fn verify_snapshot_mount(&self) -> bool {
+        false
+    }
     /// The mounted dataset that holds `path`, or `None` when `path` is
     /// not on ZFS.
     fn dataset_for(&self, path: &Path) -> Result<Option<Dataset>, String>;
@@ -104,6 +108,10 @@ fn mountpoint_value(s: &str) -> Option<PathBuf> {
 }
 
 impl ZfsOps for SystemZfs {
+    fn verify_snapshot_mount(&self) -> bool {
+        cfg!(target_os = "freebsd")
+    }
+
     fn dataset_for(&self, path: &Path) -> Result<Option<Dataset>, String> {
         let out = match zfs(&[
             "list".as_ref(),
@@ -251,9 +259,15 @@ pub struct Taken {
     pub mountpoint: PathBuf,
     /// `st_dev` of files on the dataset.
     pub dev: u64,
+    /// Authenticate the root mount before reading from it.
+    pub verify_mount: bool,
 }
 
 impl Taken {
+    fn root(&self) -> PathBuf {
+        self.mountpoint.join(".zfs/snapshot").join(&self.id.name)
+    }
+
     /// Where the snapshot holds the file now at `live`, or `None` when
     /// `live` is not under the dataset's mountpoint.
     pub fn path_in_snapshot(&self, live: &Path) -> Option<PathBuf> {
@@ -266,13 +280,7 @@ impl Taken {
         {
             return None;
         }
-        Some(
-            self.mountpoint
-                .join(".zfs")
-                .join("snapshot")
-                .join(&self.id.name)
-                .join(rel),
-        )
+        Some(self.root().join(rel))
     }
 }
 
@@ -435,6 +443,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             id,
             mountpoint,
             dev,
+            verify_mount: self.zfs.verify_snapshot_mount(),
         };
         self.taken.lock().unwrap().insert(command, taken.clone());
         active.insert(command);
@@ -467,6 +476,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             id,
             mountpoint,
             dev,
+            verify_mount: self.zfs.verify_snapshot_mount(),
         };
         self.taken.lock().unwrap().insert(command, taken.clone());
         Some(taken)
@@ -534,6 +544,8 @@ pub enum SnapshotReadError {
     OffDataset(PathBuf),
     #[error("{path}: {err}")]
     Io { path: PathBuf, err: std::io::Error },
+    #[error("{0} crosses a mount outside the expected ZFS snapshot")]
+    MountTransition(PathBuf),
     #[error("{0} in the snapshot is not a regular file")]
     NotRegular(PathBuf),
     #[error("{path} in the snapshot is inode {found}, not the event's inode {expected}")]
@@ -558,36 +570,58 @@ pub struct SnapshotFile {
     pub meta: std::fs::Metadata,
 }
 
-fn open_without_symlinks(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_components(
+    root: &std::fs::File,
+    path: &Path,
+    directory: bool,
+    dev: Option<u64>,
+) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    let invalid_path =
-        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid snapshot path");
+    use std::os::unix::fs::MetadataExt;
+    let mut file = root.try_clone()?;
     let mut components = path.components().peekable();
-    if components.next() != Some(Component::RootDir) {
-        return Err(invalid_path());
-    }
-    let mut file = std::fs::File::open("/")?;
-    while let Some(Component::Normal(name)) = components.next() {
-        let name = std::ffi::CString::new(name.as_bytes())?;
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        let flags = if components.peek().is_some() {
-            flags | libc::O_DIRECTORY
-        } else {
-            flags
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid snapshot path component",
+            ));
         };
-        // SAFETY: file is open and name is NUL-terminated. No mode argument is
-        // needed without O_CREAT. A successful call returns a new owned fd.
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if directory || components.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: file is open and name is NUL-terminated. A successful
+        // openat without O_CREAT returns a fresh owned fd.
         let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
         file = unsafe { std::fs::File::from_raw_fd(fd) };
-        if components.peek().is_none() {
-            return Ok(file);
+        if let Some(dev) = dev
+            && file.metadata()?.dev() != dev
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
         }
     }
-    Err(invalid_path())
+    Ok(file)
+}
+
+#[cfg(target_os = "freebsd")]
+fn is_snapshot_mount(root: &std::fs::File, id: &SnapshotId) -> std::io::Result<bool> {
+    use std::ffi::CStr;
+    use std::os::fd::AsRawFd;
+    // SAFETY: the fd is open and stats points at writable storage.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(root.as_raw_fd(), &mut stats) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fstatfs supplies NUL-terminated filesystem type and source.
+    let kind = unsafe { CStr::from_ptr(stats.f_fstypename.as_ptr()) };
+    let from = unsafe { CStr::from_ptr(stats.f_mntfromname.as_ptr()) };
+    Ok(kind == c"zfs" && from.to_bytes() == id.to_string().as_bytes())
 }
 
 /// Open the snapshot's copy of the file at `live`. When `inode` is
@@ -607,7 +641,27 @@ pub fn open_in_snapshot(
         path: path.clone(),
         err,
     };
-    let file = open_without_symlinks(&path).map_err(io)?;
+    let root_path = taken.root();
+    let from_slash = root_path
+        .strip_prefix("/")
+        .map_err(|_| SnapshotReadError::OffDataset(live.to_path_buf()))?;
+    let slash = std::fs::File::open("/").map_err(io)?;
+    let root = open_components(&slash, from_slash, true, None).map_err(io)?;
+    #[cfg(target_os = "freebsd")]
+    if taken.verify_mount && !is_snapshot_mount(&root, &taken.id).unwrap_or(false) {
+        return Err(SnapshotReadError::MountTransition(root_path));
+    }
+    let dev = root.metadata().map_err(io)?.dev();
+    let rel = live
+        .strip_prefix(&taken.mountpoint)
+        .expect("validated dataset path");
+    let file = open_components(&root, rel, false, Some(dev)).map_err(|err| {
+        if err.raw_os_error() == Some(libc::EXDEV) {
+            SnapshotReadError::MountTransition(path.clone())
+        } else {
+            io(err)
+        }
+    })?;
     let meta = file.metadata().map_err(io)?;
     if !meta.file_type().is_file() {
         return Err(SnapshotReadError::NotRegular(path));
@@ -718,6 +772,7 @@ pub fn probe_source(zfs: &impl ZfsOps, cwd: &Path) -> PreImageSource {
         },
         mountpoint: dataset.mountpoint,
         dev,
+        verify_mount: zfs.verify_snapshot_mount(),
     })
 }
 
@@ -990,6 +1045,7 @@ mod tests {
             },
             mountpoint: dir.path().to_path_buf(),
             dev: 0,
+            verify_mount: false,
         };
         // Stand in for the snapshot directory ZFS would provide.
         let snap_dir = dir.path().join(".zfs/snapshot/s");
@@ -1035,6 +1091,7 @@ mod tests {
             },
             mountpoint: dir.path().to_path_buf(),
             dev: 0,
+            verify_mount: false,
         };
         let live_dir = dir.path().join("real");
         let snap_dir = dir.path().join(".zfs/snapshot/s");

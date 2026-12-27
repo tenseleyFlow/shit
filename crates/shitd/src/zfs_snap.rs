@@ -150,6 +150,8 @@ pub enum PreImageError {
     Snapshot(String),
     #[error("{0}")]
     Journal(String),
+    #[error("{0}")]
+    Mount(shit_capture::zfs_snapshot::SnapshotReadError),
 }
 
 /// Journal the pre-image of `ev` from the command's snapshot and return
@@ -175,8 +177,12 @@ fn journal_from(
     blob_store: &BlobStore,
 ) -> Result<(u32, Option<EventId>), PreImageError> {
     use std::os::unix::fs::MetadataExt;
-    let f = open_in_snapshot(taken, &ev.path, Some(ev.inode))
-        .map_err(|e| PreImageError::Snapshot(e.to_string()))?;
+    let f = open_in_snapshot(taken, &ev.path, Some(ev.inode)).map_err(|e| match e {
+        shit_capture::zfs_snapshot::SnapshotReadError::MountTransition(_) => {
+            PreImageError::Mount(e)
+        }
+        other => PreImageError::Snapshot(other.to_string()),
+    })?;
     let meta = f.meta.clone();
     let linked = meta.nlink() > 1;
     if linked && !ev.is_delete {
@@ -393,6 +399,7 @@ mod tests {
             },
             mountpoint: dir.join("w"),
             dev: 7,
+            verify_mount: false,
         };
         std::fs::create_dir_all(dir.join("w/.zfs/snapshot/s")).unwrap();
         (index, blobs, taken, command)

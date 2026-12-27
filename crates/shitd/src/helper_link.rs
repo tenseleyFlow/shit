@@ -894,7 +894,11 @@ fn dispatch_response(
                     }
                 }
                 Err(why) => {
-                    if matches!(why, crate::zfs_snap::PreImageError::Journal(_)) {
+                    if matches!(
+                        why,
+                        crate::zfs_snap::PreImageError::Journal(_)
+                            | crate::zfs_snap::PreImageError::Mount(_)
+                    ) {
                         watch_ready.note_snapshot_loss(command);
                     }
                     tracing::warn!(%session, seq, %why, "zfs snapshot pre-image unavailable");
