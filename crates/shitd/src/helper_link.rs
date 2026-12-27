@@ -874,7 +874,7 @@ fn dispatch_response(
             inode,
             path,
             post_content_hash,
-            xattrs,
+            xattrs: _,
             is_delete,
         } => {
             let command = CommandId { session, seq };
@@ -886,13 +886,15 @@ fn dispatch_response(
                 path: path_buf.clone(),
                 is_delete,
                 post_content_hash,
-                xattrs,
             };
             // The helper sends these only for regular files.
             let mut mode = 0o100644;
             match crate::zfs_snap::journal_pre_image(&ev, index, blob_store) {
                 Ok(m) => mode = m,
                 Err(why) => {
+                    if matches!(why, crate::zfs_snap::PreImageError::Journal(_)) {
+                        watch_ready.note_snapshot_loss(command);
+                    }
                     tracing::warn!(%session, seq, %why, "zfs snapshot pre-image unavailable");
                     // The helper read nothing itself: without the snapshot's
                     // bytes this change has no pre-image at all.
@@ -921,6 +923,7 @@ fn dispatch_response(
                     kind_from_mode_bits(mode),
                     mode,
                 ) {
+                    watch_ready.note_snapshot_loss(command);
                     tracing::error!(error = %e, %session, seq, "snapshot delete Unlink journal failed");
                     note_ingest_failure(
                         strict_capture,

@@ -33,7 +33,9 @@ use std::path::Path;
 pub fn read_user_xattrs_at_path(path: &Path) -> BTreeMap<String, Vec<u8>> {
     #[cfg(target_os = "freebsd")]
     {
-        freebsd::read(path)
+        std::fs::File::open(path)
+            .and_then(|file| read_user_xattrs(&file))
+            .unwrap_or_default()
     }
     #[cfg(not(target_os = "freebsd"))]
     {
@@ -42,28 +44,48 @@ pub fn read_user_xattrs_at_path(path: &Path) -> BTreeMap<String, Vec<u8>> {
     }
 }
 
+/// Read from an already opened pre-image. An empty map proves there
+/// were no user attributes. Errors leave that state unknown.
+pub fn read_user_xattrs(file: &std::fs::File) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd::read(file)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = file;
+        Ok(BTreeMap::new())
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 mod freebsd {
     use std::collections::BTreeMap;
     use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
     use std::os::fd::AsRawFd;
-    use std::path::Path;
 
-    pub fn read(path: &Path) -> BTreeMap<String, Vec<u8>> {
-        let file = match std::fs::OpenOptions::new().read(true).open(path) {
-            Ok(f) => f,
-            Err(_) => return BTreeMap::new(),
-        };
+    pub fn read(file: &File) -> io::Result<BTreeMap<String, Vec<u8>>> {
         let fd = file.as_raw_fd();
         let ns = libc::EXTATTR_NAMESPACE_USER;
         let list_size = unsafe { libc::extattr_list_fd(fd, ns, std::ptr::null_mut(), 0) };
-        if list_size <= 0 {
-            return BTreeMap::new();
+        if list_size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if list_size == 0 {
+            return Ok(BTreeMap::new());
         }
         let mut buf = vec![0u8; list_size as usize];
         let n = unsafe { libc::extattr_list_fd(fd, ns, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            return BTreeMap::new();
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n > list_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xattr list grew during read",
+            ));
         }
         let mut out = BTreeMap::new();
         let mut i = 0usize;
@@ -73,33 +95,39 @@ mod freebsd {
         while i < end {
             let len = buf[i] as usize;
             i += 1;
-            if i + len > end {
-                break;
+            if len == 0 || i + len > end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete xattr name",
+                ));
             }
             let name_bytes = &buf[i..i + len];
             i += len;
-            let Ok(name) = std::str::from_utf8(name_bytes) else {
-                continue;
-            };
-            let Ok(cname) = CString::new(name) else {
-                continue;
-            };
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let cname = CString::new(name)?;
             let val_size =
                 unsafe { libc::extattr_get_fd(fd, ns, cname.as_ptr(), std::ptr::null_mut(), 0) };
             if val_size < 0 {
-                continue;
+                return Err(io::Error::last_os_error());
             }
             let mut val = vec![0u8; val_size as usize];
             let m = unsafe {
                 libc::extattr_get_fd(fd, ns, cname.as_ptr(), val.as_mut_ptr().cast(), val.len())
             };
             if m < 0 {
-                continue;
+                return Err(io::Error::last_os_error());
+            }
+            if m > val_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "xattr value grew during read",
+                ));
             }
             val.truncate(m as usize);
             out.insert(name.to_string(), val);
         }
-        out
+        Ok(out)
     }
 }
 

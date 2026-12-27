@@ -143,7 +143,14 @@ pub struct SnapshotPreImage {
     pub path: PathBuf,
     pub is_delete: bool,
     pub post_content_hash: Option<[u8; 32]>,
-    pub xattrs: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PreImageError {
+    #[error("{0}")]
+    Snapshot(String),
+    #[error("{0}")]
+    Journal(String),
 }
 
 /// Journal the pre-image of `ev` from the command's snapshot and return
@@ -153,10 +160,12 @@ pub fn journal_pre_image(
     ev: &SnapshotPreImage,
     index: &Index,
     blob_store: &BlobStore,
-) -> Result<u32, String> {
+) -> Result<u32, PreImageError> {
     let taken = manager()
         .and_then(|m| m.snapshot_for(ev.command))
-        .ok_or_else(|| format!("the snapshot for {} is gone", ev.command))?;
+        .ok_or_else(|| {
+            PreImageError::Snapshot(format!("the snapshot for {} is gone", ev.command))
+        })?;
     journal_from(&taken, ev, index, blob_store)
 }
 
@@ -165,9 +174,10 @@ fn journal_from(
     ev: &SnapshotPreImage,
     index: &Index,
     blob_store: &BlobStore,
-) -> Result<u32, String> {
+) -> Result<u32, PreImageError> {
     use std::os::unix::fs::MetadataExt;
-    let f = open_in_snapshot(taken, &ev.path, Some(ev.inode)).map_err(|e| e.to_string())?;
+    let f = open_in_snapshot(taken, &ev.path, Some(ev.inode))
+        .map_err(|e| PreImageError::Snapshot(e.to_string()))?;
     let meta = f.meta.clone();
     let linked = meta.nlink() > 1;
     if linked && !ev.is_delete {
@@ -181,29 +191,46 @@ fn journal_from(
                 ev.path.display()
             ),
         )
-        .map_err(|e| format!("journal hard-link refusal: {e}"))?;
+        .map_err(|e| PreImageError::Journal(format!("journal hard-link refusal: {e}")))?;
         return Ok(meta.mode());
     }
+    let xattrs = match crate::xattr::read_user_xattrs(&f.file) {
+        Ok(xattrs) => xattrs,
+        Err(e) => {
+            crate::helper_link::journal_refusal(
+                index,
+                ev.command,
+                Some(ev.path.clone()),
+                shit_planner::events::ZFS_CAPTURE_UNPROVEN,
+                format!(
+                    "cannot read pre-command xattrs for {}: {e}",
+                    ev.path.display()
+                ),
+            )
+            .map_err(|e| PreImageError::Journal(format!("journal xattr refusal: {e}")))?;
+            return Ok(meta.mode());
+        }
+    };
     let ts = crate::server::next_ts();
     let blob = if meta.len() <= COPY_INTO_STORE_MAX {
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         std::io::Read::read_to_end(&mut &f.file, &mut bytes)
-            .map_err(|e| format!("{}: {e}", f.path.display()))?;
+            .map_err(|e| PreImageError::Snapshot(format!("{}: {e}", f.path.display())))?;
         let (hash, stat) = blob_store
             .put(&bytes)
-            .map_err(|e| format!("blob put: {e}"))?;
+            .map_err(|e| PreImageError::Journal(format!("blob put: {e}")))?;
         index
             .put_blob_record(hash, stat.stored_bytes, stat.compressed, ts)
-            .map_err(|e| format!("put_blob_record: {e}"))?;
+            .map_err(|e| PreImageError::Journal(format!("put_blob_record: {e}")))?;
         hash
     } else {
         // The index row tracks references. Only bytes stored in BlobStore
         // count towards its GC cap. FileMetadata carries the logical size.
         let (hash, _) = hash_stream(std::io::BufReader::new(&f.file))
-            .map_err(|e| format!("{}: {e}", f.path.display()))?;
+            .map_err(|e| PreImageError::Snapshot(format!("{}: {e}", f.path.display())))?;
         index
             .put_blob_record(hash, 0, false, ts)
-            .map_err(|e| format!("put_blob_record: {e}"))?;
+            .map_err(|e| PreImageError::Journal(format!("put_blob_record: {e}")))?;
         hash
     };
     let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
@@ -223,7 +250,7 @@ fn journal_from(
                 gid: meta.gid(),
                 size: meta.len(),
                 mtime_unix_nanos: mtime,
-                xattrs: ev.xattrs.clone(),
+                xattrs,
                 acl: None,
                 flags: file_flags(&meta),
             },
@@ -237,7 +264,7 @@ fn journal_from(
     };
     index
         .put_event(&pre)
-        .map_err(|e| format!("put_event: {e}"))?;
+        .map_err(|e| PreImageError::Journal(format!("put_event: {e}")))?;
     tracing::info!(
         command = %ev.command,
         path = %ev.path.display(),
@@ -400,7 +427,6 @@ mod tests {
             path: dir.path().join("w/f"),
             is_delete: false,
             post_content_hash: Some([9; 32]),
-            xattrs: Default::default(),
         };
         journal_from(&taken, &ev, &index, &blobs).unwrap();
         let got = pre_images(&index, command);
@@ -415,7 +441,7 @@ mod tests {
             ..ev
         };
         let err = journal_from(&taken, &other, &index, &blobs).unwrap_err();
-        assert!(err.contains("not the event's inode"), "{err}");
+        assert!(err.to_string().contains("not the event's inode"), "{err}");
     }
 
     /// A pre-image past the copy limit stays in the snapshot; undo
@@ -436,7 +462,6 @@ mod tests {
             path: dir.path().join("w/big"),
             is_delete: false,
             post_content_hash: None,
-            xattrs: Default::default(),
         };
         journal_from(&taken, &ev, &index, &blobs).unwrap();
         let got = pre_images(&index, command);
@@ -509,7 +534,6 @@ mod tests {
             path: dir.path().join("w/f"),
             is_delete: false,
             post_content_hash: Some([1; 32]),
-            xattrs: Default::default(),
         };
         journal_from(&taken, &event, &index, &blobs).unwrap();
         assert!(matches!(
@@ -518,5 +542,51 @@ mod tests {
                 if detail.contains("preserving its hard links")
         ));
         assert_eq!(index.blob_count().unwrap(), 0);
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn snapshot_pre_image_reads_xattrs_from_the_snapshot_fd() {
+        use shit_planner::PlannerStore;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (index, blobs, taken, command) = setup(dir.path());
+        let file = std::fs::File::create(dir.path().join("w/.zfs/snapshot/s/f")).unwrap();
+        let value = b"before";
+        assert_eq!(
+            unsafe {
+                libc::extattr_set_fd(
+                    file.as_raw_fd(),
+                    libc::EXTATTR_NAMESPACE_USER,
+                    c"label".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                )
+            },
+            value.len() as isize,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let ev = SnapshotPreImage {
+            command,
+            dev: 7,
+            inode: file.metadata().unwrap().ino(),
+            path: dir.path().join("w/f"),
+            is_delete: false,
+            post_content_hash: Some([1; 32]),
+        };
+        journal_from(&taken, &ev, &index, &blobs).unwrap();
+        assert!(matches!(
+            index.events_for_command(command).as_slice(),
+            [CaptureEvent { kind: CaptureEventKind::FilePreImage { meta, .. }, .. }]
+                if meta.xattrs.get("label").map(Vec::as_slice) == Some(value.as_slice())
+        ));
+        let unlabelled_dir = std::fs::File::open(dir.path()).unwrap();
+        assert!(
+            crate::xattr::read_user_xattrs(&unlabelled_dir)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
