@@ -610,6 +610,60 @@ fn check_birth_requests_with_options(
 }
 
 #[test]
+fn preexisting_rename_with_displaced_kernel_unlink_refuses_before_dispatch() {
+    let mut sim = Sim::new();
+    sim.seed_file("source", b"incoming data", 0o644);
+    sim.seed_file("dest", b"displaced data", 0o640);
+    let source = sim.p("source");
+    let dest = sim.p("dest");
+    let incoming = Sim::inode_of(&source);
+    let displaced = Sim::inode_of(&dest);
+    sim.recorded_move("source", "dest", RenameImage::Shim);
+    let [image, _, rename, _, ..] = sim.events.as_mut_slice() else {
+        panic!("missing rename capture rows");
+    };
+    let mut kernel_image = image.kind.clone();
+    let CaptureEventKind::FilePreImage { source: origin, .. } = &mut kernel_image else {
+        panic!("missing displaced image");
+    };
+    *origin = FilePreImageSource::Other;
+    let CaptureEventKind::TreeOp(TreeOp::Rename { inode, .. }) = &mut rename.kind else {
+        panic!("missing shim rename");
+    };
+    *inode = InodeRef::new(0, 0);
+
+    let tail = sim.events.split_off(4);
+    sim.emit(kernel_image);
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Unlink {
+        path: dest.clone(),
+        inode: displaced,
+        kind: FileKind::Regular,
+        mode: 0o100640,
+    }));
+    for event in tail {
+        sim.emit(event.kind);
+    }
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Rename {
+        from: source,
+        to: dest,
+        inode: incoming,
+    }));
+
+    let after_command = sim.snapshot();
+    check_birth_request(&sim, None, &after_command, false);
+    check_birth_requests_with_options(
+        &sim,
+        &[],
+        &after_command,
+        false,
+        UndoOptions {
+            allow_partial: true,
+            ..UndoOptions::default()
+        },
+    );
+}
+
+#[test]
 fn undo_chain_checks_the_generation_restored_by_the_newer_command() {
     for (atomic, count, drift) in [
         (false, 2, false),
