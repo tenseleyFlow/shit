@@ -36,6 +36,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - name: Test scoreboard gate
+        run: python3 -m unittest discover -s tests/diff
       - uses: dtolnay/rust-toolchain@1.88
       - name: Install Rust musl target
         run: rustup target add x86_64-unknown-linux-musl

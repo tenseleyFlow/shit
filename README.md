@@ -166,9 +166,11 @@ command, then compare its tree before the command, after the command and after
 only directory mtime differences, refusals that leave the post-command tree
 intact, and wrong results. Directory mtime differences are tracked in
 [#284](https://github.com/tenseleyFlow/shit/issues/284). The CI gate checks
-full case fingerprints for wrong results. Snapshots include file content,
-metadata, nanosecond mtimes and hard-link groups. Paths and other arbitrary
-bytes are hex-encoded in the artifacts.
+full case fingerprints for wrong results. It checks the outcome alone for
+seven mixed eBPF cases with run-to-run variation tracked in
+[#299](https://github.com/tenseleyFlow/shit/issues/299). Snapshots include file
+content, metadata, nanosecond mtimes and hard-link groups. Paths and other
+arbitrary bytes are hex-encoded in the artifacts.
 
 On Linux, run `tests/diff/build.sh` with a Rust musl target and linker installed,
 then give the test copy of `shit-helper` the capabilities in
@@ -297,6 +299,8 @@ original fixture and seed.
 | large-tree | static | off | 0 | 0 | 0 | 1 |
 | large-tree | static | on | 0 | 0 | 0 | 1 |
 
+The gate checks the outcome alone for 7 cases expected to be Wrong.
+
 </details>
 
 <details>
@@ -416,6 +420,8 @@ original fixture and seed.
 | large-tree | dynamic | on | 0 | 0 | 0 | 1 |
 | large-tree | static | off | 0 | 0 | 0 | 1 |
 | large-tree | static | on | 0 | 0 | 0 | 1 |
+
+The gate checks the outcome alone for 0 cases expected to be Wrong.
 
 </details>
 

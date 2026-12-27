@@ -51,16 +51,44 @@ def signature(report):
 
 def load_known(path):
     known = {}
+    variable = {}
     for issue, cases in json.loads(path.read_text()).items():
-        if not issue.isdecimal() or int(issue) <= 0 or not cases:
+        if not issue.isdecimal() or int(issue) <= 0 or not isinstance(cases, dict) or not cases:
             raise ValueError(f"invalid known failure issue {issue!r}")
         for case, fingerprints in cases.items():
+            if not isinstance(fingerprints, list) or not fingerprints or not all(
+                isinstance(fingerprint, str) and fingerprint for fingerprint in fingerprints
+            ):
+                raise ValueError(f"invalid known failure fingerprints for {case!r}")
+            if "*" in fingerprints:
+                if fingerprints != ["*"] or case in variable:
+                    raise ValueError(f"invalid variable fingerprint for {case!r}")
+                variable[case] = int(issue)
+                continue
             for fingerprint in fingerprints:
                 key = (case, fingerprint)
                 if key in known:
                     raise ValueError(f"duplicate known failure {key!r}")
                 known[key] = int(issue)
-    return known
+    for case, _ in known:
+        if case in variable:
+            raise ValueError(f"both exact and variable fingerprints for {case!r}")
+    return known, variable
+
+
+def gate_result(case, report, known, variable):
+    outcome = report["outcome"]
+    issue = variable.get(case)
+    if outcome == "wrong":
+        fingerprint = signature(report)
+        if issue is None:
+            issue = known.get((case, fingerprint))
+        entry = {"signature": fingerprint, "issue": issue}
+        problem = f"new wrong result {fingerprint}" if issue is None else None
+        return entry, problem
+    if issue is not None:
+        return {"issue": issue}, f"expected wrong for #{issue}, observed {outcome}"
+    return {}, None
 
 
 def main():
@@ -69,13 +97,15 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--profile", action="append", choices=PROFILES)
     parser.add_argument("--known-failures", type=Path, default=HERE / "known-failures.json")
-    parser.add_argument("--report-only", action="store_true", help="report new wrong cases without gating")
+    parser.add_argument("--report-only", action="store_true", help="report gate changes without failing")
     args = parser.parse_args()
-    known = load_known(args.known_failures)
+    known, variable = load_known(args.known_failures)
     selected = set(args.profile or PROFILES)
     args.output.mkdir()
     unexpected = 0
+    changed = 0
     errors = 0
+    variable_cases = 0
 
     with (args.output / "results.jsonl").open("w") as results, (args.output / "table.md").open("w") as table:
         def emit(line):
@@ -91,6 +121,7 @@ def main():
                 outcomes = Counter()
                 for seed, ops in fixtures(profile):
                     case_id = f"{args.tier}/{profile}/{link}/{strict}/{seed}"
+                    variable_cases += case_id in variable
                     case_dir = args.output / f"{profile}-{link}-{strict}-{seed}"
                     result = subprocess.run([
                         HERE / "run.sh", args.tier, link, strict, str(seed),
@@ -104,19 +135,25 @@ def main():
                     outcome = report["outcome"]
                     outcomes[outcome] += 1
                     entry = {"case": case_id, "outcome": outcome, "artifacts": case_dir.name}
-                    if outcome == "wrong":
-                        fingerprint = signature(report)
-                        entry["signature"] = fingerprint
-                        entry["issue"] = known.get((case_id, fingerprint))
-                        if entry["issue"] is None:
+                    metadata, problem = gate_result(case_id, report, known, variable)
+                    entry.update(metadata)
+                    if problem:
+                        if outcome == "wrong":
                             unexpected += 1
-                            print(f"{case_id}: new wrong result {fingerprint}", file=sys.stderr)
+                        else:
+                            changed += 1
+                        print(f"{case_id}: {problem}", file=sys.stderr)
                     print(json.dumps(entry), file=results, flush=True)
                 scores = " | ".join(str(outcomes[outcome]) for outcome in OUTCOMES)
                 emit(f"| {profile} | {link} | {strict} | {scores} |")
+        emit("")
+        emit(f"The gate checks the outcome alone for {variable_cases} cases expected to be Wrong.")
 
-    print(f"{args.tier}: {unexpected} new wrong result(s), {errors} harness error(s)", file=sys.stderr)
-    return 1 if errors or (unexpected and not args.report_only) else 0
+    print(
+        f"{args.tier}: {unexpected} new wrong result(s), {changed} changed outcome(s), "
+        f"{errors} harness error(s)", file=sys.stderr,
+    )
+    return 1 if errors or ((unexpected or changed) and not args.report_only) else 0
 
 
 if __name__ == "__main__":
