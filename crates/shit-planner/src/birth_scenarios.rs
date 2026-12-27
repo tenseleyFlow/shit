@@ -649,8 +649,17 @@ fn reused_inode_restores_the_image_before_direct_birth_or_move() {
 }
 
 #[test]
-fn duplicated_or_conflicting_births_refuse_before_unlinking() {
-    for conflict in ["duplicate", "object", "parent", "invalid", "unmatched"] {
+fn identical_birth_facts_fold_into_one_inverse() {
+    let mut sim = Sim::new();
+    let before = sim.snapshot();
+    sim.recorded_write("f", b"new entry");
+    sim.emit(sim.events.last().unwrap().kind.clone());
+    check_birth_request(&sim, None, &before, true);
+}
+
+#[test]
+fn conflicting_births_refuse_before_unlinking() {
+    for conflict in ["object", "parent", "invalid", "unmatched"] {
         let mut sim = Sim::new();
         let before = sim.snapshot();
         sim.recorded_write("f", b"new entry");
@@ -668,16 +677,114 @@ fn duplicated_or_conflicting_births_refuse_before_unlinking() {
             }
             "parent" => entry.parent = Some(id(InodeRef::new(2, 10))),
             "invalid" => entry.before = State::Unknown,
-            _ => {}
+            _ => unreachable!(),
         }
         if conflict == "unmatched" {
             sim.events.pop();
         }
         sim.emit(other);
-        sim.seed_file("outside", b"unrelated", 0o640);
-        std::fs::rename(sim.p("outside"), sim.p("f")).unwrap();
         check_birth_request(&sim, None, &before, false);
     }
+}
+
+#[test]
+fn create_remove_create_resolves_each_lifetime_in_order() {
+    for missing_removal in [false, true] {
+        for same_inode in [false, true] {
+            let mut sim = Sim::new();
+            let before = sim.snapshot();
+            let path = sim.p("f");
+            sim.recorded_write("f", b"first lifetime");
+            let held = std::fs::File::open(&path).unwrap();
+            let image = sim.recorded_image(&path, Clock::KernelMonotonic);
+            sim.rm_uncaptured("f");
+            let removal = sim.events.len() - 1;
+            if missing_removal {
+                sim.events.pop();
+            } else {
+                sim.events[removal].ts = sim.events[image].ts;
+            }
+            let second_start = sim.events.len();
+            sim.recorded_write("f", b"second lifetime");
+            drop(held);
+            if same_inode {
+                let reused = Sim::inode_of(&path);
+                for row in &mut sim.events[..second_start] {
+                    match &mut row.kind {
+                        CaptureEventKind::TreeOp(
+                            TreeOp::Create { inode, .. } | TreeOp::Unlink { inode, .. },
+                        )
+                        | CaptureEventKind::FilePreImage { inode, .. } => *inode = reused,
+                        CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => {
+                            obs.to.as_mut().unwrap().after = regular(reused);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            check_birth_request(&sim, None, &before, !missing_removal);
+        }
+    }
+}
+
+#[test]
+fn recycled_parent_inode_keeps_separate_cache_paths() {
+    let mut sim = Sim::new();
+    let before = sim.snapshot();
+    let mut recycled = None;
+    let mut recycled_file = None;
+    for name in ["tmp1", "tmp2"] {
+        let dir = sim.p(name);
+        sim.recorded_mkdir(name);
+        let mut parent = Sim::inode_of(&dir);
+        if let Some(reused) = recycled {
+            parent = reused;
+            let start = sim.events.len() - 2;
+            for row in &mut sim.events[start..] {
+                match &mut row.kind {
+                    CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => {
+                        let State::Present(entry) = &mut obs.to.as_mut().unwrap().after else {
+                            unreachable!()
+                        };
+                        entry.id = Some(id(reused));
+                    }
+                    CaptureEventKind::TreeOp(TreeOp::Create { inode, .. }) => *inode = reused,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let file = format!("{name}/package.json");
+        sim.recorded_write(&file, b"cache");
+        let object = *recycled_file.get_or_insert_with(|| Sim::inode_of(&sim.p(&file)));
+        let first = sim.events.len() - 2;
+        let image = sim.recorded_image(&sim.p(&file), Clock::KernelMonotonic);
+        sim.rm_uncaptured(&file);
+        for row in &mut sim.events[first..] {
+            match &mut row.kind {
+                CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => {
+                    let at = obs.to.as_mut().unwrap();
+                    at.parent = Some(id(parent));
+                    at.after = regular(object);
+                }
+                CaptureEventKind::TreeOp(
+                    TreeOp::Create { inode, .. } | TreeOp::Unlink { inode, .. },
+                )
+                | CaptureEventKind::FilePreImage { inode, .. } => *inode = object,
+                _ => {}
+            }
+        }
+        sim.events.last_mut().unwrap().ts = sim.events[image].ts;
+        std::fs::remove_dir(&dir).unwrap();
+        sim.emit(CaptureEventKind::TreeOp(TreeOp::Unlink {
+            path: dir,
+            inode: parent,
+            kind: FileKind::Directory,
+            mode: 0o40700,
+        }));
+        recycled = Some(parent);
+    }
+    sim.recorded_write("installed", b"new install");
+    check_birth_request(&sim, None, &before, true);
 }
 
 #[test]

@@ -13,6 +13,23 @@ use std::path::{Path, PathBuf};
 
 type EntryFact = Fact<EvidencePath>;
 
+pub(crate) fn fold_identical_births(events: &mut Vec<&CaptureEvent>) {
+    let mut seen: HashMap<_, Vec<&Obs>> = HashMap::new();
+    events.retain(|event| {
+        let CaptureEventKind::EntryEvidence(Fact::Birth { obs }) = &event.kind else {
+            return true;
+        };
+        let reports = seen
+            .entry((obs.instance, obs.stream, obs.serial, obs.pid))
+            .or_default();
+        if reports.contains(&obs.as_ref()) {
+            return false;
+        }
+        reports.push(obs);
+        true
+    });
+}
+
 pub(crate) struct DisplacedRestore {
     pub(crate) from: PathBuf,
     pub(crate) to: PathBuf,
@@ -494,6 +511,17 @@ impl LiveBirths {
         let mut out = Self::default();
         let mut ambiguous = HashSet::new();
         let mut repeated_directories = HashSet::new();
+        let mut recreated = HashMap::new();
+        for (&path, evidence) in &mut birth_paths {
+            evidence.sort_unstable_by_key(|(obs, _)| obs.begin_ns);
+            if evidence.len() > 1
+                && let Some(recovery) = rows.get(path).and_then(|entries| {
+                    recreated_file(evidence, entries, &departures, &images, probe)
+                })
+            {
+                recreated.insert(path, recovery);
+            }
+        }
         for at_slot in birth_paths.values_mut().chain(birth_slots.values_mut()) {
             at_slot.sort_unstable_by_key(|(obs, _)| obs.begin_ns);
             if at_slot.windows(2).any(|pair| {
@@ -510,15 +538,12 @@ impl LiveBirths {
                 .any(|(obs, to)| valid_birth(obs, to).is_none())
                 || at_slot.windows(2).any(|pair| {
                     let (first, old) = pair[0];
-                    let (next, _) = pair[1];
+                    let (next, new) = pair[1];
+                    let departure = departure_between(&departures, pair[0], next);
                     !ordered_before(first, next)
-                        || !departures.get(&slot(old)).is_some_and(|events| {
-                            events.iter().any(|(obs, entry)| {
-                                entry.before == old.after
-                                    && ordered_before(first, obs)
-                                    && ordered_before(obs, next)
-                            })
-                        })
+                        || !(recreated.contains_key(old.path.0.as_path()) && old.path == new.path
+                            || departure.is_some_and(|obs| obs.op == Operation::Rename)
+                            || recycled_parent(pair[0], pair[1], &rows, probe))
                 })
             {
                 ambiguous.extend(at_slot.iter().map(|(_, entry)| entry.path.0.as_path()));
@@ -527,15 +552,24 @@ impl LiveBirths {
         ambiguous.extend(repeated_directories.iter().copied());
         for (&object, evidence) in &births {
             for &(obs, to) in evidence {
-                if birth_at_slot(evidence, to).is_none()
-                    || creation_rows(&rows, &to.path.0, object, obs.op, obs.tier).is_none()
+                if !recreated.contains_key(to.path.0.as_path())
+                    && creation_rows(&rows, &to.path.0, object, obs.op, obs.tier).is_none()
                 {
                     ambiguous.insert(&to.path.0);
                 }
             }
         }
+        for (&path, (create, parent, consumed)) in &recreated {
+            if !ambiguous.contains(path) {
+                out.creates.insert(*create, *parent);
+                out.consumed.extend(consumed);
+            }
+        }
         births.retain(|_, evidence| {
-            evidence.retain(|(_, to)| !ambiguous.contains(to.path.0.as_path()));
+            evidence.retain(|(_, to)| {
+                let path = to.path.0.as_path();
+                !ambiguous.contains(path) && !recreated.contains_key(path)
+            });
             !evidence.is_empty()
         });
         for (&object, evidence) in &births {
@@ -543,10 +577,7 @@ impl LiveBirths {
                 let Some(parent) = to.parent.map(inode) else {
                     continue;
                 };
-                if birth_at_slot(evidence, to).is_some()
-                    && let Some(creates) =
-                        creation_rows(&rows, &to.path.0, object, obs.op, obs.tier)
-                {
+                if let Some(creates) = creation_rows(&rows, &to.path.0, object, obs.op, obs.tier) {
                     out.creates.insert(creates[0], parent);
                     out.consumed.extend(creates.iter().copied().skip(1));
                     if obs.tier != Tier::Lsm
@@ -856,6 +887,152 @@ impl LiveBirths {
         }
         out
     }
+}
+
+fn departure_between<'a>(
+    departures: &HashMap<EntrySlot<'_>, Vec<EntryObservation<'a>>>,
+    birth: EntryObservation<'_>,
+    next: &Obs,
+) -> Option<&'a Obs> {
+    let (first, old) = birth;
+    unique(
+        departures
+            .get(&slot(old))?
+            .iter()
+            .filter_map(|&(obs, from)| {
+                (from.before == old.after
+                    && ordered_before(first, obs)
+                    && ordered_before(obs, next))
+                .then_some(obs)
+            }),
+    )
+}
+
+// A removed directory's inode number can immediately be assigned to a
+// different name. A successful preload rmdir carries the old directory's
+// identity, so its receipt can separate two parent bindings in the journal.
+fn recycled_parent(
+    older: EntryObservation<'_>,
+    newer: EntryObservation<'_>,
+    rows: &Rows<'_>,
+    probe: &dyn crate::StateProbe,
+) -> bool {
+    let (old, new) = (older.1, newer.1);
+    let Some(parent) = old.path.0.parent() else {
+        return false;
+    };
+    let Some(parent_id) = old.parent.map(inode) else {
+        return false;
+    };
+    if older.0.tier != Tier::Preload
+        || newer.0.tier != Tier::Preload
+        || old.parent != new.parent
+        || new.path.0.parent() == Some(parent)
+        || !matches!(probe.checked_stat(parent), Ok(None))
+    {
+        return false;
+    }
+    let create_stamp = |(obs, entry): EntryObservation<'_>| {
+        let object = valid_birth(obs, entry)?;
+        unique(rows.get(entry.path.0.as_path())?.iter().filter_map(|row| {
+            matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Create { inode, .. })
+                if *inode == object)
+            .then_some(row.ts)
+        }))
+    };
+    create_stamp(older)
+        .zip(create_stamp(newer))
+        .is_some_and(|(before, after)| {
+            rows.get(parent).into_iter().flatten().any(|row| {
+                before < row.ts
+                    && row.ts < after
+                    && matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Unlink {
+                        path, inode, kind: FileKind::Directory, mode,
+                    }) if path == parent && *inode == parent_id && *mode != 0)
+            })
+        })
+}
+
+// Resolve direct create/remove/create chains before the path-level
+// replacement classifier can turn an intermediate image into a restore.
+fn recreated_file(
+    births: &[EntryObservation<'_>],
+    entries: &[&CaptureEvent],
+    departures: &HashMap<EntrySlot<'_>, Vec<EntryObservation<'_>>>,
+    images: &ImageIndex,
+    probe: &dyn crate::StateProbe,
+) -> Option<(EventId, InodeRef, Vec<EventId>)> {
+    let mut entries = entries.to_vec();
+    entries.sort_unstable_by_key(|row| (row.ts, row.id));
+    let mut lifetimes = entries
+        .split_inclusive(|row| matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Unlink { .. })));
+    let parent = inode(births.first()?.1.parent?);
+    let mut consumed = Vec::new();
+    for (index, &(birth, at)) in births.iter().enumerate() {
+        let object = valid_birth(birth, at)?;
+        if birth.op != Operation::Create
+            || at.parent.map(inode) != Some(parent)
+            || !matches!(at.after, State::Present(Identity { links: Some(1), .. }))
+        {
+            return None;
+        }
+        let (create, rest) = lifetimes.next()?.split_first()?;
+        if !matches!(create.kind, CaptureEventKind::TreeOp(TreeOp::Create {
+            inode, kind: FileKind::Regular, ..
+        }) if inode == object)
+        {
+            return None;
+        }
+        let Some(&(next, _)) = births.get(index + 1) else {
+            if lifetimes.next().is_some()
+                || !rest
+                    .iter()
+                    .all(|row| birth_intermediate(row, object, images, birth, None))
+                || probe.checked_captured_inode(&at.path.0).ok()? != Some(object)
+                || probe.checked_parent_identity(&at.path.0).ok()? != Some(parent)
+            {
+                return None;
+            }
+            consumed.extend(rest.iter().map(|row| row.id));
+            return Some((create.id, parent, consumed));
+        };
+        let (unlink, saved) = rest.split_last()?;
+        let CaptureEventKind::TreeOp(TreeOp::Unlink {
+            inode: removed,
+            kind: FileKind::Regular,
+            ..
+        }) = unlink.kind
+        else {
+            return None;
+        };
+        let departure = departure_between(departures, (birth, at), next)
+            .filter(|obs| obs.op == Operation::Unlink);
+        // Preload's pre-unlink record has no inode. Its timed image
+        // shares the legacy unlink's receipt. The next creating open
+        // proves the slot was absent again after that observation.
+        let shim_unlink = birth.tier == Tier::Preload
+            && saved.last().is_some_and(|row| row.ts == unlink.ts)
+            && saved.last().is_some_and(|row| {
+                matches!(
+                    row.kind,
+                    CaptureEventKind::FilePreImage {
+                        source: crate::FilePreImageSource::ShimPreMutation,
+                        ..
+                    }
+                )
+            });
+        if !ordered_before(birth, next)
+            || (removed != object && removed != InodeRef::new(0, 0))
+            || (departure.is_none() && !shim_unlink)
+            || !saved
+                .iter()
+                .all(|row| birth_intermediate(row, object, images, birth, departure.or(Some(next))))
+        {
+            return None;
+        }
+        consumed.extend(std::iter::once(create.id).chain(rest.iter().map(|row| row.id)));
+    }
+    None
 }
 
 // A directory moved away from this spelling before the file was born

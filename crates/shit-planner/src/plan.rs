@@ -220,6 +220,7 @@ fn plan_inner(
             command.ended_at.is_some() || !matches!(event.kind, CaptureEventKind::EntryEvidence(_))
         })
         .collect();
+    crate::birth::fold_identical_births(&mut live);
     // Reverse-chronological: latest events first.
     live.sort_by_key(|e| std::cmp::Reverse((e.ts, e.id)));
 
