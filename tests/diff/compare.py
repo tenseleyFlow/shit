@@ -40,31 +40,28 @@ from scoreboard import (
 RIGHT = ("exact", "dir-mtime")
 SPECIAL = ("error", "unsupported")
 COUNTS = ("exact", "dir-mtime", "refused", "partial", "silent")
-ALLOWED = ("refused", "further")
 
 
 def load_allowed(path):
-    """Reads {issue: {"note": ..., "refused": [case], "further": [case]}}.
+    """Reads {issue: {"note": ..., "refused": [case]}} into {case: issue}.
 
-    "refused" accepts exact becoming a refusal, "further" accepts a wrong
-    result that moved away from the original tree.
+    The only change that can be accepted is a restore that became a clean
+    refusal (D-50). A wrong tree gets fixed.
     """
     allowed = {}
     for issue, entry in json.loads(path.read_text()).items():
         if not issue.isdecimal() or int(issue) <= 0 or not isinstance(entry, dict):
             raise ValueError(f"invalid issue {issue!r}")
-        kinds = set(entry) - {"note"}
-        if not kinds or not kinds <= set(ALLOWED) or not one_line(entry.get("note")):
-            raise ValueError(f"invalid entry for #{issue}")
-        for kind in kinds:
-            if not isinstance(entry[kind], list) or not entry[kind]:
-                raise ValueError(f"empty list {kind!r} for #{issue}")
-            for case in entry[kind]:
-                if case not in CASE_IDS:
-                    raise ValueError(f"unknown case {case!r} for #{issue}")
-                if (case, kind) in allowed:
-                    raise ValueError(f"duplicate entry for {case!r}")
-                allowed[case, kind] = int(issue)
+        if set(entry) != {"note", "refused"} or not one_line(entry["note"]):
+            raise ValueError(f"#{issue} needs a one-line note and the refused cases, and nothing else")
+        if not isinstance(entry["refused"], list) or not entry["refused"]:
+            raise ValueError(f"no refused cases for #{issue}")
+        for case in entry["refused"]:
+            if case not in CASE_IDS:
+                raise ValueError(f"unknown case {case!r} for #{issue}")
+            if case in allowed:
+                raise ValueError(f"duplicate entry for {case!r}")
+            allowed[case] = int(issue)
     return allowed
 
 
@@ -190,7 +187,7 @@ class CaseResult:
     base: Counter
     head: Counter
     problems: list = field(default_factory=list)
-    accepted: dict = field(default_factory=dict)
+    accepted: str = ""
     wrong: WrongDifference | None = None
     tolerated: int = 0
     varies: bool = False
@@ -199,7 +196,7 @@ class CaseResult:
     def verdict(self):
         if self.problems:
             return "WORSE: " + "; ".join(self.problems)
-        notes = ["accepted: " + "; ".join(self.accepted.values())] if self.accepted else []
+        notes = ["accepted: " + self.accepted] if self.accepted else []
         if self.tolerated:
             notes.append(f"tolerated: {self.tolerated} more partly applied or further run(s)")
         return "; ".join(notes)
@@ -230,20 +227,15 @@ def compare_case(case, base_rows, head_rows, known, allowed, tolerance):
     )
     runs = len(base_rows)
 
-    def accept(kind, message):
-        issue = allowed.get((case, kind))
-        if issue is None:
-            result.problems.append(message)
-        else:
-            result.accepted[kind] = f"{message}, #{issue}"
-
     lost = runs - sum(head[name] for name in RIGHT)
     if runs and sum(base[name] for name in RIGHT) == runs and lost:
         message = f"exact in every base run, not in {lost} head run(s)"
         if wrong_runs(head):
             result.problems.append(message)
+        elif case in allowed:
+            result.accepted = f"{message}, refused, #{allowed[case]}"
         else:
-            accept("refused", message + ", refused")
+            result.problems.append(message + ", refused")
 
     silent = [distances(rows, "silent") for rows in (base_rows, head_rows)]
     changed = [distances(rows, "silent", "partial") for rows in (base_rows, head_rows)]
@@ -319,13 +311,11 @@ def report(results, allowed, tolerance):
             "| --- | --- | --- | --- | --- | --- |",
             *(f"| `{r.case}` | {' | '.join(r.wrong.describe())} |" for r in inside),
         ]
-    used = {(r.case, kind) for r in results for kind in r.accepted}
-    cases = {r.case for r in results}
-    unused = sorted(case for case, kind in allowed if case in cases and (case, kind) not in used)
+    unused = sorted(r.case for r in results if r.case in allowed and not r.accepted)
     if unused:
         lines += ["", "Allowed but not seen in this run: " + ", ".join(f"`{case}`" for case in unused)]
     worse = sum(bool(r.problems) for r in results)
-    accepted = sum(bool(r.accepted) and not r.problems for r in results)
+    accepted = sum(bool(r.accepted) for r in results)
     lines += ["", *(f"WORSE over all cases: {problem}." for problem in total)]
     lines += [f"{worse} case(s) worse, {accepted} accepted. Tolerance for partly applied undos in cases "
               f"known to vary: {tolerance:.0%} of the runs, rounded down."]

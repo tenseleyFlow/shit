@@ -71,13 +71,13 @@ class CompareTest(unittest.TestCase):
     def test_losing_an_always_exact_case_needs_the_allow_file(self):
         base, head = rows("dir-mtime", 10), rows("exact", 9) + rows("refused", 1)
         self.assertIn("not in 1 head run", judge(base, head).verdict)
-        accepted = judge(base, head, allowed={(CASE, "refused"): 320})
+        accepted = judge(base, head, allowed={CASE: 320})
         self.assertEqual(accepted.problems, [])
         self.assertIn("#320", accepted.verdict)
 
     def test_the_allow_file_does_not_cover_a_wrong_result(self):
         head = rows("refused", 9) + [wrong({"f": ["missing"]})]
-        result = judge(rows("exact", 10), head, allowed={(CASE, "refused"): 320, (CASE, "further"): 320})
+        result = judge(rows("exact", 10), head, allowed={CASE: 320})
         self.assertIn("not in 10 head run", result.verdict)
         self.assertIn("exit 0 with a wrong tree in 0 base and 1 head runs", result.verdict)
 
@@ -245,11 +245,13 @@ class AllowFileTest(unittest.TestCase):
             file.write_text(json.dumps(content))
             return load_allowed(file)
 
-    def test_loads_both_kinds(self):
-        self.assertEqual(
-            self.load({"320": {"note": "No creation facts.", "refused": [CASE], "further": [RENAME_OVER]}}),
-            {(CASE, "refused"): 320, (RENAME_OVER, "further"): 320},
-        )
+    def test_loads_refusals(self):
+        self.assertEqual(self.load({"320": {"note": "No creation facts.", "refused": [CASE]}}), {CASE: 320})
+
+    def test_a_wrong_tree_cannot_be_accepted(self):
+        for entry in ({"further": [CASE]}, {"refused": [CASE], "further": [RENAME_OVER]}):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                self.load({"291": {"note": "Destination image missing.", **entry}})
 
     def test_rejects_entries_without_an_issue_a_note_or_an_exact_case(self):
         for content in (
@@ -268,13 +270,13 @@ class AllowFileTest(unittest.TestCase):
 
     def test_the_repository_file_only_accepts_refusals_without_the_preload_library(self):
         allowed = load_allowed(compare.HERE / "accepted-changes.json")
-        self.assertIn(("ebpf-lsm/carried-replace/hook/off/0", "refused"), allowed)
-        for case, kind in allowed:
-            self.assertEqual((case.split("/")[0], case.split("/")[2], kind), ("ebpf-lsm", "hook", "refused"))
+        self.assertIn("ebpf-lsm/carried-replace/hook/off/0", allowed)
+        for case in allowed:
+            self.assertEqual((case.split("/")[0], case.split("/")[2]), ("ebpf-lsm", "hook"))
 
     def test_reports_entries_that_were_not_needed(self):
         result = judge(rows("exact", 1), rows("exact", 1))
-        self.assertIn("Allowed but not seen", "\n".join(report([result], {(CASE, "refused"): 320}, 0.2)))
+        self.assertIn("Allowed but not seen", "\n".join(report([result], {CASE: 320}, 0.2)))
 
 
 if __name__ == "__main__":
