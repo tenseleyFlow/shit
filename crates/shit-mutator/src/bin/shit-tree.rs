@@ -69,6 +69,8 @@ struct Node {
     links: Vec<Bytes>,
     mtime: (i64, i64),
     rdev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unreadable: Vec<String>,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> Bytes {
@@ -96,21 +98,19 @@ fn snapshot(root: &Path) -> Result<Tree> {
         } else {
             hex(relative.as_os_str().as_bytes())
         };
-        let meta = path.symlink_metadata()?;
+        let meta = path
+            .symlink_metadata()
+            .with_context(|| format!("stat {}", path.display()))?;
         let kind = meta.file_type();
+        let mut unreadable = Vec::new();
         let (kind, content, target, rdev) = if kind.is_file() {
-            let mut hasher = blake3::Hasher::new();
-            let mut file = File::open(&path)?;
-            io::copy(&mut file, &mut hasher)?;
-            (
-                Kind::File,
-                Some(hasher.finalize().to_hex().to_string()),
-                None,
-                None,
-            )
+            let content = capture(hash_file(&path), &path, "content", &mut unreadable)?;
+            (Kind::File, content, None, None)
         } else if kind.is_dir() {
-            for child in path.read_dir()? {
-                pending.push(child?.path());
+            if let Some(children) = capture(path.read_dir(), &path, "children", &mut unreadable)? {
+                for child in children {
+                    pending.push(child?.path());
+                }
             }
             (Kind::Directory, None, None, None)
         } else if kind.is_symlink() {
@@ -138,8 +138,13 @@ fn snapshot(root: &Path) -> Result<Tree> {
                 .or_default()
                 .push(name.clone());
         }
-        let (xattrs, acl) = tree_metadata::read(&path, kind == Kind::Directory)
-            .with_context(|| format!("read attributes of {}", path.display()))?;
+        let (xattrs, acl) = capture(
+            tree_metadata::read(&path, kind == Kind::Directory),
+            &path,
+            "attributes",
+            &mut unreadable,
+        )?
+        .unwrap_or_default();
         tree.insert(
             name,
             Node {
@@ -154,6 +159,7 @@ fn snapshot(root: &Path) -> Result<Tree> {
                 links: Vec::new(),
                 mtime: (meta.mtime(), meta.mtime_nsec()),
                 rdev,
+                unreadable,
             },
         );
     }
@@ -164,6 +170,28 @@ fn snapshot(root: &Path) -> Result<Tree> {
         }
     }
     Ok(tree)
+}
+
+fn hash_file(path: &Path) -> io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    io::copy(&mut File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn capture<T>(
+    result: io::Result<T>,
+    path: &Path,
+    field: &str,
+    unreadable: &mut Vec<String>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            unreadable.push(field.to_owned());
+            Ok(None)
+        }
+        Err(error) => Err(error).with_context(|| format!("read {field} of {}", path.display())),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -194,6 +222,10 @@ fn diff<'a>(before: &'a Tree, after: &'a Tree) -> Vec<Difference<'a>> {
                     ("link-group", a.links != b.links),
                     ("mtime", a.mtime != b.mtime),
                     ("rdev", a.rdev != b.rdev),
+                    (
+                        "unreadable",
+                        !a.unreadable.is_empty() || !b.unreadable.is_empty(),
+                    ),
                 ]
                 .into_iter()
                 .filter_map(|(field, changed)| changed.then_some(field))
@@ -309,6 +341,7 @@ mod tests {
             ("link-group", |n| n.links = vec![hex(b"file"), hex(b"link")]),
             ("mtime", |n| n.mtime.1 ^= 1),
             ("rdev", |n| n.rdev = Some(1)),
+            ("unreadable", |n| n.unreadable.push("content".to_owned())),
         ];
         for (field, mutate) in fields {
             let mut changed = snapshot(root)?;
