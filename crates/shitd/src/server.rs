@@ -603,16 +603,17 @@ async fn handle(
             // Keep the active entry and kernel watch available until queued
             // shim notes have resolved and journaled. A subsequent PreExec
             // remains in the hook queue while this drain runs.
-            if let Some(shim) = shim_drain {
-                shim.drain().await;
-            }
+            let shim_close = match shim_drain {
+                Some(shim) => Some(shim.drain(session, Some(*seq)).await),
+                None => None,
+            };
             let shim_cut = next_ts();
             close_ctx
                 .live_baseline
                 .close_command_watch(command, shim_cut);
             if let Some(existing) = existing {
-                if let Some(shim) = shim_drain {
-                    shim.seal(command, shim_cut);
+                if let (Some(shim), Some(close)) = (shim_drain, &shim_close) {
+                    shim.seal(command, shim_cut, close);
                 }
                 active.remove(existing.pid, command);
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
@@ -631,6 +632,7 @@ async fn handle(
                     index,
                 );
             }
+            drop(shim_close);
             // R3 close barrier: tell the helper to stop watching and wait
             // for its UnwatchTreeFlushed marker before writing ended_at.
             // Capture responses for this command that were already on the
@@ -727,19 +729,21 @@ async fn handle(
         }
         HookMessage::SessionClose { .. } => {
             info!(%session, kind, "session close");
-            if let Some(shim) = shim_drain {
-                shim.drain().await;
-            }
+            let shim_close = match shim_drain {
+                Some(shim) => Some(shim.drain(session, None).await),
+                None => None,
+            };
             let shim_cut = next_ts();
             close_ctx
                 .live_baseline
                 .close_session_watches(session, shim_cut);
             let commands_without_post_exec = active.remove_session(session);
             for &command in &commands_without_post_exec {
-                if let Some(shim) = shim_drain {
-                    shim.seal(command, shim_cut);
+                if let (Some(shim), Some(close)) = (shim_drain, &shim_close) {
+                    shim.seal(command, shim_cut, close);
                 }
             }
+            drop(shim_close);
             finish_session_close(close_ctx, session, ts, commands_without_post_exec);
         }
     }

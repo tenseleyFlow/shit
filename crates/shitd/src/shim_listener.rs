@@ -65,6 +65,9 @@ use tracing::{debug, info, warn};
 const SHIM_BUF_MAX: usize = shit_proto::MAX_LARGE_FRAME_SIZE;
 const MAX_CONNECTIONS: usize = 256;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+// Bound a stuck journal write separately. Accepted repeat-path frames
+// took up to 103 ms to finish in the close-drain measurements.
+const INGEST_TIMEOUT: Duration = Duration::from_millis(500);
 const PENDING_PRE_EXEC_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) struct ShimState {
@@ -74,6 +77,8 @@ pub(crate) struct ShimState {
     live_baseline: Arc<LiveBaseline>,
     pending_pre_exec: Mutex<BTreeMap<CommandId, PendingPreExec>>,
     ingesting: Mutex<BTreeMap<CommandId, usize>>,
+    #[cfg(test)]
+    ingest_delay: Duration,
 }
 
 struct ReceivedNote {
@@ -103,6 +108,8 @@ impl ShimState {
             live_baseline,
             pending_pre_exec: Mutex::default(),
             ingesting: Mutex::default(),
+            #[cfg(test)]
+            ingest_delay: Duration::ZERO,
         }
     }
 
@@ -188,6 +195,8 @@ impl ShimState {
             Resolution::Pending(command) => return self.hold_for_pre_exec(command, received),
             Resolution::Unattributed => None,
         };
+        #[cfg(test)]
+        std::thread::sleep(self.ingest_delay);
         ingest_notification(
             &received.note,
             command,
@@ -210,13 +219,13 @@ impl ShimState {
         }
     }
 
-    fn seal(&self, command: CommandId, at: TimePoint) {
+    fn seal(&self, command: CommandId, at: TimePoint, ingest_timed_out: bool) {
         let still_writing = {
             let ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
             cache_closed_key(command, at.wallclock_unix_nanos);
             ingesting.contains_key(&command)
         };
-        if still_writing {
+        if ingest_timed_out || still_writing {
             journal_gap_once(&self.index, command, GapCause::CloseDrain, || {
                 "a shim notification was still being journaled when the command finished".into()
             });
@@ -231,7 +240,16 @@ pub(crate) struct ShimDrain {
 
 pub(crate) struct DrainRequest {
     deadline: Instant,
-    done: oneshot::Sender<()>,
+    session: uuid::Uuid,
+    command_seq: Option<u64>,
+    done: oneshot::Sender<CloseDrain>,
+}
+
+/// Keep the listener from admitting frames that completed after the read
+/// window until the hook task has sealed the closing commands.
+pub(crate) struct CloseDrain {
+    timed_out: bool,
+    _resume: Option<oneshot::Sender<()>>,
 }
 
 impl ShimDrain {
@@ -252,21 +270,55 @@ impl ShimDrain {
         }
     }
 
-    pub(crate) async fn drain(&self) {
+    pub(crate) async fn drain(&self, session: uuid::Uuid, command_seq: Option<u64>) -> CloseDrain {
         let (done, finished) = oneshot::channel();
         let deadline = Instant::now() + DRAIN_TIMEOUT;
         if let Ok(Ok(())) = tokio::time::timeout_at(
             deadline,
-            self.requests.send(DrainRequest { deadline, done }),
+            self.requests.send(DrainRequest {
+                deadline,
+                session,
+                command_seq,
+                done,
+            }),
         )
         .await
+            && let Ok(close) = finished.await
         {
-            let _ = tokio::time::timeout_at(deadline, finished).await;
+            return close;
+        }
+        CloseDrain {
+            timed_out: true,
+            _resume: None,
         }
     }
 
-    pub(crate) fn seal(&self, command: CommandId, at: TimePoint) {
-        self.state.seal(command, at);
+    pub(crate) fn seal(&self, command: CommandId, at: TimePoint, drain: &CloseDrain) {
+        self.state.seal(command, at, drain.timed_out);
+    }
+}
+
+struct ReadFrame {
+    stream: UnixStream,
+    peer_uid: Option<u32>,
+    bytes: Vec<u8>,
+    received: Instant,
+    ts: TimePoint,
+}
+
+#[derive(Default)]
+struct Connections {
+    reading: JoinSet<Option<ReadFrame>>,
+    ingesting: JoinSet<anyhow::Result<()>>,
+}
+
+impl Connections {
+    fn has_space(&self) -> bool {
+        self.reading.len() + self.ingesting.len() < MAX_CONNECTIONS
+    }
+
+    fn ingest(&mut self, frame: ReadFrame, state: &Arc<ShimState>) {
+        self.ingesting.spawn(ingest_frame(frame, Arc::clone(state)));
     }
 }
 
@@ -294,15 +346,31 @@ pub async fn serve(
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     info!(path = %sock_path.display(), "shim listener listening");
 
-    let mut connections = JoinSet::new();
+    let mut connections = Connections::default();
     loop {
         tokio::select! {
-            Some(request) = requests.recv() => drain_listener(&raw_listener, &state, &mut connections, request).await,
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
+            Some(request) = requests.recv() => {
+                let started = Instant::now();
+                let (timed_out, deferred) =
+                    drain_listener(&raw_listener, &state, &mut connections, &request, started).await;
+                let (resume, sealed) = oneshot::channel();
+                if request.done.send(CloseDrain { timed_out, _resume: Some(resume) }).is_ok() {
+                    let _ = sealed.await;
+                }
+                for frame in deferred {
+                    connections.ingest(frame, &state);
+                }
+            },
+            Some(result) = connections.reading.join_next(), if !connections.reading.is_empty() => {
+                if let Some(frame) = read_result(result) {
+                    connections.ingest(frame, &state);
+                }
+            }
+            Some(result) = connections.ingesting.join_next(), if !connections.ingesting.is_empty() => {
                 report_connection_result(result);
             }
-            res = listener.accept(), if connections.len() < MAX_CONNECTIONS => match res {
-                Ok((stream, _addr)) => start_connection(&mut connections, stream, &state),
+            res = listener.accept(), if connections.has_space() => match res {
+                Ok((stream, _addr)) => { connections.reading.spawn(read_frame(stream)); }
                 Err(e) => {
                     warn!(err = %e, "shim accept failed");
                 }
@@ -316,12 +384,14 @@ pub async fn serve(
     }
 }
 
-fn start_connection(
-    connections: &mut JoinSet<anyhow::Result<()>>,
-    stream: UnixStream,
-    state: &Arc<ShimState>,
-) {
-    connections.spawn(handle_one(stream, Arc::clone(state)));
+fn read_result(result: Result<Option<ReadFrame>, tokio::task::JoinError>) -> Option<ReadFrame> {
+    match result {
+        Ok(frame) => frame,
+        Err(e) => {
+            warn!(err = %e, "shim frame reader failed");
+            None
+        }
+    }
 }
 
 fn report_connection_result(result: Result<anyhow::Result<()>, tokio::task::JoinError>) {
@@ -335,21 +405,24 @@ fn report_connection_result(result: Result<anyhow::Result<()>, tokio::task::Join
 async fn drain_listener(
     listener: &std::os::unix::net::UnixListener,
     state: &Arc<ShimState>,
-    connections: &mut JoinSet<anyhow::Result<()>>,
-    request: DrainRequest,
-) {
-    while let Some(result) = connections.try_join_next() {
+    connections: &mut Connections,
+    request: &DrainRequest,
+    started: Instant,
+) -> (bool, Vec<ReadFrame>) {
+    while let Some(result) = connections.ingesting.try_join_next() {
         report_connection_result(result);
     }
     // Consult the kernel accept queue directly. The Tokio reactor may have
     // received the hook wakeup before it sees readiness on the shim socket.
-    while connections.len() < MAX_CONNECTIONS && Instant::now() < request.deadline {
+    while connections.has_space() && Instant::now() < request.deadline {
         match listener.accept() {
             Ok((stream, _)) => match stream
                 .set_nonblocking(true)
                 .and_then(|()| UnixStream::from_std(stream))
             {
-                Ok(stream) => start_connection(connections, stream, state),
+                Ok(stream) => {
+                    connections.reading.spawn(read_frame(stream));
+                }
                 Err(e) => warn!(err = %e, "could not register queued shim connection"),
             },
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -359,19 +432,52 @@ async fn drain_listener(
             }
         }
     }
-    // Already accepted streams may still be reading or writing to the journal.
-    // On timeout, leave the tasks alive so they can ACK and classify late frames.
+    let mut deferred = Vec::new();
+    let mut admit = |frame: ReadFrame, connections: &mut Connections| {
+        if frame.received <= request.deadline {
+            connections.ingest(frame, state);
+        } else {
+            deferred.push(frame);
+        }
+    };
+    while Instant::now() < request.deadline
+        && let Ok(Some(result)) =
+            tokio::time::timeout_at(request.deadline, connections.reading.join_next()).await
+    {
+        if let Some(frame) = read_result(result) {
+            admit(frame, connections);
+        }
+    }
+    // A task may have read a complete frame before the cutoff but only
+    // have become visible to this join after the timer woke us.
+    while let Some(result) = connections.reading.try_join_next() {
+        if let Some(frame) = read_result(result) {
+            admit(frame, connections);
+        }
+    }
+
+    let read_finished = Instant::now();
+    let accepted = connections.ingesting.len();
+    let ingest_deadline = read_finished + INGEST_TIMEOUT;
     while let Ok(Some(result)) =
-        tokio::time::timeout_at(request.deadline, connections.join_next()).await
+        tokio::time::timeout_at(ingest_deadline, connections.ingesting.join_next()).await
     {
         report_connection_result(result);
     }
-    let _ = request.done.send(());
+    let timed_out = !connections.ingesting.is_empty();
+    debug!(
+        session = %request.session,
+        command_seq = request.command_seq.unwrap_or(0),
+        read_ms = read_finished.duration_since(started).as_secs_f64() * 1000.0,
+        ingest_ms = read_finished.elapsed().as_secs_f64() * 1000.0,
+        accepted,
+        timed_out,
+        "shim close drain"
+    );
+    (timed_out, deferred)
 }
 
-/// Per-connection handler. One notification → resolve/reserve order →
-/// ack → best-effort ingest → close.
-async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Result<()> {
+async fn read_frame(mut stream: UnixStream) -> Option<ReadFrame> {
     // W06.A.4.1: dynamic-allocation buffer. Read the 4-byte u32 BE
     // length prefix exactly, then allocate a buffer sized to the
     // declared frame and `read_exact` the body. Wire format:
@@ -405,11 +511,11 @@ async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Re
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             debug!(err = %e, "shim length-prefix read failed (peer hung up early?)");
-            return Ok(());
+            return None;
         }
         Err(_elapsed) => {
             debug!("shim length-prefix read timed out after 10s");
-            return Ok(());
+            return None;
         }
     }
     let body_len = u32::from_be_bytes(len_buf) as usize;
@@ -420,7 +526,7 @@ async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Re
             max = SHIM_BUF_MAX,
             "shim notification declared length exceeds SHIM_BUF_MAX"
         );
-        return Ok(());
+        return None;
     }
     let mut buf = vec![0u8; frame_total];
     buf[..4].copy_from_slice(&len_buf);
@@ -428,20 +534,38 @@ async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Re
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             warn!(err = %e, declared = frame_total, "shim body read failed");
-            return Ok(());
+            return None;
         }
         Err(_elapsed) => {
             warn!(declared = frame_total, "shim body read timed out after 10s");
-            return Ok(());
+            return None;
         }
     }
     // Stamp a complete frame before dispatching potentially slow file and
     // index operations to the blocking pool, and before any ACK.
-    let ts = crate::server::next_ts();
+    Some(ReadFrame {
+        stream,
+        peer_uid,
+        bytes: buf,
+        received: Instant::now(),
+        ts: crate::server::next_ts(),
+    })
+}
+
+/// Resolve a complete frame before acknowledging it. Evidence is
+/// journaled before ACK, ordinary notifications after ACK.
+async fn ingest_frame(frame: ReadFrame, state: Arc<ShimState>) -> anyhow::Result<()> {
+    let ReadFrame {
+        mut stream,
+        peer_uid,
+        bytes,
+        ts,
+        ..
+    } = frame;
     let prepared = tokio::task::spawn_blocking({
         let state = Arc::clone(&state);
         move || {
-            let note = decode_shim_notification(&buf)?;
+            let note = decode_shim_notification(&bytes)?;
             let unlink_stat = pre_syscall_unlink_stat(&note);
             // Resolve before ACK so that unkeyed senders are still alive
             // for the ancestry walk, and lstat before the real unlink runs.
@@ -452,7 +576,7 @@ async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Re
                     note,
                     ts,
                     unlink_stat,
-                    frame_size: frame_total,
+                    frame_size: bytes.len(),
                 },
                 resolution,
             ))
@@ -524,6 +648,14 @@ async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Re
 
     if let Some(received) = received {
         tokio::task::spawn_blocking(move || state.ingest(received, resolution)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn handle_one(stream: UnixStream, state: Arc<ShimState>) -> anyhow::Result<()> {
+    if let Some(frame) = read_frame(stream).await {
+        ingest_frame(frame, state).await?;
     }
     Ok(())
 }
@@ -2525,18 +2657,22 @@ mod tests {
                 .write_all(&shit_proto::encode_shim_frame(&note).unwrap())
                 .unwrap();
         }
-        let (done, finished) = oneshot::channel();
-        drain_listener(
+        let (done, _) = oneshot::channel();
+        let started = Instant::now();
+        let (timed_out, deferred) = drain_listener(
             &listener,
             &state,
-            &mut JoinSet::new(),
-            DrainRequest {
-                deadline: Instant::now() + Duration::from_secs(2),
+            &mut Connections::default(),
+            &DrainRequest {
+                deadline: started + Duration::from_secs(2),
+                session: command.session,
+                command_seq: Some(command.seq),
                 done,
             },
+            started,
         )
         .await;
-        finished.await.unwrap();
+        assert!(!timed_out && deferred.is_empty());
         let current = kinds_of(&index, command);
         assert!(
             matches!(current.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path, .. })] if path == &paths[0]),
@@ -2550,6 +2686,54 @@ mod tests {
         assert!(
             matches!(later.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path, .. })] if path == &paths[1]),
             "{later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_a_read_frame_to_finish_slow_ingest() {
+        use std::io::Write;
+
+        let (tmp, index, command) = keyed_fixture(false);
+        let mut state = ShimState::new(
+            Arc::clone(&index),
+            fresh_blob_store(tmp.path()),
+            Arc::new(ActiveCommands::new()),
+            Arc::new(LiveBaseline::new()),
+        );
+        state.ingest_delay = DRAIN_TIMEOUT + Duration::from_millis(30);
+        let state = Arc::new(state);
+        let sock = tmp.path().join("slow.sock");
+        let listener = UnixListener::bind(&sock).unwrap().into_std().unwrap();
+        let path = tmp.path().join("slow");
+        let mut note = mkfifo_note(exited_pid(), path.to_str().unwrap());
+        note.command_key = Some(key_of(command));
+        StdUnixStream::connect(&sock)
+            .unwrap()
+            .write_all(&shit_proto::encode_shim_frame(&note).unwrap())
+            .unwrap();
+
+        let (done, _) = oneshot::channel();
+        let started = Instant::now();
+        let (timed_out, deferred) = drain_listener(
+            &listener,
+            &state,
+            &mut Connections::default(),
+            &DrainRequest {
+                deadline: started + DRAIN_TIMEOUT,
+                session: command.session,
+                command_seq: Some(command.seq),
+                done,
+            },
+            started,
+        )
+        .await;
+        assert!(started.elapsed() > DRAIN_TIMEOUT);
+        assert!(!timed_out && deferred.is_empty());
+        state.seal(command, crate::server::next_ts(), timed_out);
+        let kinds = kinds_of(&index, command);
+        assert!(
+            matches!(kinds.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path: created, .. })] if created == &path),
+            "{kinds:?}"
         );
     }
 
@@ -2573,25 +2757,37 @@ mod tests {
         client.write_all(&frame[..4]).await.unwrap();
 
         let (done, _) = oneshot::channel();
-        let mut connections = JoinSet::new();
-        tokio::time::timeout(
+        let mut connections = Connections::default();
+        let started = Instant::now();
+        let (timed_out, deferred) = tokio::time::timeout(
             Duration::from_secs(1),
             drain_listener(
                 &listener,
                 &state,
                 &mut connections,
-                DrainRequest {
-                    deadline: Instant::now() + DRAIN_TIMEOUT,
+                &DrainRequest {
+                    deadline: started + DRAIN_TIMEOUT,
+                    session: command.session,
+                    command_seq: Some(command.seq),
                     done,
                 },
+                started,
             ),
         )
         .await
         .expect("an incomplete frame delayed the close");
-        assert_eq!(connections.len(), 1);
-        state.seal(command, crate::server::next_ts());
+        assert!(!timed_out && deferred.is_empty());
+        assert_eq!(connections.reading.len(), 1);
+        state.seal(command, crate::server::next_ts(), timed_out);
         client.write_all(&frame[4..]).await.unwrap();
-        connections.join_next().await.unwrap().unwrap().unwrap();
+        let late = connections
+            .reading
+            .join_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        ingest_frame(late, state).await.unwrap();
         let mut ack = Vec::new();
         client.read_to_end(&mut ack).await.unwrap();
         assert!(matches!(decode_frame(&ack).unwrap(), ShimAck::Allow));
