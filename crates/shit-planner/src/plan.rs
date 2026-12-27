@@ -30,7 +30,9 @@ use crate::inverse::{
 };
 use crate::probe::StateProbe;
 use crate::store::PlannerStore;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Planner knobs the daemon sets from its configuration.
@@ -45,6 +47,57 @@ pub struct PlanOptions {
 }
 
 pub fn plan(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+) -> UndoPlan {
+    let probe = PlanningProbe {
+        probe,
+        failures: RefCell::default(),
+    };
+    let mut plan = plan_inner(command, events, &probe, store);
+    for (path, err) in probe.failures.into_inner() {
+        plan.nodes.push(PlanNode {
+            op: InverseOp::Refuse {
+                class: "path-unverified".into(),
+                reason: format!("{}: {err}", path.display()),
+                remediation: None,
+            },
+            cohort: plan.nodes.last().map_or(0, |node| node.cohort),
+            conflict: None,
+        });
+    }
+    plan
+}
+
+struct PlanningProbe<'a> {
+    probe: &'a dyn StateProbe,
+    failures: RefCell<BTreeMap<PathBuf, io::Error>>,
+}
+
+impl StateProbe for PlanningProbe<'_> {
+    fn stat(&self, path: &Path) -> Option<crate::ProbeStat> {
+        self.probe.checked_stat(path).unwrap_or_else(|err| {
+            self.failures.borrow_mut().insert(path.to_path_buf(), err);
+            None
+        })
+    }
+
+    fn content_hash(&self, path: &Path) -> Option<crate::BlobHash> {
+        self.probe.content_hash(path)
+    }
+
+    fn checked_content_hash(&self, path: &Path) -> io::Result<Option<crate::BlobHash>> {
+        self.probe.checked_content_hash(path)
+    }
+
+    fn has_projected_content_change(&self, path: &Path) -> bool {
+        self.probe.has_projected_content_change(path)
+    }
+}
+
+fn plan_inner(
     command: CommandRecord,
     events: &[CaptureEvent],
     probe: &dyn StateProbe,
@@ -1738,22 +1791,42 @@ fn emit_for_event(
             // content hash and the current content doesn't match, the user has
             // edited the file since our command — applying the restore would
             // clobber those edits. Surface as Hard so the user must opt in.
-            if conflict.is_none()
+            let projected_content = probe.has_projected_content_change(path);
+            if (conflict.is_none() || projected_content)
                 && let Some(expected_post) = post_content_hash
             {
-                let reason = match probe.content_hash(path) {
-                    Some(current) if &current != expected_post => Some(format!(
-                        "{} has been modified since the original command; \
-                         restore would overwrite the later edits",
-                        path.display()
-                    )),
-                    None if probe.has_projected_content_change(path) => Some(format!(
-                        "{}: cannot verify post-command content after the planned truncation",
-                        path.display()
-                    )),
-                    _ => None,
-                };
-                conflict = reason.map(|detail| Conflict::Hard { detail });
+                let current = probe.checked_content_hash(path).and_then(|current| {
+                    if current.is_none() && projected_content {
+                        return Err(io::Error::other(
+                            "cannot verify projected post-command content",
+                        ));
+                    }
+                    Ok(current)
+                });
+                match current {
+                    Ok(Some(current)) if &current != expected_post => {
+                        conflict = Some(Conflict::Hard {
+                            detail: format!(
+                                "{} has been modified since the original command; \
+                                 restore would overwrite the later edits",
+                                path.display()
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        nodes.push(PlanNode {
+                            op: InverseOp::Refuse {
+                                class: "path-unverified".into(),
+                                reason: format!("{}: {err}", path.display()),
+                                remediation: None,
+                            },
+                            cohort: 0,
+                            conflict: None,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
             }
             nodes.push(PlanNode {
                 op: InverseOp::RestoreContent {

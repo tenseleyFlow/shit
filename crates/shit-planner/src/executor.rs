@@ -418,6 +418,11 @@ pub trait InverseOpExecutor {
         Ok(())
     }
 
+    /// Source for projecting the bytes of a content restore.
+    fn restore_blobs(&self) -> Option<&dyn BlobReader> {
+        None
+    }
+
     /// Apply the op. The implementor is responsible for:
     /// - probing the live state and emitting `Conflict { .. }` when the
     ///   state isn't what was captured (subject to `policy`),

@@ -111,14 +111,14 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     executor_for: impl Fn(&CommandRecord) -> E,
     options: &UndoOptions,
 ) -> Vec<ExecutionReport> {
-    let mut state = ProjectedState::new(probe).with_blobs(blobs);
+    let mut state = ProjectedState::new(probe).with_blobs(Some(blobs));
     let mut prepared = Vec::new();
     for (command, events) in commands {
         let executor = executor_for(&command);
         let plan = crate::plan(command, &events, &state, store);
         let orch =
             Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
-        let preflight = orch.prepare(&plan, &mut state, options.policy);
+        let preflight = orch.prepare(&plan, &mut state, options.policy, Dispatch::Serial);
         prepared.push((plan, executor, preflight));
     }
 
@@ -159,6 +159,41 @@ struct Preflight {
     records: Vec<Option<ExecutionRecord>>,
     conflicts: Vec<Option<Conflict>>,
     file_effects: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Serial,
+    Parallel,
+}
+
+impl Dispatch {
+    fn abort_boundary(self, nodes: &[PlanNode], index: usize) -> usize {
+        match self {
+            Self::Serial => index + 1,
+            Self::Parallel => {
+                let cohort = nodes[index].cohort;
+                index
+                    + nodes[index..]
+                        .iter()
+                        .take_while(|n| n.cohort == cohort)
+                        .count()
+            }
+        }
+    }
+}
+
+fn content_dependency(nodes: &[PlanNode], index: usize) -> Option<usize> {
+    let previous = index.checked_sub(1)?;
+    let InverseOp::RestoreMetadata { path, inode, .. } = &nodes[index].op else {
+        return None;
+    };
+    matches!(
+        &nodes[previous].op,
+        InverseOp::RestoreContent { path: content_path, inode: content_inode, .. }
+            if path == content_path && inode == content_inode
+    )
+    .then_some(previous)
 }
 
 impl Preflight {
@@ -293,13 +328,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         plan: &UndoPlan,
         state: &mut ProjectedState<'_>,
         policy: ConflictPolicy,
+        dispatch: Dispatch,
     ) -> Preflight {
         let mut preflight = Preflight {
             records: vec![None; plan.nodes.len()],
             conflicts: vec![None; plan.nodes.len()],
             file_effects: Vec::new(),
         };
-        let mut aborted = false;
+        let mut abort_at = plan.nodes.len();
         for (op_index, node) in plan.nodes.iter().enumerate() {
             let op = &node.op;
             if self.filtered_out(op) {
@@ -319,6 +355,20 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 ));
                 continue;
             }
+            if let Some(dependency) = content_dependency(&plan.nodes, op_index)
+                && preflight.records[dependency]
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.op, InverseOp::Refuse { .. }))
+            {
+                preflight.records[op_index] = Some(ExecutionRecord {
+                    op_index,
+                    op: op.clone(),
+                    tier: op.tier(),
+                    outcome_kind: OutcomeKind::Skipped,
+                    detail: Some("the corresponding content restore was refused".into()),
+                });
+                continue;
+            }
             if let Err(reason) = self.executor.verify_sources(op) {
                 preflight.records[op_index] = Some(refusal_record(
                     op_index,
@@ -328,15 +378,35 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 ));
                 continue;
             }
+            if op.tier() == InverseTier::Files {
+                let paths = match op {
+                    InverseOp::Rename { from, to } => [Some(from.as_path()), Some(to.as_path())],
+                    InverseOp::CreateHardlink { source, target } => {
+                        [Some(source.as_path()), Some(target.as_path())]
+                    }
+                    _ => [op.primary_path(), None],
+                };
+                if let Some(reason) = paths.into_iter().flatten().find_map(|path| {
+                    state
+                        .checked_stat(path)
+                        .err()
+                        .map(|err| format!("{}: {err}", path.display()))
+                }) {
+                    preflight.records[op_index] =
+                        Some(refusal_record(op_index, "path-unverified", reason, None));
+                    continue;
+                }
+            }
             let conflict = conflict_for(state, node);
-            let applies = !aborted && (conflict.is_none() || policy == ConflictPolicy::Force);
+            let applies =
+                op_index < abort_at && (conflict.is_none() || policy == ConflictPolicy::Force);
             if policy == ConflictPolicy::Abort
                 && matches!(
                     conflict,
                     Some(Conflict::Hard { .. } | Conflict::Phantom { .. })
                 )
             {
-                aborted = true;
+                abort_at = abort_at.min(dispatch.abort_boundary(&plan.nodes, op_index));
             }
             preflight.conflicts[op_index] = conflict;
             if !applies || op.tier() != InverseTier::Files {
@@ -378,10 +448,38 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                         }
                     }
                 }
+                InverseOp::FileExtend { path, truncate_to } => {
+                    let short = match state.file_size(path) {
+                        Ok(Some(size)) if size < *truncate_to => Some(format!(
+                            "{} is {size} bytes, shorter than the recorded pre-append size of {truncate_to} bytes",
+                            path.display()
+                        )),
+                        Err(err) => Some(format!("{}: cannot verify size: {err}", path.display())),
+                        Ok(None) => Some(format!("{}: append source is missing", path.display())),
+                        _ => None,
+                    };
+                    if let Some(reason) = short {
+                        preflight.records[op_index] = Some(refusal_record(
+                            op_index,
+                            "append-source-unverified",
+                            reason,
+                            None,
+                        ));
+                        continue;
+                    }
+                }
                 _ => {}
             }
+            if let Err(err) = state.apply(op) {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "path-unverified",
+                    format!("{op:?}: {err}"),
+                    None,
+                ));
+                continue;
+            }
             preflight.file_effects.push(op_index);
-            state.apply(op);
         }
         preflight
     }
@@ -414,9 +512,15 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         E: Sync,
         P: Sync,
     {
-        let preflight = self.prepare(plan, &mut ProjectedState::new(self.probe), policy);
+        let mut state = ProjectedState::new(self.probe).with_blobs(self.executor.restore_blobs());
+        let preflight = self.prepare(plan, &mut state, policy, Dispatch::Parallel);
         if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
+        }
+        // Cohorts are assigned from journal spellings. Resolved aliases
+        // can introduce dependencies the original partition did not see.
+        if state.followed_alias() {
+            return self.run(plan, dry_run, policy);
         }
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<Option<ExecutionRecord>> = vec![None; plan.nodes.len()];
@@ -570,7 +674,12 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
 
     /// Walk the plan in node order.
     pub fn run(&self, plan: &UndoPlan, dry_run: bool, policy: ConflictPolicy) -> ExecutionReport {
-        let preflight = self.prepare(plan, &mut ProjectedState::new(self.probe), policy);
+        let preflight = self.prepare(
+            plan,
+            &mut ProjectedState::new(self.probe).with_blobs(self.executor.restore_blobs()),
+            policy,
+            Dispatch::Serial,
+        );
         if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }

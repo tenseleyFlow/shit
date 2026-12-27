@@ -78,6 +78,10 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         Ok(())
     }
 
+    fn restore_blobs(&self) -> Option<&dyn BlobReader> {
+        Some(self.blob_reader)
+    }
+
     fn execute(&self, op: &InverseOp, dry_run: bool, _policy: ConflictPolicy) -> ExecutionOutcome {
         if !self.supports(op) {
             return ExecutionOutcome::Failed {

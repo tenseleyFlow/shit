@@ -11,23 +11,45 @@ use crate::inode::{BlobHash, InodeRef};
 use crate::metadata::FileMetadata;
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub trait StateProbe {
     /// Stat the path. Returns `None` when the path doesn't exist.
     fn stat(&self, path: &Path) -> Option<ProbeStat>;
 
+    /// Distinguish an absent entry from one that could not be inspected.
+    fn checked_stat(&self, path: &Path) -> io::Result<Option<ProbeStat>> {
+        Ok(self.stat(path))
+    }
+
     /// Hash the current content of the path (blake3). Returns `None` when
     /// the path doesn't exist or isn't a regular file.
     fn content_hash(&self, path: &Path) -> Option<BlobHash>;
+
+    fn checked_content_hash(&self, path: &Path) -> io::Result<Option<BlobHash>> {
+        Ok(self.content_hash(path))
+    }
 
     fn content_hash_prefix(&self, _path: &Path, _bytes: u64) -> Option<BlobHash> {
         None
     }
 
+    fn checked_content_hash_prefix(&self, path: &Path, bytes: u64) -> io::Result<Option<BlobHash>> {
+        Ok(self.content_hash_prefix(path, bytes))
+    }
+
     /// An earlier projected operation changed the bytes on this path.
     fn has_projected_content_change(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// Live namespaces may resolve more than one spelling to a directory entry.
+    fn may_alias_paths(&self) -> bool {
+        false
+    }
+
+    fn read_link(&self, _path: &Path) -> io::Result<PathBuf> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Cheap existence check; defaults to `stat(...).is_some()` but can be
