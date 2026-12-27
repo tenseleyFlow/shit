@@ -43,21 +43,19 @@ impl StateProbe for LiveStateProbe {
         !matches!(linux_casefold(dir), Ok(Some(false)))
     }
 
+    #[cfg(target_os = "linux")]
     fn same_missing_name(&self, dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
-        let temp_root = Path::new("/tmp");
-        #[cfg(target_os = "linux")]
         let casefold = linux_casefold(dir)?;
-        #[cfg(target_os = "linux")]
         if casefold == Some(false) {
             return Ok(first == second);
         }
-        if std::fs::metadata(dir)?.dev() != std::fs::metadata(temp_root)?.dev() {
+        let temp_root = std::env::temp_dir();
+        if std::fs::metadata(dir)?.dev() != std::fs::metadata(&temp_root)?.dev() {
             return Err(io::Error::other(
                 "no private temporary directory on the same filesystem",
             ));
         }
         let scratch = tempfile::tempdir_in(temp_root)?;
-        #[cfg(target_os = "linux")]
         if casefold != linux_casefold(scratch.path())? {
             return Err(io::Error::other(
                 "temporary directory has different filename lookup rules",
@@ -74,6 +72,33 @@ impl StateProbe for LiveStateProbe {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn names_may_alias(&self, dir: &Path) -> bool {
+        !matches!(bsd_name_lookup(dir), Ok(BsdNameLookup::Bytewise))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn same_missing_name(&self, dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
+        if first == second {
+            return Ok(true);
+        }
+        match bsd_name_lookup(dir)? {
+            BsdNameLookup::Bytewise | BsdNameLookup::DefaultBytewise => Ok(false),
+            #[cfg(target_os = "macos")]
+            BsdNameLookup::AppleUnicode { case_sensitive }
+                if first.as_encoded_bytes().is_ascii() && second.as_encoded_bytes().is_ascii() =>
+            {
+                Ok(!case_sensitive
+                    && first
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(second.as_encoded_bytes()))
+            }
+            _ => Err(io::Error::other(
+                "cannot compare absent names using this directory's filename lookup rules",
+            )),
+        }
+    }
+
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
         std::fs::read_link(path)
     }
@@ -83,8 +108,6 @@ impl StateProbe for LiveStateProbe {
     }
 
     fn checked_stat(&self, path: &Path) -> io::Result<Option<ProbeStat>> {
-        use std::os::unix::fs::MetadataExt;
-
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if absent(&err) => return Ok(None),
@@ -114,7 +137,6 @@ impl StateProbe for LiveStateProbe {
     }
 
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
-        use std::os::unix::fs::MetadataExt;
         let Some(parent) = path.parent() else {
             return Ok(None);
         };
@@ -164,6 +186,74 @@ fn absent(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+enum BsdNameLookup {
+    Bytewise,
+    /// Use the case-sensitive default for missing names, while allowing
+    /// ordinary filesystem lookups to establish aliases of live names.
+    DefaultBytewise,
+    #[cfg(target_os = "macos")]
+    AppleUnicode {
+        case_sensitive: bool,
+    },
+    OtherFolding,
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn bsd_name_lookup(dir: &Path) -> io::Result<BsdNameLookup> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and info is writable statfs storage.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statfs succeeded and f_fstypename is a NUL-terminated string.
+    let info = unsafe { info.assume_init() };
+    let kind = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_bytes();
+
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: path is NUL-terminated and the query does not write through it.
+        let sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if matches!(kind, b"apfs" | b"hfs") {
+            // Both volumes can alias Unicode spellings, even with case
+            // sensitivity enabled. pathconf answers only the case question.
+            return Ok(match sensitive {
+                0 | 1 => BsdNameLookup::AppleUnicode {
+                    case_sensitive: sensitive == 1,
+                },
+                _ => BsdNameLookup::OtherFolding,
+            });
+        }
+        if sensitive == 0 {
+            return Ok(BsdNameLookup::OtherFolding);
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // FreeBSD 15 added this ABI constant. FreeBSD 14 and filesystems
+        // without support leave the rule unknown. UFS and default ZFS
+        // datasets use bytewise lookup. This query cannot report ZFS's
+        // independent normalization setting.
+        const PC_CASE_INSENSITIVE: libc::c_int = 70;
+        // SAFETY: path is NUL-terminated and the query does not write through it.
+        if unsafe { libc::pathconf(path.as_ptr(), PC_CASE_INSENSITIVE) } == 1 {
+            return Ok(BsdNameLookup::OtherFolding);
+        }
+    }
+    if matches!(kind, b"msdos" | b"msdosfs" | b"exfat") {
+        return Ok(BsdNameLookup::OtherFolding);
+    }
+    Ok(if kind == b"ufs" {
+        BsdNameLookup::Bytewise
+    } else {
+        BsdNameLookup::DefaultBytewise
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -236,6 +326,31 @@ mod tests {
         let p = LiveStateProbe::new();
         assert!(p.stat(Path::new("/no/such/path/shit-test")).is_none());
         assert!(!p.exists(Path::new("/no/such/path/shit-test")));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn compare_missing_names_in_the_target_filesystem_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let same = |first, second| {
+            LiveStateProbe.same_missing_name(dir.path(), OsStr::new(first), OsStr::new(second))
+        };
+        let modified = dir.path().metadata().unwrap().modified().unwrap();
+        assert!(same("Report", "Report").unwrap());
+        assert!(!same("Report", "Package").unwrap());
+        #[cfg(target_os = "freebsd")]
+        assert!(!same("Report", "report").unwrap());
+        assert_eq!(dir.path().metadata().unwrap().modified().unwrap(), modified);
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::write(dir.path().join("Report"), b"probe").unwrap();
+            let folds_case = dir.path().join("report").exists();
+            std::fs::remove_file(dir.path().join("Report")).unwrap();
+            let modified = dir.path().metadata().unwrap().modified().unwrap();
+            assert_eq!(same("Report", "report").unwrap(), folds_case);
+            assert_eq!(dir.path().metadata().unwrap().modified().unwrap(), modified);
+        }
+        assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]
