@@ -1478,7 +1478,7 @@ fn time_point_to_unix_nanos(tp: shit_planner::TimePoint) -> i64 {
 fn folder_checkpoint_scope(events: &[shit_planner::events::CaptureEvent]) -> Option<String> {
     use shit_planner::events::CaptureEventKind;
     events.iter().find_map(|row| {
-        let CaptureEventKind::FolderCheckpoint { root } = &row.kind else {
+        let CaptureEventKind::FolderCheckpoint { root, .. } = &row.kind else {
             return None;
         };
         Some(format!(

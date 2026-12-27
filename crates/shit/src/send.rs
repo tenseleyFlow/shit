@@ -331,6 +331,7 @@ pub fn run(kind: HookSendKind) -> Result<()> {
                 seq,
                 exit_code,
                 ts_unix_nanos: ts_now(),
+                cwd: post_exec_cwd(),
             },
             sock,
             None,
@@ -719,6 +720,21 @@ fn read_shell_state_from_stdin() -> Result<(Vec<(String, String)>, Vec<(String, 
         }
     }
     Ok((opts, aliases))
+}
+
+fn post_exec_cwd() -> Option<shit_proto::entry_evidence::Id> {
+    #[cfg(target_os = "macos")]
+    {
+        let stat = stat_cwd(std::path::Path::new("."))?;
+        Some(shit_proto::entry_evidence::Id {
+            dev: stat.0,
+            inode: stat.1,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 fn stat_cwd(cwd: &std::path::Path) -> Option<(u64, u64)> {

@@ -540,7 +540,12 @@ fn handle(
                 );
             }
         }
-        HookMessage::PostExec { seq, exit_code, .. } => {
+        HookMessage::PostExec {
+            seq,
+            exit_code,
+            cwd: _cwd,
+            ..
+        } => {
             info!(%session, kind, seq, exit_code, "post-exec");
             let command = CommandId { session, seq: *seq };
             // L5 (review round 5, item 2): shim notes timestamped before
@@ -571,7 +576,8 @@ fn handle(
                         .watch_ready
                         .as_ref()
                         .is_some_and(|map| map.wait_was_observed(command));
-                    checkpoints.finish(command, existing.pid, ready, index, blobs);
+                    let cwd = _cwd.map(|id| shit_planner::InodeRef::new(id.dev, id.inode));
+                    checkpoints.finish(command, cwd, ready, index, blobs);
                 }
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
                 // can't observe xattr changes under cap_enter
@@ -826,6 +832,7 @@ mod close_barrier_tests {
                 seq: 30,
                 exit_code: 0,
                 ts_unix_nanos: 0,
+                cwd: None,
             },
             &index,
             &EnvPreStash::new(),
@@ -862,6 +869,7 @@ mod close_barrier_tests {
                     seq: 31,
                     exit_code,
                     ts_unix_nanos: 0,
+                    cwd: None,
                 },
                 &index,
                 &EnvPreStash::new(),

@@ -886,7 +886,7 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             blob_hash: None,
             post_content_hash: None,
         },
-        K::FolderCheckpoint { root } => Denormalized {
+        K::FolderCheckpoint { root, .. } => Denormalized {
             discriminant: "FolderCheckpoint",
             dev: None,
             inode: None,

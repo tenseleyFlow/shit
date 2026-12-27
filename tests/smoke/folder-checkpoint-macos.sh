@@ -6,18 +6,24 @@
 # SMOKE_RUNNER_HINT: macos-15
 # SMOKE_TIMEOUT_SEC: 240
 
-SHIT_REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-export SHIT_REPO_ROOT
-source "${SHIT_REPO_ROOT}/tests/smoke/lib.sh"
-
+set -euo pipefail
 if [ "$(uname -s)" != Darwin ]; then
-    smoke_log "SKIP: folder checkpoint requires macOS"
+    printf '%s\n' "SKIP: folder checkpoint requires macOS"
     exit 0
 fi
 
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+: "${SHIT_SMOKE_BIN_DIR:=${repo}/target/release}"
+# Pass an explicit template because macOS mktemp -t can choose a path
+# longer than Darwin's sun_path once the helper appends its socket name.
+SHIT_SMOKE_TMP="$(mktemp -d /private/tmp/shit-smoke.XXXXXX)"
+trap 'rm -rf -- "${SHIT_SMOKE_TMP}"' EXIT
 export SHIT_SMOKE_TMP SHIT_SMOKE_BIN_DIR
+export XDG_RUNTIME_DIR="${SHIT_SMOKE_TMP}/runtime"
+export XDG_STATE_HOME="${SHIT_SMOKE_TMP}/state-home"
+export XDG_CONFIG_HOME="${SHIT_SMOKE_TMP}/config"
+mkdir -m 700 -- "${XDG_RUNTIME_DIR}" "${XDG_STATE_HOME}" "${XDG_CONFIG_HOME}"
 export SHIT_HELPER_DISABLED=1 SHIT_STRICT_CAPTURE=0
-trap smoke_cleanup EXIT
 
 python3 - <<'PY'
 import contextlib
@@ -66,7 +72,7 @@ def wait_for(predicate, reason):
 
 
 @contextlib.contextmanager
-def daemon(name, *, bounds="", state=None):
+def daemon(name, *, bounds="", state=None, helper=False):
     state = state or scratch / f"state-{name}"
     config = scratch / f"{name}.toml"
     config.write_text(
@@ -76,6 +82,7 @@ def daemon(name, *, bounds="", state=None):
     log = scratch / f"{name}.log"
     with log.open("w") as log_file, sp.Popen(
         [bins / "shitd", "--config", config], stdout=log_file, stderr=log_file, stdin=sp.DEVNULL,
+        env=dict(os.environ, SHIT_HELPER_DISABLED="0" if helper else "1"),
     ) as process:
         try:
             wait_for(lambda: ctl.is_socket() and hook.is_socket(), "daemon never bound hooks")
@@ -236,6 +243,32 @@ refused("shell-cwd", "checkpoint-cwd", no_extra_fixture, remove, shell_cd=outsid
 refused("clone", "checkpoint-clone", unreadable, remove)
 refused("symlink", "checkpoint-entry-kind", lambda: (watched / "link").symlink_to("b"),
         ["/bin/rm", "link", "b"])
+
+reset(watched)
+file(watched, "a", b"source\n")
+file(watched, "b", b"old bytes\n")
+with daemon("fsevents", helper=True) as instance:
+    before = tree(watched)
+    _, wait_error = bracket(instance, 1, watched, ["/bin/mv", "a", "b"])
+    assert not wait_error, wait_error
+    metrics = json.loads(cli("metrics", "--format", "json", "--ctl-sock", ctl).stdout)
+    assert metrics["helper_link_state"] == "Connected", metrics
+    assert "fsevents" in metrics["kernel_tier"], metrics
+    assert scope in undo().stdout
+    assert tree(watched) == before
+print("exact undo with the FSEvents helper attached", flush=True)
+
+reset(watched)
+file(watched, "a", b"source\n")
+file(watched, "b", b"old bytes\n")
+with daemon("drift") as instance:
+    bracket(instance, 1, watched, ["/bin/mv", "a", "b"])
+    run("/bin/chmod", "600", watched / "b")
+    after = tree(watched)
+    result = undo(check=False)
+    assert result.returncode != 0 and "metadata changed since checkpoint close" in result.stdout, result.stdout
+    assert "applied=0" in result.stdout and tree(watched) == after
+print("refusal: metadata drift leaves other entries untouched", flush=True)
 
 image = scratch / "other-volume.dmg"
 mount = scratch / "volume"

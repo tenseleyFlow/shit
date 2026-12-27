@@ -663,6 +663,20 @@ impl StateProbe for ProjectedState<'_> {
         }))
     }
 
+    fn checked_ctime(&self, path: &Path) -> io::Result<Option<i128>> {
+        let key = self.key(path)?;
+        let Some(entry) = self.entry_at_key(&key)? else {
+            return Ok(None);
+        };
+        if self.entries.contains_key(&key) || self.inodes.contains_key(&entry.stat.inode) {
+            return Ok(None);
+        }
+        match entry.backing {
+            Some(path) => self.live.checked_ctime(&path),
+            None => Ok(None),
+        }
+    }
+
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
         let path = self.resolve_key(path, false, true)?;
         match path.parent() {

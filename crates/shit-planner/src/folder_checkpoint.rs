@@ -10,14 +10,19 @@ use std::path::Path;
 pub(crate) struct Batch<'a> {
     root: &'a Path,
     stamp: TimePoint,
+    end_ctimes: BTreeMap<&'a Path, i128>,
 }
 
 impl<'a> Batch<'a> {
     pub(crate) fn from_events(events: &'a [CaptureEvent]) -> Option<Self> {
         events.iter().find_map(|event| match &event.kind {
-            Kind::FolderCheckpoint { root } if !event.partial => Some(Self {
+            Kind::FolderCheckpoint { root, end_ctimes } if !event.partial => Some(Self {
                 root,
                 stamp: event.ts,
+                end_ctimes: end_ctimes
+                    .iter()
+                    .map(|(path, ctime)| (path.0.as_path(), *ctime))
+                    .collect(),
             }),
             _ => None,
         })
@@ -121,6 +126,30 @@ impl<'a> Batch<'a> {
                 parent: *parent,
                 expected: current.clone(),
             };
+            if matches!(
+                &row.kind,
+                Kind::FilePreImage { .. }
+                    | Kind::TreeOp(TreeOp::Create { .. })
+                    | Kind::MetadataChange { .. }
+            ) && matches!(current, EntryBinding::Present { .. })
+            {
+                let Some(expected) = self.end_ctimes.get(path) else {
+                    refuse(nodes, path, "missing checkpoint change time");
+                    continue;
+                };
+                match probe.checked_ctime(path) {
+                    Ok(Some(live)) if live == *expected => {}
+                    Ok(None) => {} // A projected entry is checked by object and content instead.
+                    Ok(Some(_)) => {
+                        refuse(nodes, path, "metadata changed since checkpoint close");
+                        continue;
+                    }
+                    Err(_) => {
+                        refuse(nodes, path, "cannot verify checkpoint change time");
+                        continue;
+                    }
+                }
+            }
             let hash_matches = || {
                 hash.is_none_or(|hash| {
                     matches!(

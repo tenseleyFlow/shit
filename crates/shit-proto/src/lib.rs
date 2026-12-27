@@ -169,6 +169,8 @@ pub enum HookMessage {
         seq: u64,
         exit_code: i32,
         ts_unix_nanos: u64,
+        /// Device and inode of the calling shell's cwd at the post hook.
+        cwd: Option<entry_evidence::Id>,
     },
     /// Optional companion to [`PreExec`] (S15). Carries the full
     /// pre-command env block (sorted `KEY=VALUE` joined by NUL) so

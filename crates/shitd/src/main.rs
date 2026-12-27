@@ -202,13 +202,7 @@ async fn run(cfg: config::ResolvedConfig) -> anyhow::Result<()> {
     // handshake fails, the daemon continues in helper-less mode
     // (shell-hook journaling still works; capture-tier events just
     // won't arrive). Off entirely when `SHIT_HELPER_DISABLED=1`.
-    // AR00.5 / task #105 — per-CommandId readiness rendezvous shared
-    // between the helper dispatch loop (writer) and the ctl
-    // WaitWatchReady handler (reader). Lives even in degraded mode
-    // (then no helper ever marks ready), but we only thread it into
-    // CtlState when a helper is actually connected -- the ctl
-    // handler returns ready=false / "no helper" early without
-    // touching the map in that case.
+    // Helper and checkpoint setup share the shell hook's readiness rendezvous.
     let watch_ready = Arc::new(watch_ready::WatchReadyMap::new());
 
     let (helper_link_arc, helper_dispatch_handle): (
@@ -401,10 +395,6 @@ async fn run(cfg: config::ResolvedConfig) -> anyhow::Result<()> {
             db_stash: Arc::clone(&db_stash),
             hook_tx: hook_tx.clone(),
             active: Arc::clone(&active),
-            // Task #105 — handler only meaningful when a helper is
-            // wired. Pass the map only in that case so the ctl
-            // handler can short-circuit to "no helper" when we're
-            // in degraded mode.
             watch_ready: hook_readiness.clone(),
             // AU28 — handle_undo wraps this in a
             // HelperLinkPrivilegedOpRouter when Some; in degraded
@@ -447,9 +437,6 @@ async fn run(cfg: config::ResolvedConfig) -> anyhow::Result<()> {
     let shell_state_stash_for_server = Arc::clone(&shell_state_stash);
     let active_for_server = Arc::clone(&active);
     let helper_link_for_server = helper_link_arc.clone();
-    // Task #105 — same pattern as ctl_state: only thread the
-    // readiness map when there's a helper, so PostExec's forget()
-    // is a no-op in degraded mode.
     let watch_ready_for_server = hook_readiness;
     let live_baseline_for_server = Arc::clone(&live_baseline);
     // AU09 — capture socket paths before `cfg` moves into server::serve

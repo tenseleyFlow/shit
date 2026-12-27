@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Version 2 adds the folder checkpoint scope to command details.
+/// Version 2 carries the post-exec cwd identity and folder checkpoint scope.
 pub const WIRE_VERSION: u8 = 2;
 
 /// Version byte of shim -> daemon notification frames

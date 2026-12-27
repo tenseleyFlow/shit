@@ -128,7 +128,7 @@ impl Checkpoints {
     pub fn finish(
         &self,
         command: CommandId,
-        pid: u32,
+        cwd: Option<InodeRef>,
         ready: bool,
         index: &Index,
         blobs: &BlobStore,
@@ -144,7 +144,7 @@ impl Checkpoints {
             ))
         } else {
             checkpoint
-                .finish(command, pid, self.limits, blobs, index)
+                .finish(command, cwd, self.limits, blobs, index)
                 .and_then(|events| {
                     index
                         .put_event_batch(&events)
@@ -182,13 +182,23 @@ struct Entry {
     identity: InodeRef,
     kind: FileKind,
     links: u64,
-    atime: i128,
+    _atime: i128,
     ctime: i128,
     birthtime: i128,
     meta: FileMetadata,
 }
 
 impl Entry {
+    fn matches_observation(&self, other: &Self) -> bool {
+        // Access time can move on a read. It is not used as restore evidence.
+        self.identity == other.identity
+            && self.kind == other.kind
+            && self.links == other.links
+            && self.ctime == other.ctime
+            && self.birthtime == other.birthtime
+            && self.meta == other.meta
+    }
+
     fn restorable_metadata(&self) -> FileMetadata {
         let mut meta = self.meta.clone();
         meta.xattrs
@@ -294,12 +304,12 @@ impl Checkpoint {
     fn finish(
         &self,
         command: CommandId,
-        pid: u32,
+        cwd: Option<InodeRef>,
         limits: Limits,
         blobs: &BlobStore,
         index: &Index,
     ) -> Result<Vec<CaptureEvent>> {
-        if shell_cwd(pid).ok() != Some(self.parent) {
+        if cwd != Some(self.parent) {
             return Err(Gap::new(
                 "checkpoint-cwd",
                 &self.root,
@@ -317,6 +327,7 @@ impl Checkpoint {
             kind,
         };
         let mut records = Vec::new();
+        let mut end_ctimes = Vec::new();
         for (name, old, new) in diff {
             let path = self.root.join(name);
             let end_hash = match new.filter(|entry| entry.kind == FileKind::Regular) {
@@ -327,6 +338,7 @@ impl Checkpoint {
                 None => None,
             };
             if let Some(new) = new {
+                end_ctimes.push((EvidencePath(path.clone()), new.ctime));
                 let rechecked =
                     stat(&path).map_err(|err| Gap::new("checkpoint-manifest", &path, err))?;
                 if stat_id(&rechecked) != new.identity
@@ -398,6 +410,7 @@ impl Checkpoint {
         }
         records.push(make(Kind::FolderCheckpoint {
             root: self.root.clone(),
+            end_ctimes,
         }));
         Ok(records)
     }
@@ -503,7 +516,7 @@ fn manifest(
             identity: stat_id(&first),
             kind,
             links: u64::from(first.st_nlink),
-            atime: nanos(first.st_atime, first.st_atime_nsec),
+            _atime: nanos(first.st_atime, first.st_atime_nsec),
             ctime: nanos(first.st_ctime, first.st_ctime_nsec),
             birthtime: nanos(first.st_birthtime, first.st_birthtime_nsec),
             meta: FileMetadata {
@@ -563,7 +576,7 @@ fn differences<'a>(
     let mut diff = Vec::new();
     for (name, old) in before {
         let new = after.get(name);
-        if Some(old) != new {
+        if new.is_none_or(|new| !old.matches_observation(new)) {
             diff.push((name, Some(old), new));
         }
     }
@@ -572,6 +585,9 @@ fn differences<'a>(
             diff.push((name, None, Some(new)));
         }
     }
+    let parent_gid = stat(root)
+        .map_err(|err| Gap::new("checkpoint-manifest", root, err))?
+        .st_gid;
     for &(name, old, new) in &diff {
         for entry in [old, new].into_iter().flatten() {
             if let Err(code) = supported(entry) {
@@ -595,7 +611,7 @@ fn differences<'a>(
             }
         }
         if let Some(old) = old
-            && (old.meta.acl.is_some())
+            && (old.meta.acl.is_some() || !can_restore_owner(&old.meta, parent_gid))
         {
             return Err(Gap::new(
                 "checkpoint-entry-kind",
@@ -614,6 +630,28 @@ fn differences<'a>(
         }
     }
     Ok(diff)
+}
+
+fn can_restore_owner(meta: &FileMetadata, parent_gid: u32) -> bool {
+    let uid = nix::unistd::geteuid();
+    if uid.is_root() {
+        return true;
+    }
+    if uid.as_raw() != meta.uid {
+        return false;
+    }
+    // APFS inherits the containing directory's group for the restore temp file.
+    if meta.gid == parent_gid || nix::unistd::getegid().as_raw() == meta.gid {
+        return true;
+    }
+    // Ask the kernel for the required count, then supply a buffer of that size.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0; count as usize];
+    let actual = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    actual >= 0 && groups[..actual as usize].contains(&meta.gid)
 }
 
 fn c_path(path: &Path) -> io::Result<CString> {
@@ -655,27 +693,6 @@ fn is_apfs(path: &Path) -> io::Result<bool> {
     }
     let stat = unsafe { stat.assume_init() };
     Ok(unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) } == c"apfs")
-}
-
-fn shell_cwd(pid: u32) -> io::Result<InodeRef> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
-    let len = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    // Only a reply filling the complete structure proves a current directory.
-    if unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            len,
-        )
-    } != len
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let info = unsafe { info.assume_init() };
-    let stat = info.pvi_cdir.vip_vi.vi_stat;
-    Ok(InodeRef::new(u64::from(stat.vst_dev), stat.vst_ino))
 }
 
 fn xattrs(path: &Path, total: &mut usize) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -863,12 +880,6 @@ mod tests {
         let start = Checkpoint::take(root.clone(), parent, &state, limits).unwrap();
         fs::rename(&from, &to).unwrap();
         fs::write(&created, b"new").unwrap();
-        let mut shell = std::process::Command::new("/bin/sleep")
-            .arg("10")
-            .current_dir(&root)
-            .spawn()
-            .unwrap();
-
         let cmd = CommandId {
             session: uuid::Uuid::nil(),
             seq: 1,
@@ -879,7 +890,7 @@ mod tests {
             command: cmd,
             cmd_string: None,
             cwd: root.clone(),
-            pid: shell.id(),
+            pid: std::process::id(),
             shell_kind: shit_proto::ShellKind::Bash,
             started_at: crate::server::next_ts(),
             ended_at: Some(crate::server::next_ts()),
@@ -887,10 +898,9 @@ mod tests {
             event_ids: vec![],
         };
         index.put_command(&record).unwrap();
-        let events = start.finish(cmd, shell.id(), limits, &blobs, &index);
-        shell.kill().unwrap();
-        shell.wait().unwrap();
-        let events = events.unwrap();
+        let events = start
+            .finish(cmd, Some(parent), limits, &blobs, &index)
+            .unwrap();
         index.put_event_batch(&events).unwrap();
 
         let duplicate = |kind| CaptureEvent {

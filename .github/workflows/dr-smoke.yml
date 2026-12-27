@@ -421,8 +421,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
-      - name: build hook client and daemon
-        run: cargo build --release -p shitd -p shit
+      - name: build hook client, daemon and FSEvents helper
+        run: cargo build --release -p shitd -p shit -p shit-helper
       - name: run stock macOS cases
         run: bash tests/smoke/folder-checkpoint-macos.sh
 

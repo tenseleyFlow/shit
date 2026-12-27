@@ -17,7 +17,7 @@ helper reply cannot release the hook. A checkpoint-only daemon can answer
 the same request. A completed pass whose readiness was never observed
 cannot supply start evidence. A timeout or failed pass releases the hook
 with a recorded gap. Capture the end manifest on the hook consumer at
-PostExec, before processing the next PreExec. Use the shell process's actual cwd at PostExec to detect shell cwd changes, independently of shell-state
+PostExec, before processing the next PreExec. Use the cwd identity recorded by the hook sender at PostExec to detect shell cwd changes, independently of shell-state
 tracking. Check the original directory's identity again. A mismatch or
 unavailable cwd is a `checkpoint-cwd` gap.
 
@@ -58,13 +58,14 @@ needs both images. The manifest says which original slots to restore,
 even when the syscall sequence is unavailable. Use the existing file
 inverses and include the checkpoint source in `shit show`.
 
-After the producer drain, fold preload and FSEvents rows against the
-complete diff for covered entries. A rename has two endpoints. Fold it
-only if the diff accounts for both outcomes, and preserve any outside
-effect or record a gap when it cannot be split safely. Keep whole-command
+The planner folds preload and FSEvents rows for covered entries against
+the committed diff after the close barrier. It also sees late rows. Fold a
+rename only when the diff accounts for both endpoints. Preserve outside
+effects or record a gap when they cannot be split safely. Keep whole-command
 gaps. Publish a complete batch or a command gap before marking the command
-ended. Mutations from other processes in the folder during the command
-are attributed to that command.
+ended. Compare the end ctime and post hash when planning against a live
+entry. Use the existing binding guards when executing the plan. Attribute
+other processes' in-folder mutations during the command to that command.
 
 ## Observed limits on nomad
 

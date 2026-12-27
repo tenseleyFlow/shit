@@ -480,6 +480,7 @@ pub enum CaptureEventKind {
     FolderCheckpoint {
         #[serde(with = "crate::path_bytes")]
         root: PathBuf,
+        end_ctimes: Vec<(EvidencePath, i128)>,
     },
 }
 

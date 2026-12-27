@@ -122,6 +122,10 @@ impl StateProbe for PlanningProbe<'_> {
         })
     }
 
+    fn checked_ctime(&self, path: &Path) -> io::Result<Option<i128>> {
+        self.probe.checked_ctime(path)
+    }
+
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
         self.probe.checked_parent_identity(path)
     }
