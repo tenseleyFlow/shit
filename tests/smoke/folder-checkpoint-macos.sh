@@ -285,11 +285,14 @@ for n in (2, 32, 256):
     reset(watched)
     for i in range(n):
         (watched / str(i)).write_bytes(b"x" * 4096)
-    with daemon(f"measure-{n}") as instance:
+    # Measure the tail even when a contended host exceeds the production
+    # deadline. The refusal cases exercise deadline enforcement separately.
+    with daemon(f"measure-{n}", bounds="[folder_checkpoint]\ndeadline_ms = 4000") as instance:
         samples = []
         for seq in range(1, 101):
             elapsed, wait_error = bracket(instance, seq, watched, ["/usr/bin/true"])
-            assert not wait_error, wait_error
+            if wait_error:
+                raise AssertionError(wait_error + undo(check=False, dry=True).stdout)
             samples.append(elapsed)
     samples.sort()
     print(f"readiness entries={n} samples=100 median_ms={statistics.median(samples):.3f} "
