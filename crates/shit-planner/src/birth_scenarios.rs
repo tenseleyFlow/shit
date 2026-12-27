@@ -38,7 +38,7 @@ fn mtime(path: &Path) -> (i64, i64) {
     (meta.mtime(), meta.mtime_nsec())
 }
 
-fn lock_drop() -> LockDrop {
+fn lock_drop(capture_incoming_image: bool) -> LockDrop {
     let mut sim = Sim::new();
     sim.seed_dir("logs", 0o755);
     sim.seed_dir("refs", 0o755);
@@ -59,7 +59,11 @@ fn lock_drop() -> LockDrop {
     sim.rm_rf("refs/stash");
     let split = sim.events.len();
     sim.mv("logs/stash.lock", "logs/stash");
-    sim.rm_uncaptured("logs/stash");
+    if capture_incoming_image {
+        sim.rm_rf("logs/stash");
+    } else {
+        sim.rm_uncaptured("logs/stash");
+    }
     sim.emit(CaptureEventKind::TreeOp(TreeOp::Create {
         inode: InodeRef::new(0, 0),
         path: src.clone(),
@@ -195,7 +199,7 @@ fn late_marker_born_move_restores_only_displaced() {
             original_times,
             rows,
             facts,
-        } = lock_drop();
+        } = lock_drop(false);
         for &i in order {
             sim.emit(rows[i].clone());
         }
@@ -228,6 +232,33 @@ fn late_marker_born_move_restores_only_displaced() {
 }
 
 #[test]
+fn captured_incoming_reflog_is_intermediate_only_with_birth_proof() {
+    for exact in [true, false] {
+        for reverse in [true, false] {
+            let LockDrop {
+                mut sim,
+                before,
+                mut rows,
+                facts,
+                ..
+            } = lock_drop(true);
+            if reverse {
+                rows.reverse();
+            }
+            for row in rows {
+                sim.emit(row);
+            }
+            if exact {
+                for fact in facts {
+                    sim.emit(CaptureEventKind::EntryEvidence(fact));
+                }
+            }
+            check_birth_request(&sim, None, &before, exact);
+        }
+    }
+}
+
+#[test]
 fn ambiguous_lock_birth_refuses_before_dispatch() {
     for case in [
         "create too late",
@@ -245,7 +276,7 @@ fn ambiguous_lock_birth_refuses_before_dispatch() {
                 mut rows,
                 mut facts,
                 ..
-            } = lock_drop();
+            } = lock_drop(false);
             match case {
                 "create too late" => {
                     let Fact::Birth { obs } = &mut facts[0] else {

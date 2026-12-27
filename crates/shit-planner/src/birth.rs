@@ -63,6 +63,21 @@ impl KernelBirths {
                 _ => None,
             })
             .collect();
+        let mut image_generations = HashMap::new();
+        for &(path, _) in &images {
+            *image_generations.entry(path).or_insert(0) += 1;
+        }
+        let create_names: HashSet<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                CaptureEventKind::TreeOp(TreeOp::Create {
+                    path,
+                    kind: FileKind::Regular,
+                    ..
+                }) => Some(path.as_path()),
+                _ => None,
+            })
+            .collect();
         let successful_aliases: HashSet<_> = events
             .iter()
             .filter_map(|event| match &event.kind {
@@ -85,8 +100,20 @@ impl KernelBirths {
             {
                 accepted.displaced.insert(image, pair);
                 accepted.consumed.extend(consumed);
+                continue;
+            }
+            if images.contains(&(to.as_path(), *inode)) {
+                if create_names.contains(from.as_path())
+                    && image_generations
+                        .get(to.as_path())
+                        .is_some_and(|count| *count > 1)
+                {
+                    accepted.unproved.insert(unlink, format!(
+                        "{} has recovery images for different entries. Capture did not establish which image belongs to the original entry.",
+                        to.display(),
+                    ));
+                }
             } else if !images.contains(&(from.as_path(), *inode))
-                && !images.contains(&(to.as_path(), *inode))
                 && !successful_aliases.contains(from.as_path())
             {
                 accepted.unproved.insert(unlink, format!(
@@ -245,6 +272,7 @@ fn removed_after_move(
 
     let mut source_create = None;
     let mut old_image = None;
+    let mut incoming_image = None;
     let mut old_unlink = None;
     let mut removed_unlink = None;
     let mut consumed = vec![rename_id];
@@ -296,12 +324,20 @@ fn removed_after_move(
                 ..
             } if touches(path) || *inode == object || *inode == old => {
                 if path != to
-                    || *inode != old
                     || !source.has_content()
                     || FileKind::from_mode(meta.mode) != Some(FileKind::Regular)
-                    || *blob != BlobHash::from_bytes(original_hash)
-                    || old_image.replace(event.id).is_some()
                 {
+                    return None;
+                }
+                if *inode == old && *blob == BlobHash::from_bytes(original_hash) {
+                    if old_image.replace(event.id).is_some() {
+                        return None;
+                    }
+                } else if *inode == object && *source == crate::FilePreImageSource::Other {
+                    if incoming_image.replace(event.id).is_some() {
+                        return None;
+                    }
+                } else {
                     return None;
                 }
             }
@@ -316,6 +352,7 @@ fn removed_after_move(
         }
     }
     consumed.extend([source_create?, old_unlink?, removed_unlink?]);
+    consumed.extend(incoming_image);
     Some((
         old_image?,
         DisplacedRestore {
