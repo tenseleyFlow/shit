@@ -83,26 +83,20 @@ cd "${SCRATCH}"
     --tty "$(tty 2>/dev/null || echo /dev/null)" \
     --sock "${SHIT_HOOK_SOCK}"
 
-"${SHIT_BIN}" hook-send pre-exec \
-    --session "${SESSION}" \
-    --seq 1 \
-    --pid "${PID}" \
-    --cwd "${SCRATCH}" \
-    --shell bash \
-    --sock "${SHIT_HOOK_SOCK}"
-
-sleep 0.5
+run_tracked_metadata() {
+    local seq="$1"
+    shift
+    "${SHIT_BIN}" hook-send pre-exec --session "${SESSION}" --seq "${seq}" \
+        --pid "${PID}" --cwd "${SCRATCH}" --shell bash --sock "${SHIT_HOOK_SOCK}"
+    sleep 0.5
+    "$@"
+    sleep 0.5
+    "${SHIT_BIN}" hook-send post-exec --session "${SESSION}" --seq "${seq}" \
+        --exit-code 0 --sock "${SHIT_HOOK_SOCK}"
+}
 
 smoke_log "chmod 755 ${FILE}"
-chmod 755 "${FILE}"
-
-sleep 0.5
-
-"${SHIT_BIN}" hook-send post-exec \
-    --session "${SESSION}" \
-    --seq 1 \
-    --exit-code 0 \
-    --sock "${SHIT_HOOK_SOCK}"
+run_tracked_metadata 1 chmod 755 "${FILE}"
 
 smoke_wait_for_event "discriminant = 'MetadataChange'" 1 10
 smoke_log "MetadataChange journaled ✓"
@@ -114,11 +108,22 @@ if [ "${NEW_MODE}" != "755" ]; then
 fi
 smoke_log "post-chmod mode = ${NEW_MODE} ✓"
 
-# We don't exercise `shit undo` here — the metadata-change invert
-# path in the planner (apply old uid/gid/mode/mtime via chmod/chown/
-# utimes) is a daemon-side concern this slice doesn't touch. The
-# acceptance criterion for I.D is: producer captures + journals
-# the change, ES correctly observes chmod via AUTH_SETMODE.
+# Keep the flags fixture outside the FSEvents watch root. A late create
+# event can turn flags undo into a file deletion (#269).
+FLAGS_FILE="${SCRATCH%/*}/flags.txt"
+printf 'chflags canary\n' >"${FLAGS_FILE}"
+/usr/bin/xattr -w com.example.shit-test 'preserve me' "${FLAGS_FILE}"
+/usr/bin/chflags nodump "${FLAGS_FILE}"
+run_tracked_metadata 2 /usr/bin/chflags nodump "${FLAGS_FILE}"
+
+"${SHIT_BIN}" undo --yes >"${SHIT_SMOKE_TMP}/undo.log" 2>&1 || {
+    cat "${SHIT_SMOKE_TMP}/undo.log" >&2
+    smoke_fail "undo after an unchanged chflags request failed"
+}
+if [ "$(/usr/bin/xattr -p com.example.shit-test "${FLAGS_FILE}")" != 'preserve me' ]; then
+    smoke_fail "undo after an unchanged chflags request lost the unrelated xattr"
+fi
+smoke_log "unchanged chflags undo preserved the unrelated xattr"
 
 "${SHIT_BIN}" hook-send session-close --session "${SESSION}" --sock "${SHIT_HOOK_SOCK}"
 smoke_log "PASS: es-chmod-metadata-macos (M03.1.I.D — chmod capture acceptance)"

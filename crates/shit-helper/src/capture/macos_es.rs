@@ -751,9 +751,6 @@ fn handle_auth_truncate(
 ///   snapshot. We assemble `before` + `after` `FileMetadataWire`
 ///   values + queue a MetadataChange record; no clonefile, no staging.
 ///
-/// All three pass through ALLOW unconditionally — denying a metadata
-/// mutation is louder than the user's chmod/chown/touch typo, and
-/// we capture enough to invert the change regardless.
 fn handle_auth_metadata(
     pump: &PumpHandle,
     client: *mut sys::es_client_t,
@@ -826,7 +823,24 @@ fn handle_auth_metadata(
     }
     let file = unsafe { &*target_ptr };
     let target_path = unsafe { file.path.as_path() };
-    let stat = file.stat;
+    let Some(record) = metadata_change_record(command, target_path, file.stat, after_delta) else {
+        respond_allow(client, message);
+        return;
+    };
+    enqueue_capture_record(pump, client, message, record, None);
+}
+
+fn metadata_change_record(
+    command: CommandId,
+    target_path: &Path,
+    stat: libc::stat,
+    after_delta: MetaDelta,
+) -> Option<CaptureRecord> {
+    // An unchanged flag value would take the planner's full metadata
+    // restore path, where the empty xattr snapshot would clear live xattrs.
+    if matches!(after_delta, MetaDelta::Flags(flags) if flags == stat.st_flags) {
+        return None;
+    }
 
     let before = shit_proto::FileMetadataWire {
         mode: stat.st_mode as u32,
@@ -856,7 +870,7 @@ fn handle_auth_metadata(
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
 
-    let record = CaptureRecord::MetadataChange(MetadataChangeRecord {
+    Some(CaptureRecord::MetadataChange(MetadataChangeRecord {
         command,
         path: target_path.to_path_buf(),
         dev: stat.st_dev as u64,
@@ -864,8 +878,7 @@ fn handle_auth_metadata(
         before,
         after,
         ts_unix_nanos,
-    });
-    enqueue_capture_record(pump, client, message, record, None);
+    }))
 }
 
 /// The producer's ES subscription set. NOTIFY_EXEC/FORK/EXIT are for
@@ -1789,6 +1802,25 @@ mod tests {
         // its flag changes are never captured.
         assert_eq!(sys::es_event_type_t::AUTH_SETFLAGS.0, 47);
         assert!(PRODUCER_EVENTS.contains(&sys::es_event_type_t::AUTH_SETFLAGS));
+    }
+
+    #[test]
+    fn equal_setflags_does_not_produce_metadata_record() {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        stat.st_flags = libc::UF_NODUMP;
+        let command = CommandId {
+            session: Uuid::nil(),
+            seq: 1,
+        };
+        assert!(
+            metadata_change_record(
+                command,
+                Path::new("/tmp/flags.txt"),
+                stat,
+                MetaDelta::Flags(libc::UF_NODUMP),
+            )
+            .is_none()
+        );
     }
 
     #[test]
