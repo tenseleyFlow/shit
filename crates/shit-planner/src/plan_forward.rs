@@ -82,6 +82,7 @@ pub fn plan_forward(
         nodes,
         warnings,
         entry_guards: Default::default(),
+        blocked_by_transfer: Vec::new(),
     }
 }
 

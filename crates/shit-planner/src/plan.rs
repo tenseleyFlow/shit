@@ -191,6 +191,7 @@ fn plan_inner(
             }],
             warnings: Vec::new(),
             entry_guards: BTreeMap::new(),
+            blocked_by_transfer: Vec::new(),
         };
     }
 
@@ -417,13 +418,89 @@ fn plan_inner(
     // this pass every node would land in cohort 0 and the parallel
     // path would race conflicting ops on the same path/inode.
     crate::cohort::assign_cohorts(&mut nodes);
+    let blocked_by_transfer =
+        blocked_transfer_inverses(&live, &shim_births.refused, &nodes, &entry_guards);
 
     UndoPlan {
         command,
         nodes,
         warnings,
         entry_guards,
+        blocked_by_transfer,
     }
+}
+
+fn blocked_transfer_inverses(
+    events: &[&CaptureEvent],
+    refused: &std::collections::HashMap<crate::EventId, String>,
+    nodes: &[PlanNode],
+    guards: &BTreeMap<usize, Vec<EntryGuard>>,
+) -> Vec<usize> {
+    let mut paths = HashSet::new();
+    let mut inodes = HashSet::new();
+    for event in events
+        .iter()
+        .filter(|event| refused.contains_key(&event.id))
+    {
+        if let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }) = &event.kind {
+            paths.extend([from.as_path(), to.as_path()]);
+            inodes.extend(Some(*inode).filter(|inode| inode.inode != 0));
+        }
+    }
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut blocked = HashSet::new();
+    loop {
+        let before = (paths.len(), inodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            let op = &node.op;
+            let other = match op {
+                InverseOp::Rename { from, .. } => Some(from.as_path()),
+                InverseOp::CreateHardlink { source, .. } => Some(source.as_path()),
+                _ => None,
+            };
+            let operands = [op.primary_path(), other].into_iter().flatten();
+            let by_inode = op
+                .primary_inode()
+                .is_some_and(|inode| inodes.contains(&inode));
+            if by_inode
+                || operands
+                    .clone()
+                    .chain(
+                        guards
+                            .get(&index)
+                            .into_iter()
+                            .flatten()
+                            .map(|guard| guard.path.as_path()),
+                    )
+                    .any(|path| paths.iter().any(|entry| paths_overlap(path, entry)))
+            {
+                blocked.insert(index);
+                if other.is_some()
+                    || by_inode
+                    || op
+                        .primary_path()
+                        .is_some_and(|path| paths.iter().any(|entry| path.starts_with(entry)))
+                {
+                    inodes.extend(op.primary_inode().filter(|inode| inode.inode != 0));
+                }
+                // Moving a binding, or giving it another name, spreads the
+                // dependency to both endpoints. A plain ancestor operation
+                // is skipped without blocking unrelated siblings.
+                if by_inode || other.is_some() {
+                    paths.extend(operands);
+                }
+            }
+        }
+        if before == (paths.len(), inodes.len()) {
+            break;
+        }
+    }
+    let mut blocked: Vec<_> = blocked.into_iter().collect();
+    blocked.sort_unstable();
+    blocked
 }
 
 fn emit_displaced_image(
@@ -2832,6 +2909,51 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[test]
+    fn refused_transfer_blocks_source_destination_and_dependent_moves() {
+        let event = CaptureEvent {
+            id: EventId(1),
+            command: dummy_command().command,
+            ts: TimePoint::min(),
+            partial: false,
+            kind: CaptureEventKind::TreeOp(TreeOp::Rename {
+                from: "/d/source".into(),
+                to: "/d/destination".into(),
+                inode: InodeRef::new(5, 7),
+            }),
+        };
+        let nodes = [
+            InverseOp::Unlink {
+                path: "/carried".into(),
+            },
+            InverseOp::Rename {
+                from: "/d/source".into(),
+                to: "/carried".into(),
+            },
+            InverseOp::Unlink {
+                path: "/d/destination".into(),
+            },
+            InverseOp::Unlink {
+                path: "/d/sibling".into(),
+            },
+        ]
+        .map(|op| PlanNode {
+            op,
+            cohort: 0,
+            conflict: None,
+        });
+
+        assert_eq!(
+            blocked_transfer_inverses(
+                &[&event],
+                &[(event.id, String::new())].into(),
+                &nodes,
+                &BTreeMap::new(),
+            ),
+            [0, 1, 2]
+        );
+    }
 
     fn meta(size: u64) -> FileMetadata {
         FileMetadata {

@@ -777,6 +777,9 @@ pub struct UndoPlan {
     pub warnings: Vec<PlanWarning>,
     #[serde(default)]
     pub entry_guards: BTreeMap<usize, Vec<EntryGuard>>,
+    /// Inverses that require a binding the plan refused to undo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by_transfer: Vec<usize>,
 }
 
 impl UndoPlan {

@@ -268,6 +268,7 @@ mod tests {
             nodes: vec![],
             warnings: vec![],
             entry_guards: Default::default(),
+            blocked_by_transfer: Vec::new(),
         }
     }
 

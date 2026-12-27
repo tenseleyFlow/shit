@@ -374,6 +374,16 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 ));
                 continue;
             }
+            if plan.blocked_by_transfer.binary_search(&op_index).is_ok() {
+                preflight.records[op_index] = Some(ExecutionRecord {
+                    op_index,
+                    op: op.clone(),
+                    tier: op.tier(),
+                    outcome_kind: OutcomeKind::Skipped,
+                    detail: Some("depends on a refused transfer".into()),
+                });
+                continue;
+            }
             if let Some(dependency) = content_dependency(&plan.nodes, op_index)
                 && preflight.records[dependency]
                     .as_ref()
@@ -1122,6 +1132,7 @@ mod tests {
             nodes: vec![],
             warnings: vec![],
             entry_guards: Default::default(),
+            blocked_by_transfer: Vec::new(),
         }
     }
 
@@ -1684,6 +1695,7 @@ mod tests {
             ],
             warnings: vec![],
             entry_guards: Default::default(),
+            blocked_by_transfer: Vec::new(),
         };
         let r = orc.run(&plan, false, ConflictPolicy::Skip);
         assert_eq!(r.records.len(), 2);

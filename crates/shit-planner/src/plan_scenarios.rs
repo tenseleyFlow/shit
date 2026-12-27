@@ -2546,14 +2546,64 @@ fn parallel_preflight_checks_siblings_of_a_blocking_conflict() {
 }
 
 #[test]
+fn partial_undo_keeps_the_incoming_bytes_of_an_ambiguous_replacement() {
+    use crate::orchestrator::{UndoOptions, run_undo_request};
+
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o700);
+    s.seed_file("d/f", b"original destination", 0o644);
+    s.seed_file("d/tmp", b"precious incoming contents", 0o640);
+    report_existing_path_as_create(&mut s, "d/tmp", FileKind::Regular);
+    s.mv("d/tmp", "d/f");
+    let protected = s.snapshot();
+    s.recorded_write("d/independent", b"scratch");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        let reports = run_undo_request(
+            [(command_record(), s.events.clone())],
+            &s.store,
+            &s.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&s.blobs),
+            &UndoOptions {
+                dry_run,
+                allow_partial: true,
+                ..Default::default()
+            },
+        );
+        assert!(reports[0].records.iter().any(|record| {
+            matches!(&record.op, crate::InverseOp::Refuse { class, .. } if class == "ambiguous-generation")
+        }), "{reports:#?}");
+        let dependent: Vec<_> = reports[0]
+            .records
+            .iter()
+            .filter(|record| record.op.primary_path() == Some(s.p("d/f").as_path()))
+            .collect();
+        assert_eq!(dependent.len(), 2, "{reports:#?}");
+        assert!(
+            dependent.iter().all(|record| {
+                record.outcome_kind == OutcomeKind::Skipped
+                    && record.detail.as_deref() == Some("depends on a refused transfer")
+            }),
+            "{reports:#?}"
+        );
+        assert_eq!(
+            s.snapshot(),
+            if dry_run { &post } else { &protected }.clone()
+        );
+    }
+}
+
+#[test]
 fn partial_undo_does_not_chmod_a_replacement_when_its_restore_blob_is_missing() {
     use crate::orchestrator::{UndoOptions, run_undo_request};
 
     let mut s = Sim::new();
     s.seed_file("f", b"before", 0o644);
-    s.write("t", b"secret");
+    s.recorded_write("t", b"secret");
     std::fs::set_permissions(s.p("t"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    s.mv("t", "f");
+    s.recorded_move("t", "f", birth_scenarios::RenameImage::Shim);
     s.blobs = InMemoryBlobReader::new();
     let post = s.snapshot();
     for dry_run in [true, false] {
