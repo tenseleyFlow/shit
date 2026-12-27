@@ -288,7 +288,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual([self.count(stage, "head", self.QUIET) for stage in (1, 2, 3)], [10, 0, 0])
         self.assertIn("| 25/0/0/0/5 |", output)
         self.assertIn("| stage 2 | not worse in repeats |", output)
-        self.assertIn("| silent, all | 1 and 3 of 10, p 0.29 | 5 and 6 of 30, p 0.5 | not run |", output)
+        self.assertIn("| silent, all | 1 and 3 of 10, p 0.2910 | 5 and 6 of 30, p 0.5000 | not run |", output)
         # The two builds take turns.
         self.assertEqual([side for stage, side, _ in self.runs if stage == 2], ["base", "head"] * 30)
 
@@ -298,7 +298,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([self.count(3, side) for side in ("base", "head")], [100, 100])
         self.assertIn("| stage 3 | WORSE: more often on the head: silent", output)
-        self.assertIn("20 and 45 of 100, p 0.00013", output)
+        self.assertIn("20 and 45 of 100, p 0.0001295", output)
         # Stages are not pooled: 100 runs without a difference clear the case.
         status, output = self.compare(base, [[SILENT] * 3, [SILENT] * 15, [SILENT] * 22])
         self.assertEqual(status, 0)
@@ -313,7 +313,7 @@ class StagesTest(unittest.TestCase):
     def test_what_the_base_showed_in_an_earlier_stage_stays_known(self):
         status, output = self.compare([[SILENT, OTHER], [SILENT] * 5], [[SILENT] * 2, [SILENT] * 3 + [OTHER]])
         self.assertEqual(status, 0)
-        self.assertRegex(output, r"1 and 0 of 10, p 1 \| 0 and 1 of 30, p 0.5 \|")
+        self.assertRegex(output, r"1 and 0 of 10, p 1.000 \| 0 and 1 of 30, p 0.5000 \|")
         # The base shows nothing at all in stage 2; the counts of stage 2 decide.
         self.assertEqual(self.compare([[SILENT], []], [[SILENT] * 2, [SILENT] * 4])[0], 0)
         self.assertEqual(self.compare([[SILENT], [], []], [[SILENT] * 2, [SILENT] * 5, [SILENT] * 5])[0], 1)
@@ -345,6 +345,18 @@ class StagesTest(unittest.TestCase):
                 "build": {"version": ["commit: x"], **build},
             }))
         return "--first", first / "base", first / "head"
+
+    def test_p_values_near_the_limit_can_be_told_apart(self):
+        base = [[SILENT], [SILENT] * 5]
+        for counts, p, status in (((19, 30), "0.04979", 1), ((28, 40), "0.05013", 0)):
+            with self.subTest(p=p):
+                found, output = self.compare(
+                    [*base, [SILENT] * counts[0]], [[SILENT] * 3, [SILENT] * 15, [SILENT] * counts[1]],
+                )
+                self.assertEqual(found, status)
+                cell = f"{counts[0]} and {counts[1]} of 100, p {p}"
+                self.assertIn(f"| {cell} |", output)
+                self.assertEqual(f"silent, all {cell}" in output, status == 1)  # in the verdict
 
     def test_unsupported_repeats_do_not_clear_a_flagged_case(self):
         unsupported = rows("unsupported", 30)

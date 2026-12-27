@@ -314,7 +314,7 @@ class Rate:
         return fisher(self.base, self.head, self.runs)
 
     def __str__(self):
-        return f"{self.name} {self.base} and {self.head} of {self.runs}, p {self.p:.2g}"
+        return f"{self.name} {self.base} and {self.head} of {self.runs}, p {self.p:#.4g}"
 
 
 @dataclass
@@ -452,7 +452,7 @@ class CaseResult:
             cells = []
             for stage in self.stages:
                 rate = stage.rates.get(key)
-                cells.append(f"{rate.base} and {rate.head} of {rate.runs}, p {rate.p:.2g}" if rate else "not seen")
+                cells.append(f"{rate.base} and {rate.head} of {rate.runs}, p {rate.p:#.4g}" if rate else "not seen")
             yield [Rate(*key, 0, 0, 0).name, *cells, *["not run"] * (len(STAGES) - len(cells))]
 
     @property
