@@ -60,7 +60,7 @@ __shit_pre() {
         --depth "${SHLVL:-1}" \
         --sock "$_SHIT_SOCK" \
         --cmdline "$BASH_COMMAND" \
-        >/dev/null 2>&1 || true
+        --quiet >/dev/null || true
     # AR06.1/.2/.3 — shell-state snapshot: pwd + set-opts +
     # aliases. Functions (AR06.4) land in a follow-up. We pipe
     # opts + aliases over stdin as NUL-separated records since
