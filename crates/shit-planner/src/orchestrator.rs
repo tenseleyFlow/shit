@@ -471,17 +471,19 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                         }
                     }
                 }
-                InverseOp::FileExtend { path, truncate_to } => {
-                    let short = match state.file_size(path) {
-                        Ok(Some(size)) if size < *truncate_to => Some(format!(
+                InverseOp::FileExtend { path, truncate_to }
+                | InverseOp::FileExtendWithInode {
+                    path, truncate_to, ..
+                } => {
+                    let problem = match state.append_source_size(path, op.primary_inode()) {
+                        Ok(size) if size < *truncate_to => Some(format!(
                             "{} is {size} bytes, shorter than the recorded pre-append size of {truncate_to} bytes",
                             path.display()
                         )),
-                        Err(err) => Some(format!("{}: cannot verify size: {err}", path.display())),
-                        Ok(None) => Some(format!("{}: append source is missing", path.display())),
+                        Err(err) => Some(format!("{}: {err}", path.display())),
                         _ => None,
                     };
-                    if let Some(reason) = short {
+                    if let Some(reason) = problem {
                         preflight.records[op_index] = Some(refusal_record(
                             op_index,
                             "append-source-unverified",
@@ -797,7 +799,8 @@ fn precondition_conflict(probe: &dyn StateProbe, op: &InverseOp) -> Option<Confl
         InverseOp::EnsureDir { .. } | InverseOp::RemoveBornDir { .. } => None,
         InverseOp::RestoreMetadata { path, .. }
         | InverseOp::Unlink { path }
-        | InverseOp::FileExtend { path, .. } => {
+        | InverseOp::FileExtend { path, .. }
+        | InverseOp::FileExtendWithInode { path, .. } => {
             if probe.exists(path) {
                 None
             } else {

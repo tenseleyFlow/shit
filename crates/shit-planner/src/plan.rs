@@ -1927,7 +1927,8 @@ fn emit_for_event(
             // rather than silently growing.
             let conflict = file_path_conflict(path, *inode, probe);
             nodes.push(PlanNode {
-                op: InverseOp::FileExtend {
+                op: InverseOp::FileExtendWithInode {
+                    inode: *inode,
                     path: path.clone(),
                     truncate_to: *pre_size,
                 },
@@ -5449,7 +5450,7 @@ mod tests {
     }
 
     /// AU27 — FileAppendPreStash event with `pre_size = 100`
-    /// emits exactly one `InverseOp::FileExtend { truncate_to:
+    /// emits exactly one `InverseOp::FileExtendWithInode { truncate_to:
     /// 100 }` plan node, with no Conflict when the inode at
     /// undo time matches the captured one.
     #[test]
@@ -5484,14 +5485,16 @@ mod tests {
         let p = plan(dummy_command(), &[ev], &probe, &store);
         assert_eq!(p.nodes.len(), 1, "expected exactly one plan node");
         match &p.nodes[0].op {
-            InverseOp::FileExtend {
+            InverseOp::FileExtendWithInode {
+                inode: captured,
                 path: p,
                 truncate_to,
             } => {
+                assert_eq!(*captured, inode);
                 assert_eq!(*p, path);
                 assert_eq!(*truncate_to, 100);
             }
-            other => panic!("expected FileExtend, got {other:?}"),
+            other => panic!("expected FileExtendWithInode, got {other:?}"),
         }
         assert!(
             p.nodes[0].conflict.is_none(),

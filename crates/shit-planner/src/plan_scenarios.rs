@@ -2917,3 +2917,49 @@ fn unreadable_replacement_refuses_before_restoring_permissions() {
         }
     }
 }
+
+fn assert_append_replacement_refused(directory: bool) {
+    let mut s = Sim::new();
+    s.seed_file("f", b"x", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    s.write("newer", b"x");
+    if directory {
+        std::fs::remove_file(s.p("f")).unwrap();
+        s.seed_dir("f", 0o755);
+    } else {
+        replace_outside_journal(&mut s, b"unrelated");
+    }
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn append_target_replaced_with_a_directory_refuses_before_dispatch() {
+    assert_append_replacement_refused(true);
+}
+
+#[test]
+fn append_target_replaced_with_another_inode_refuses_before_dispatch() {
+    assert_append_replacement_refused(false);
+}
+
+#[test]
+fn projected_append_source_from_an_unrelated_inode_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"x", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"unrelated");
+    s.write("f", b"newer write");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}

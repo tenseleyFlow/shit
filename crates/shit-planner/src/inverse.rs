@@ -332,6 +332,14 @@ pub enum InverseOp {
         #[serde(with = "crate::path_bytes")]
         path: PathBuf,
     },
+    /// Truncate a regular file to its captured pre-append size. This variant
+    /// carries inode evidence while preserving the encoding of older plans.
+    FileExtendWithInode {
+        inode: InodeRef,
+        #[serde(with = "crate::path_bytes")]
+        path: PathBuf,
+        truncate_to: u64,
+    },
 }
 
 /// C03: kubectl verb captured against a single resource (or a
@@ -611,6 +619,7 @@ impl InverseOp {
             | Self::RecreatePath { path, .. }
             | Self::CreateSymlink { path, .. }
             | Self::FileExtend { path, .. }
+            | Self::FileExtendWithInode { path, .. }
             | Self::EnsureDir { path, .. }
             | Self::RemoveBornDir { path } => Some(path),
             Self::CreateHardlink { target, .. } => Some(target),
@@ -638,7 +647,8 @@ impl InverseOp {
         match self {
             Self::RestoreContent { inode, .. }
             | Self::RestoreMetadata { inode, .. }
-            | Self::RestoreFlags { inode, .. } => Some(*inode),
+            | Self::RestoreFlags { inode, .. }
+            | Self::FileExtendWithInode { inode, .. } => Some(*inode),
             _ => None,
         }
     }
@@ -655,6 +665,7 @@ impl InverseOp {
             | Self::CreateSymlink { .. }
             | Self::CreateHardlink { .. }
             | Self::FileExtend { .. }
+            | Self::FileExtendWithInode { .. }
             | Self::EnsureDir { .. }
             | Self::RemoveBornDir { .. } => InverseTier::Files,
             Self::SetEnv { .. } | Self::UnsetEnv { .. } => InverseTier::Env,
@@ -1074,8 +1085,9 @@ mod tests {
     // ----- C06.1: shell-state + file-extend -----
 
     #[test]
-    fn file_extend_classifies_as_files_tier_and_targets_path() {
-        let op = InverseOp::FileExtend {
+    fn file_extend_classifies_as_files_tier_and_targets_inode() {
+        let op = InverseOp::FileExtendWithInode {
+            inode: InodeRef::new(1, 2),
             path: PathBuf::from("/var/log/app.log"),
             truncate_to: 4096,
         };
@@ -1084,18 +1096,27 @@ mod tests {
             op.primary_path(),
             Some(std::path::Path::new("/var/log/app.log"))
         );
-        assert!(op.primary_inode().is_none());
+        assert_eq!(op.primary_inode(), Some(InodeRef::new(1, 2)));
     }
 
     #[test]
     fn file_extend_roundtrips_through_postcard() {
-        let op = InverseOp::FileExtend {
-            path: PathBuf::from("/tmp/x.log"),
-            truncate_to: 1234,
-        };
-        let bytes = postcard::to_allocvec(&op).unwrap();
-        let back: InverseOp = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(op, back);
+        let path = PathBuf::from("/tmp/x.log");
+        for op in [
+            InverseOp::FileExtend {
+                path: path.clone(),
+                truncate_to: 1234,
+            },
+            InverseOp::FileExtendWithInode {
+                inode: InodeRef::new(1, 2),
+                path,
+                truncate_to: 1234,
+            },
+        ] {
+            let bytes = postcard::to_allocvec(&op).unwrap();
+            let back: InverseOp = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(op, back);
+        }
     }
 
     fn sample_shell_state() -> InverseOp {
