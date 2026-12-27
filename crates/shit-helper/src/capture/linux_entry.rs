@@ -266,14 +266,16 @@ impl WatchEvidence {
         let create = create?;
         let (opened, flags) = open?;
         let unlink = unlink?;
-        if !(ready < create.ts
-            && create.ts < opened.ts
-            && opened.ts < renamed.ts
-            && renamed.ts < unlink.ts)
+        if [ready, create.ts, opened.ts, renamed.ts, unlink.ts]
+            .windows(2)
+            .any(|times| times[0] >= times[1])
             || [create, opened, unlink]
                 .iter()
                 .any(|s| s.pid == 0 || s.tid == 0 || s.pid != renamed.pid || s.tid != renamed.tid)
-            || !self.stable_parent(&src, from.parent)
+        {
+            return None;
+        }
+        if !self.stable_parent(&src, from.parent)
             || !self.stable_parent(&dst, to.parent)
             || !absent(&src)
             || !absent(&dst)
