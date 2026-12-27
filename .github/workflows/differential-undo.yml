@@ -59,21 +59,17 @@ jobs:
     steps:
       - name: Check for stale capabilities
         run: |
+          # Runs before the checkout, so it cannot use clear-caps.sh. A file
+          # that cannot be read or cleared does not keep the next one from it.
           stale=0
           for file in "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"; do
             [[ -f "$file" ]] || continue
-            caps=$(getcap "$file")
-            if [[ -n "$caps" ]]; then
-              sudo setcap -r "$file"
-              caps=$(getcap "$file")
-              test -z "$caps"
-              stale=1
-            fi
+            if caps=$(getcap "$file") && [[ -z "$caps" ]]; then continue; fi
+            stale=1
+            echo "::error::Stale capabilities on $file: ${caps:-unknown}"
+            sudo setcap -r "$file" || echo "::error::Cannot clear $file"
           done
-          if [[ "$stale" == 1 ]]; then
-            echo '::error::Cleared stale capabilities from the previous scoreboard run'
-            exit 1
-          fi
+          exit "$stale"
       - uses: actions/checkout@v4
       - name: Test scoreboard gate
         run: python3 -m unittest discover -s tests/diff
@@ -122,14 +118,7 @@ jobs:
           helper="$SHIT_DIFF_BIN_DIR/shit-helper"
           # Reads what a command left unreadable to its owner.
           snapshot="$SHIT_DIFF_BIN_DIR/shit-tree-dac"
-          clear_caps() {
-            for file in "$helper" "$snapshot"; do
-              caps=$(getcap "$file") || return 1
-              if [[ -n "$caps" ]]; then sudo setcap -r "$file" || return 1; fi
-              caps=$(getcap "$file") && [[ -z "$caps" ]] || return 1
-            done
-          }
-          trap 'status=$?; clear_caps || status=1; exit "$status"' EXIT
+          trap 'status=$?; tests/diff/clear-caps.sh "$helper" "$snapshot" || status=1; exit "$status"' EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
           mkdir -p diff-evidence
@@ -142,14 +131,7 @@ jobs:
 
       - name: Clear capabilities
         if: always()
-        run: |
-          for file in "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"; do
-            [[ -f "$file" ]] || continue
-            caps=$(getcap "$file")
-            if [[ -n "$caps" ]]; then sudo setcap -r "$file"; fi
-            caps=$(getcap "$file")
-            test -z "$caps"
-          done
+        run: tests/diff/clear-caps.sh "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"
 
       - name: Publish scoreboard
         if: always()
