@@ -1,0 +1,43 @@
+signed rm alone -9 0 -
+signed rm shim -9 0 -
+signed rm rejected 200 10413.25 14350.875
+signed mv alone -9 0 -
+signed mv shim -9 0 -
+signed cp alone -9 0 -
+signed cp shim -9 0 -
+signed sed alone -9 0 -
+signed sed shim -9 0 -
+signed ln alone -9 0 -
+signed ln shim -9 0 -
+signed chmod alone -9 0 -
+signed chmod shim -9 0 -
+signed touch alone -9 0 -
+signed touch shim -9 0 -
+signed install alone -9 0 -
+signed install shim -9 0 -
+signed tar alone -9 0 -
+signed tar shim -9 0 -
+stock rm 0 200 51.8 1147.8 {'-': 200}
+shadow rm 200 200 5782.5 7801.5 {'unlinkat': 200}
+stock mv 0 200 12.2 1558.6 {'-': 200}
+shadow mv 200 200 6493.2 8708.4 {'renameat,renameat': 200}
+stock cp 0 200 6.5 1731.7 {'-': 200}
+shadow cp 200 200 6738.1 14704.2 {'openat': 200}
+stock sed 0 200 23.6 1499.1 {'-': 200}
+shadow sed 200 200 4532.0 7338.1 {'rename,rename': 200}
+stock ln 0 200 48.4 4455.1 {'-': 200}
+shadow ln 200 200 6729.5 16179.9 {'linkat,renameat,renameat': 200}
+stock chmod 0 200 15.7 4907.0 {'-': 200}
+shadow chmod 200 200 6184.1 7382.0 {'fchmodat': 200}
+stock touch 0 200 22.9 401.2 {'-': 200}
+shadow touch 200 200 5735.1 7378.2 {'open,futimens': 200}
+stock install 0 200 4.4 418.5 {'-': 200}
+shadow install 200 200 5487.2 6790.9 {'unlinkat,open_create,fchmod,fchmodat': 200}
+stock tar 0 200 43.2 1031.5 {'-': 200}
+shadow tar 200 200 5954.0 8697.9 {'open_create,futimens,openat,unlinkat,open_create,futimens': 1, 'openat,unlinkat,open_create,futimens,openat,unlinkat,open_create,futimens': 199}
+script rm 0 200 1710.8 4530.1 {'-': 200}
+reset rm 0 200 23.1 1066.7 {'-': 200}
+xargs rm 0 200 412.1 1036.1 {'-': 200}
+find rm 0 200 465.0 1976.7 {'-': 200}
+go go 200 200 3645.5 4868.8 {'open': 200}
+gui gui 0 200 78.6 14675.0 {'-': 200}
