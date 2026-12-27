@@ -14,7 +14,9 @@
 //! user accepts the plan. Re-probing right before mutation is the
 //! authoritative answer.
 
+use std::ffi::OsStr;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::inode::{BlobHash, InodeRef};
@@ -34,6 +36,42 @@ impl LiveStateProbe {
 impl StateProbe for LiveStateProbe {
     fn may_alias_paths(&self) -> bool {
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn names_may_alias(&self, dir: &Path) -> bool {
+        !matches!(linux_casefold(dir), Ok(Some(false)))
+    }
+
+    fn same_missing_name(&self, dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
+        let temp_root = Path::new("/tmp");
+        #[cfg(target_os = "linux")]
+        let casefold = linux_casefold(dir)?;
+        #[cfg(target_os = "linux")]
+        if casefold == Some(false) {
+            return Ok(first == second);
+        }
+        if std::fs::metadata(dir)?.dev() != std::fs::metadata(temp_root)?.dev() {
+            return Err(io::Error::other(
+                "no private temporary directory on the same filesystem",
+            ));
+        }
+        let scratch = tempfile::tempdir_in(temp_root)?;
+        #[cfg(target_os = "linux")]
+        if casefold != linux_casefold(scratch.path())? {
+            return Err(io::Error::other(
+                "temporary directory has different filename lookup rules",
+            ));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(scratch.path().join(first))?;
+        match std::fs::symlink_metadata(scratch.path().join(second)) {
+            Ok(_) => Ok(true),
+            Err(err) if absent(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
@@ -126,6 +164,30 @@ fn absent(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_casefold(dir: &Path) -> io::Result<Option<bool>> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(dir)?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: writable statfs buffer and a live directory descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatfs succeeded and populated the buffer.
+    let kind = unsafe { info.assume_init() }.f_type;
+    if kind != libc::EXT4_SUPER_MAGIC && kind != libc::F2FS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let mut flags: libc::c_int = 0;
+    // SAFETY: FS_IOC_GETFLAGS writes the inode flags into the supplied int.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+    Ok(Some(flags & FS_CASEFOLD_FL != 0))
 }
 
 /// M03.x.SETATTR — read BSD/macOS `st_flags` for the path. Linux has

@@ -9,7 +9,7 @@
 
 use crate::inode::{BlobHash, InodeRef};
 use crate::metadata::FileMetadata;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +65,16 @@ pub trait StateProbe {
     /// Live namespaces may resolve more than one spelling to a directory entry.
     fn may_alias_paths(&self) -> bool {
         false
+    }
+
+    fn names_may_alias(&self, _dir: &Path) -> bool {
+        self.may_alias_paths()
+    }
+
+    /// Compare two currently absent names using the backing directory's
+    /// filesystem lookup rules.
+    fn same_missing_name(&self, _dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
+        Ok(first == second)
     }
 
     fn read_link(&self, _path: &Path) -> io::Result<PathBuf> {

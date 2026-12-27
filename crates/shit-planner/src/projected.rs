@@ -7,8 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use unicode_casefold::UnicodeCaseFold;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     BlobHash, BlobReader, FileKind, FileMetadata, InodeRef, InverseOp, ProbeStat, StateProbe,
@@ -31,11 +29,7 @@ struct InodeChanges {
     size: Option<u64>,
 }
 
-type NameGroups = BTreeMap<PathBuf, HashMap<String, Vec<OsString>>>;
-
-fn folded_name(name: &str) -> String {
-    name.nfd().case_fold().nfd().collect()
-}
+type NameGroups = BTreeMap<PathBuf, BTreeMap<OsString, OsString>>;
 
 pub(crate) struct ProjectedState<'a> {
     live: &'a dyn StateProbe,
@@ -44,6 +38,7 @@ pub(crate) struct ProjectedState<'a> {
     inodes: HashMap<InodeRef, InodeChanges>,
     next_inode: u64,
     names: RefCell<NameGroups>,
+    backing_aliases: RefCell<HashMap<PathBuf, bool>>,
     live_stats: RefCell<HashMap<PathBuf, Option<ProbeStat>>>,
     followed_alias: Cell<bool>,
 }
@@ -57,6 +52,7 @@ impl<'a> ProjectedState<'a> {
             inodes: HashMap::new(),
             next_inode: 0,
             names: RefCell::default(),
+            backing_aliases: RefCell::default(),
             live_stats: RefCell::default(),
             followed_alias: Cell::default(),
         }
@@ -177,74 +173,118 @@ impl<'a> ProjectedState<'a> {
         Ok(key)
     }
 
-    /// A folded name only finds spellings worth comparing. A backing
-    /// directory and its entries decide whether they share a key.
     fn entry_name(&self, parent: &Path, name: &OsStr) -> io::Result<OsString> {
-        let Some(text) = name.to_str() else {
-            return Ok(name.to_owned());
+        let candidates = {
+            let groups = self.names.borrow();
+            let Some(names) = groups.get(parent) else {
+                drop(groups);
+                self.remember_name(parent, name, name);
+                return Ok(name.to_owned());
+            };
+            if let Some(existing) = names.get(name)
+                && existing != name
+            {
+                return Ok(existing.clone());
+            }
+            names
+                .iter()
+                .filter(|(original, key)| original == key && original.as_os_str() != name)
+                .map(|(original, _)| original.clone())
+                .collect::<Vec<_>>()
         };
-        let group = folded_name(text);
-        let candidates = self
-            .names
-            .borrow()
-            .get(parent)
-            .and_then(|groups| groups.get(&group))
-            .cloned()
-            .unwrap_or_default();
-        if candidates.iter().any(|candidate| candidate == name) {
-            return Ok(name.to_owned());
-        }
-        if !candidates.is_empty() {
-            let backing = self.entry_at_key(parent)?.and_then(|entry| entry.backing);
-            for candidate in candidates {
-                if self.same_name(backing.as_deref(), &candidate, name, &group)? {
-                    self.followed_alias.set(true);
-                    return Ok(candidate);
-                }
+        let backing = self.entry_at_key(parent)?.and_then(|entry| entry.backing);
+        if let Some(dir) = &backing {
+            let cached = self.backing_aliases.borrow().get(dir).copied();
+            let aliases = cached.unwrap_or_else(|| {
+                let aliases = self.live.names_may_alias(dir);
+                self.backing_aliases
+                    .borrow_mut()
+                    .insert(dir.clone(), aliases);
+                aliases
+            });
+            if !aliases {
+                return Ok(name.to_owned());
             }
         }
+        for candidate in candidates {
+            if self.same_name(parent, backing.as_deref(), &candidate, name)? {
+                self.followed_alias.set(true);
+                self.remember_name(parent, name, &candidate);
+                return Ok(candidate);
+            }
+        }
+        self.remember_name(parent, name, name);
+        Ok(name.to_owned())
+    }
+
+    fn remember_name(&self, parent: &Path, name: &OsStr, key: &OsStr) {
         self.names
             .borrow_mut()
-            .entry(parent.to_path_buf())
+            .entry(parent.to_owned())
             .or_default()
-            .entry(group)
-            .or_default()
-            .push(name.to_owned());
-        Ok(name.to_owned())
+            .insert(name.to_owned(), key.to_owned());
     }
 
     fn same_name(
         &self,
-        parent: Option<&Path>,
-        a: &OsStr,
-        b: &OsStr,
-        group: &str,
+        projected_parent: &Path,
+        backing: Option<&Path>,
+        first: &OsStr,
+        second: &OsStr,
     ) -> io::Result<bool> {
-        if let Some(parent) = parent {
+        if let Some(dir) = backing {
             match (
-                self.backing_stat(&parent.join(a))?,
-                self.backing_stat(&parent.join(b))?,
+                self.backing_stat(&dir.join(first))?,
+                self.backing_stat(&dir.join(second))?,
             ) {
-                (Some(a_stat), Some(b_stat)) if a_stat.inode == b_stat.inode => {
-                    // Distinct directory entries can be hard links to one inode.
-                    let names = self.live.children(parent)?;
-                    if names.iter().any(|name| name == a) && names.iter().any(|name| name == b) {
+                (Some(first_stat), Some(second_stat)) if first_stat.inode == second_stat.inode => {
+                    let names = self.live.children(dir)?;
+                    if names.iter().any(|name| name == first)
+                        && names.iter().any(|name| name == second)
+                    {
                         return Ok(false);
                     }
-                    let mut matching = names.iter().filter(|name| {
-                        name.to_str().is_some_and(|name| folded_name(name) == group)
-                    });
-                    if matching.next().is_some() && matching.next().is_none() {
-                        return Ok(true);
+                    // A second directory entry to the same inode could be
+                    // a hard link. Only equate the names when lookup and
+                    // enumeration identify a single binding.
+                    let mut count = 0;
+                    for name in names {
+                        if self
+                            .backing_stat(&dir.join(name))?
+                            .is_some_and(|stat| stat.inode == first_stat.inode)
+                        {
+                            count += 1;
+                        }
                     }
+                    return if count == 1 {
+                        Ok(true)
+                    } else {
+                        Err(io::Error::other(
+                            "cannot distinguish names of hard-linked entries",
+                        ))
+                    };
                 }
                 (None, None) => {}
                 _ => return Ok(false),
             }
         }
-        Err(io::Error::other(format!(
-            "cannot distinguish the directory entries {a:?} and {b:?}"
-        )))
+        // A prior inverse may have placed an entry under a spelling with
+        // no live binding. Ask the filesystem only for names used by a
+        // projected entry, since two unused names have nothing to merge.
+        if !self.entries.contains_key(&projected_parent.join(first)) {
+            return Ok(false);
+        }
+        if let Some(dir) = backing {
+            return self.live.same_missing_name(dir, first, second);
+        }
+        for ancestor in projected_parent.ancestors().skip(1) {
+            if let Some(dir) = self.entry_at_key(ancestor)?.and_then(|entry| entry.backing) {
+                return self.live.same_missing_name(&dir, first, second);
+            }
+        }
+        Err(io::Error::other(
+            "no backing filesystem for projected directory",
+        ))
     }
 
     pub(crate) fn followed_alias(&self) -> bool {
@@ -318,20 +358,8 @@ impl<'a> ProjectedState<'a> {
         self.take_name_groups(path);
         if self.live.may_alias_paths()
             && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-            && let Some(text) = name.to_str()
         {
-            // An implicitly created parent may have cleared the observations
-            // made while resolving the child before the parent existed.
-            let names = self
-                .names
-                .get_mut()
-                .entry(parent.to_path_buf())
-                .or_default()
-                .entry(folded_name(text))
-                .or_default();
-            if !names.iter().any(|candidate| candidate == name) {
-                names.push(name.to_owned());
-            }
+            self.remember_name(parent, name, name);
         }
         self.entries.insert(path.to_path_buf(), entry);
     }

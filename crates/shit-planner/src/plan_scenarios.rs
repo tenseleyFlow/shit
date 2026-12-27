@@ -2809,17 +2809,18 @@ fn assert_case_variant_parents_restore(create_through_alias: bool) {
 }
 
 #[test]
-fn projected_rename_to_ambiguous_case_spelling_refuses() {
-    assert_ambiguous_rename_refused("f", "F");
+fn projected_rename_recognizes_the_filesystems_case_alias() {
+    assert_leaf_alias_restored("f", "F");
 }
 
 #[test]
-fn projected_rename_to_ambiguous_unicode_spelling_refuses() {
-    assert_ambiguous_rename_refused("é", "e\u{301}");
+fn projected_rename_recognizes_the_filesystems_unicode_alias() {
+    assert_leaf_alias_restored("é", "e\u{301}");
 }
 
-fn assert_ambiguous_rename_refused(recorded: &str, alternate: &str) {
+fn assert_leaf_alias_restored(recorded: &str, alternate: &str) {
     let mut s = Sim::new();
+    let before = s.snapshot();
     s.write(recorded, b"bytes");
     if !s.p(alternate).exists() {
         return; // Requires case folding or Unicode normalization on the volume.
@@ -2828,8 +2829,19 @@ fn assert_ambiguous_rename_refused(recorded: &str, alternate: &str) {
     s.mv(alternate, "out");
     let post = s.snapshot();
     for dry_run in [true, false] {
-        assert_request_refused(&undo_two(&s, split, dry_run), "path-unverified");
-        assert_eq!(s.snapshot(), post);
+        let reports = undo_two(&s, split, dry_run);
+        assert!(
+            reports.iter().all(crate::ExecutionReport::fully_applied),
+            "{reports:#?}"
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.records.len())
+                .sum::<usize>(),
+            2
+        );
+        assert_eq!(&s.snapshot(), if dry_run { &post } else { &before });
     }
 }
 
