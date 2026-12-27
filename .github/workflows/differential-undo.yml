@@ -1,0 +1,96 @@
+name: Differential undo
+
+on:
+  pull_request:
+    branches: [trunk]
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: differential-undo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scoreboard:
+    name: Scoreboard (${{ matrix.tier }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: ebpf-lsm
+            runner: '["self-hosted", "linux-kernel-capture"]'
+            caps: cap_mknod,cap_sys_admin,cap_bpf,cap_perfmon
+          - tier: fanotify-perm
+            runner: '["ubuntu-24.04"]'
+            caps: cap_mknod,cap_sys_admin
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 30
+    env:
+      SHIT_DIFF_BIN_DIR: ${{ github.workspace }}/target/diff-bin
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl and runner tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools libcap2-bin jq binutils
+
+      - name: Build both link modes
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: tests/diff/build.sh
+
+      - name: Record kernel and tier
+        env:
+          SHIT_FORCE_TIER: ${{ matrix.tier }}
+        run: |
+          sudo setcap '${{ matrix.caps }}+ep' "$SHIT_DIFF_BIN_DIR/shit-helper"
+          mkdir -p diff-evidence
+          uname -a | tee diff-evidence/kernel.txt
+          SHIT_HELPER_BIN="$SHIT_DIFF_BIN_DIR/shit-helper" \
+            "$SHIT_DIFF_BIN_DIR/shit" doctor --json | tee diff-evidence/doctor.json
+
+      - name: Verify known failures reference open issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -e 'all(keys[]; test("^[1-9][0-9]*$"))' tests/diff/known-failures.json
+          for issue in $(jq -r 'keys[]' tests/diff/known-failures.json); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/issues/$issue" --jq 'select(.pull_request == null) | .state')
+            test "$state" = open || { echo "Known failure issue #$issue is not open"; exit 1; }
+          done
+
+      - name: Run fixed seed set
+        run: tests/diff/scoreboard.sh --tier '${{ matrix.tier }}' --output diff-evidence/scoreboard
+
+      - name: Publish scoreboard
+        if: always()
+        run: |
+          if test -f diff-evidence/scoreboard/table.md; then
+            cat diff-evidence/scoreboard/table.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diff-${{ matrix.tier }}
+          path: diff-evidence/
+
+      - name: Clear helper capabilities
+        if: always()
+        run: |
+          if test -n "$(getcap "$SHIT_DIFF_BIN_DIR/shit-helper" 2>/dev/null)"; then
+            sudo setcap -r "$SHIT_DIFF_BIN_DIR/shit-helper"
+          fi
