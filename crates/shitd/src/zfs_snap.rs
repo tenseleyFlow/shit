@@ -312,6 +312,10 @@ impl SnapshotBlobs {
         }
     }
 
+    pub fn contains(&self, hash: &BlobHash) -> bool {
+        self.by_hash.lock().unwrap().contains_key(hash)
+    }
+
     /// Stream `hash` out of the snapshot that holds it.
     pub fn copy_to(
         &self,

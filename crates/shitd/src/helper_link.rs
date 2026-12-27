@@ -1910,7 +1910,7 @@ fn put_unlink(
 /// to a real `FilePreImage` event happens later via
 /// `CapturedPreImage`'s baseline-swap path.
 #[allow(clippy::too_many_arguments)]
-fn handle_baseline_captured(
+pub(crate) fn handle_baseline_captured(
     session: uuid::Uuid,
     cwd: std::path::PathBuf,
     dev: u64,
