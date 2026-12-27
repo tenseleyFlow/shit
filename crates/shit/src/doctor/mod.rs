@@ -572,7 +572,7 @@ fn collect_macos() -> Option<json::MacReport> {
     let sip = macos::probe_sip_state();
     let sandbox = macos::probe_sandbox_profile_loaded();
     let fsevents = macos::probe_fsevents_functional();
-    let mut es = macos::probe_endpoint_security();
+    let mut es = macos::probe_endpoint_security(None);
     // Mirror the FDA bool into the ES sub-report so the JSON shape
     // is consistent for consumers that only look at .macos.endpoint_security.
     es.fda_granted = matches!(fda, macos::FdaState::Granted);
@@ -583,15 +583,6 @@ fn collect_macos() -> Option<json::MacReport> {
                 .to_string(),
         );
     }
-    // M03.x.POWER-USER — independent of whether ES is currently
-    // running, check whether the helper on disk CARRIES the
-    // entitlement. False here + true entitlement_present is
-    // impossible (latter implies former); true here + false
-    // entitlement_present means AMFI is rejecting the claim
-    // (the user has the entitlement plist embedded but SIP/auth-
-    // root/AMFI prereqs aren't met).
-    es.helper_has_es_entitlement = macos::probe_helper_has_es_entitlement(None);
-
     // Stable tier label — fsevents-degraded baseline today. M03
     // flips to "endpoint-security" when entitlement_present +
     // fda_granted + client_can_subscribe all become true.
@@ -603,10 +594,9 @@ fn collect_macos() -> Option<json::MacReport> {
         "degraded".to_string()
     };
 
-    // M03.x.POWER-USER — compose the prereq summary AFTER all
-    // individual probes have run. Pure function; the inputs are
-    // the already-populated SipReport + EndpointSecurityReport.
-    let (es_capable, es_blockers) = macos::compose_es_capable(&sip, &es);
+    let es_blockers = macos::es_configuration_blockers(&sip, &es);
+    let es_configured = es_blockers.is_empty();
+    let es_capable = es_configured && es.client_can_subscribe;
 
     Some(json::MacReport {
         runtime_capture,
@@ -616,6 +606,7 @@ fn collect_macos() -> Option<json::MacReport> {
         sip,
         sandbox,
         helper_handshake: probe_helper_handshake(),
+        es_configured,
         es_capable,
         es_blockers,
         dyld_shim: macos::probe_dyld_shim(),

@@ -75,7 +75,15 @@ if [ -c /dev/vtbd1 ]; then
     ${SUDO} zfs create -o mountpoint=/tmp/zfs shitzfs/tmp
   fi
   ${SUDO} chmod 1777 /tmp/zfs
+  ${SUDO} zfs allow -u "$(id -un)" snapshot,destroy,mount shitzfs/tmp
   say "zfs: $(zfs list -H -o name,mountpoint shitzfs/tmp | tr '\t' ' ')"
+fi
+
+# Keep the workspace target across source syncs and leave nested cargo
+# workloads free to build in their own scratch trees.
+mkdir -p "${HOME}/shit" "${HOME}/target-lanes"
+if [ ! -e "${HOME}/shit/target" ] && [ ! -L "${HOME}/shit/target" ]; then
+  ln -s "${HOME}/target-lanes" "${HOME}/shit/target"
 fi
 
 say "root fs: $(df -h / | tail -1)"

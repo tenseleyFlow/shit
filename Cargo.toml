@@ -11,6 +11,7 @@ members = [
     "crates/shit-desc",
     "crates/shit-planner",
     "crates/shit-shell",
+    "crates/shit-mutator",
     "benches/regression",
     "xtask",
 ]

@@ -20,6 +20,7 @@
 FBSD_VM_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${FBSD_VM_WORK_DIR:-${FBSD_VM_SCRIPT_DIR}/work}"
 mkdir -p "${WORK_DIR}"
+WORK_DIR="$(cd "${WORK_DIR}" && pwd -P)"
 
 if [[ -z "${FBSD_VM_ARCH:-}" ]]; then
   case "$(uname -m)" in
@@ -34,6 +35,10 @@ fi
 
 FBSD_VERSION="${FBSD_VERSION:-14.4}"
 SSH_PORT="${FBSD_VM_SSH_PORT:-2225}"
+if [[ ! "${SSH_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || ((SSH_PORT > 65535)); then
+  printf '[fbsd-vm] FBSD_VM_SSH_PORT must be between 1 and 65535\n' >&2
+  exit 2
+fi
 
 case "${FBSD_VM_ARCH}" in
   amd64)
@@ -199,15 +204,30 @@ build_qemu_args() {
   )
 }
 
+vm_pid() {
+  local pid command
+  [[ -f "${QEMU_PIDFILE}" ]] || return 1
+  read -r pid <"${QEMU_PIDFILE}" || return 1
+  [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  # A stale PID file on a shared host might point to another guest.
+  command="$(ps -ww -p "${pid}" -o command= 2>/dev/null)" || return 1
+  case "${command}" in
+    "${QEMU_BIN} "*|*"/${QEMU_BIN} "*) ;;
+    *) return 1 ;;
+  esac
+  [[ "${command}" == *" -pidfile ${QEMU_PIDFILE} -monitor none "* ]] || return 1
+  printf '%s\n' "${pid}"
+}
+
 vm_running() {
-  [[ -f "${QEMU_PIDFILE}" ]] && kill -0 "$(cat "${QEMU_PIDFILE}")" 2>/dev/null
+  vm_pid >/dev/null
 }
 
 # Poll until sshd answers with our key. $1 = timeout in seconds.
 wait_for_ssh() {
   local deadline=$((SECONDS + ${1:-600}))
   while ((SECONDS < deadline)); do
-    if ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 -o BatchMode=yes \
+    if ssh -n "${SSH_OPTS[@]}" -o ConnectTimeout=5 -o BatchMode=yes \
       freebsd@127.0.0.1 true 2>/dev/null; then
       return 0
     fi

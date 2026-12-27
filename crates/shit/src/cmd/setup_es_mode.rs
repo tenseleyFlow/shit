@@ -6,7 +6,7 @@
 //! Apple denied the EndpointSecurity entitlement for general
 //! distribution (see `.docs/audits/apple-entitlement.md`), so the
 //! only way to get ES-tier pre-image capture on a stock Mac is for
-//! the user to explicitly disable SIP + AuthRoot, set the AMFI
+//! the user to explicitly disable SIP, set the AMFI
 //! bypass boot-arg, and codesign the helper with the entitlement
 //! plist embedded. This subcommand turns the doctor's structured
 //! `es_blockers` list into a user-facing setup flow:
@@ -32,14 +32,14 @@ use clap::Args;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::doctor::json::EsBlocker;
+use crate::doctor::json::{EndpointSecurityReport, EsBlocker};
 use crate::doctor::probes::macos;
 use crate::exitcode::{CliError, GENERIC_FAILURE};
 
 #[derive(Debug, Clone, Args)]
 pub struct SetupEsModeArgs {
     /// Run the doctor probes + print a per-prereq status line.
-    /// Exit code 0 iff every prereq passes.
+    /// Exit code 0 once the prerequisites and runtime probe pass.
     #[arg(long, conflicts_with_all = ["print", "apply"])]
     pub check: bool,
 
@@ -86,29 +86,26 @@ pub fn run(args: SetupEsModeArgs) -> Result<(), CliError> {
         ));
     }
     let sip = macos::probe_sip_state();
-    let mut es = macos::probe_endpoint_security();
-    es.helper_has_es_entitlement =
-        macos::probe_helper_has_es_entitlement(args.helper_bin.as_deref());
-    let (capable, blockers) = macos::compose_es_capable(&sip, &es);
+    let es = macos::probe_endpoint_security(args.helper_bin.as_deref());
+    let blockers = macos::es_configuration_blockers(&sip, &es);
 
     if args.check {
-        return run_check(capable, &blockers);
+        return run_check(&blockers, &es);
     }
     if args.print {
-        return run_print(capable, &blockers);
+        return run_print(&blockers);
     }
     if args.apply {
-        return run_apply(&args, capable, &blockers);
+        return run_apply(&args, &blockers);
     }
     unreachable!("mode flag handled above")
 }
 
-fn run_check(capable: bool, blockers: &[EsBlocker]) -> Result<(), CliError> {
+fn run_check(blockers: &[EsBlocker], es: &EndpointSecurityReport) -> Result<(), CliError> {
     println!("shit setup-es-mode: prereq check");
     println!();
     for (component, label) in &[
         ("sip", "SIP disabled                "),
-        ("authenticated_root", "AuthRoot disabled           "),
         ("amfi_bypass", "AMFI bypass boot-arg set    "),
         ("helper_entitlement", "Helper carries ES entitlement"),
     ] {
@@ -117,23 +114,36 @@ fn run_check(capable: bool, blockers: &[EsBlocker]) -> Result<(), CliError> {
         println!("  [{symbol}] {label}");
     }
     println!();
-    if capable {
-        println!("Result: es_capable = TRUE. Power-user ES mode is live.");
-        Ok(())
-    } else {
+    if !es.client_can_subscribe {
+        println!("Client creation could not be verified.");
+        for note in &es.notes {
+            println!("  {note}");
+        }
+    }
+    if !blockers.is_empty() {
         println!(
             "Result: es_capable = FALSE. Run `shit setup-es-mode --print` for the setup commands."
         );
-        Err(CliError::fail(
+        return Err(CliError::fail(
             GENERIC_FAILURE,
             "one or more ES prereqs failed",
-        ))
+        ));
     }
+    if !es.client_can_subscribe {
+        println!("Host configuration passed.");
+        return Err(CliError::fail(
+            GENERIC_FAILURE,
+            "EndpointSecurity client probe failed",
+        ));
+    }
+
+    println!("Result: es_capable = TRUE. The helper created an EndpointSecurity client.");
+    Ok(())
 }
 
-fn run_print(capable: bool, blockers: &[EsBlocker]) -> Result<(), CliError> {
-    if capable {
-        println!("shit setup-es-mode: nothing to do — es_capable already TRUE.");
+fn run_print(blockers: &[EsBlocker]) -> Result<(), CliError> {
+    if blockers.is_empty() {
+        println!("shit setup-es-mode has nothing to do. The host prerequisites are configured.");
         return Ok(());
     }
 
@@ -173,9 +183,10 @@ fn run_print(capable: bool, blockers: &[EsBlocker]) -> Result<(), CliError> {
     println!("# 3. Verify:");
     println!("    shit setup-es-mode --check");
     println!();
-    println!("# To REVERT later (restore SIP + AuthRoot + remove the AMFI bypass):");
+    println!("# To REVERT later (restore SIP + remove the AMFI bypass):");
     println!("#   - Boot into Recovery again, run:");
     println!("        csrutil enable");
+    println!("#     If an older version of this guide had you disable AuthRoot, also run:");
     println!("        csrutil authenticated-root enable");
     println!("#   - Back in macOS:");
     println!("        sudo nvram -d boot-args");
@@ -187,8 +198,8 @@ fn print_warnings_header() {
     println!("# ╔══════════════════════════════════════════════════════════════════╗");
     println!("# ║                  ⚠  YOU ARE ABOUT TO WEAKEN macOS SECURITY  ⚠       ║");
     println!("# ╠══════════════════════════════════════════════════════════════════╣");
-    println!("# ║  These steps disable System Integrity Protection, the Apple        ║");
-    println!("# ║  Silicon System volume seal, and the AMFI entitlement-check.       ║");
+    println!("# ║  These steps disable System Integrity Protection and the AMFI      ║");
+    println!("# ║  entitlement check.                                                ║");
     println!("# ║  After running them:                                                ║");
     println!("# ║    • Gatekeeper signature verification is weakened                 ║");
     println!("# ║    • Kernel extension loading is less restricted                   ║");
@@ -206,13 +217,9 @@ fn print_warnings_header() {
     println!();
 }
 
-fn run_apply(
-    args: &SetupEsModeArgs,
-    capable: bool,
-    blockers: &[EsBlocker],
-) -> Result<(), CliError> {
-    if capable {
-        println!("shit setup-es-mode: nothing to do — es_capable already TRUE.");
+fn run_apply(args: &SetupEsModeArgs, blockers: &[EsBlocker]) -> Result<(), CliError> {
+    if blockers.is_empty() {
+        println!("shit setup-es-mode has nothing to do. The host prerequisites are configured.");
         return Ok(());
     }
 
@@ -455,5 +462,35 @@ mod tests {
         };
         let err = run(args).unwrap_err();
         assert!(format!("{err:?}").contains("pick one of"));
+    }
+
+    #[test]
+    fn check_rejects_failed_probe_on_a_configured_host() {
+        for (entitlement_present, note) in [
+            (false, "NOT_PRIVILEGED"),
+            (false, "NOT_ENTITLED"),
+            (true, "NOT_PERMITTED"),
+            (false, "helper did not run"),
+        ] {
+            let es = EndpointSecurityReport {
+                entitlement_present,
+                helper_has_es_entitlement: true,
+                notes: vec![note.into()],
+                ..Default::default()
+            };
+            let err = run_check(&[], &es).unwrap_err();
+            assert!(format!("{err:?}").contains("EndpointSecurity client probe failed"));
+        }
+    }
+
+    #[test]
+    fn check_accepts_a_configured_host_after_verified_client_creation() {
+        let es = EndpointSecurityReport {
+            helper_has_es_entitlement: true,
+            entitlement_present: true,
+            client_can_subscribe: true,
+            ..Default::default()
+        };
+        assert!(run_check(&[], &es).is_ok());
     }
 }

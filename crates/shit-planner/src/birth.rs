@@ -687,6 +687,37 @@ impl LiveBirths {
                             && (path == from || same_parent(path, from, probe)))
                 }));
             if !has_local_create && !births.contains_key(object) {
+                // The shim journals its rename before the syscall. A kernel
+                // unlink of the displaced destination can follow that row,
+                // while still belonging to the destination's old inode. The
+                // legacy replay puts its image on the incoming entry and can
+                // move those bytes to the source before it detects a conflict.
+                if moves
+                    .get(&(from.as_path(), to.as_path(), *object))
+                    .is_some_and(|observations| {
+                        observations.iter().any(|&(obs, _, dst)| {
+                            obs.tier == Tier::Preload
+                                && obs.pid.zip(obs.call_id).is_some_and(|call| {
+                                    calls.get(&event.id) == Some(&call)
+                                })
+                                && present(dst.before).is_some_and(|(old, kind)| {
+                                    old != *object
+                                        && kind == FileKindWire::Regular
+                                        && rows[to.as_path()].iter().any(|row| {
+                                            (row.ts, row.id) > (event.ts, event.id)
+                                                && matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Unlink {
+                                                    inode, kind: FileKind::Regular, ..
+                                                }) if *inode == old)
+                                        })
+                                })
+                        })
+                    })
+                {
+                    out.refused.insert(event.id, format!(
+                        "Cannot undo the move from {} to {}. The kernel unlink belongs to the displaced destination, and the captured move does not establish a birth for the incoming entry.",
+                        from.display(), to.display(),
+                    ));
+                }
                 continue;
             }
             let mut removed_parent = None;
