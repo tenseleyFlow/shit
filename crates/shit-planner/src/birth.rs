@@ -484,10 +484,11 @@ impl LiveBirths {
                     continue;
                 };
                 if birth_at_slot(evidence, to).is_some()
-                    && let Some(create) =
-                        creation_row(&rows, &to.path.0, object, obs.op, obs.tier == Tier::Lsm)
+                    && let Some(creates) =
+                        creation_rows(&rows, &to.path.0, object, obs.op, obs.tier)
                 {
-                    out.creates.insert(create, parent);
+                    out.creates.insert(creates[0], parent);
+                    out.consumed.extend(creates.iter().copied().skip(1));
                     if obs.tier != Tier::Lsm
                         && obs.op == Operation::Create
                         && probe
@@ -497,7 +498,7 @@ impl LiveBirths {
                     {
                         let entries = &rows[to.path.0.as_path()];
                         if entries.iter().all(|row| {
-                            row.id == create
+                            creates.contains(&row.id)
                                 || matches!(
                                     row.kind,
                                     CaptureEventKind::FilePreImage { .. }
@@ -566,14 +567,9 @@ impl LiveBirths {
                 {
                     return None;
                 }
-                let source_create = creation_row(
-                    &rows,
-                    &born.path.0,
-                    *object,
-                    Operation::Create,
-                    obs.tier == Tier::Lsm,
-                )?;
-                let mut consumed = vec![event.id, source_create];
+                let mut consumed =
+                    creation_rows(&rows, &born.path.0, *object, Operation::Create, obs.tier)?;
+                consumed.push(event.id);
                 let mut twin = None;
                 for &row in rows.get(from.as_path())? {
                     if consumed.contains(&row.id) {
@@ -635,12 +631,12 @@ impl LiveBirths {
                         .filter(|(previous, _)| earlier(previous, obs));
                     let earlier_victim = prior_birth.is_some();
                     if let Some((_, victim_birth)) = prior_birth.filter(|_| parent_born) {
-                        consumed.push(creation_row(
+                        consumed.extend(creation_rows(
                             &rows,
                             &victim_birth.path.0,
                             old,
                             Operation::Create,
-                            obs.tier == Tier::Lsm,
+                            obs.tier,
                         )?);
                     } else if earlier_victim {
                         return None;
@@ -818,11 +814,12 @@ fn dyld_replacements(
         {
             return None;
         }
-        let create = creation_row(rows, &born.path.0, object, Operation::Create, false)?;
-        consumed.extend([id, create]);
+        let creates = creation_rows(rows, &born.path.0, object, Operation::Create, Tier::Dyld)?;
+        consumed.insert(id);
+        consumed.extend(creates.iter().copied());
         let mut twin = None;
         for &row in rows.get(src.path.0.as_path())? {
-            if row.id == id || row.id == create {
+            if row.id == id || creates.contains(&row.id) {
                 continue;
             }
             if birth_intermediate(row, object)
@@ -959,23 +956,40 @@ fn ordered_before(before: &Obs, after: &Obs) -> bool {
         && before.end_ns < after.begin_ns
 }
 
-fn creation_row(
+fn creation_rows(
     rows: &HashMap<&Path, Vec<&CaptureEvent>>,
     path: &Path,
     object: InodeRef,
     op: Operation,
-    allow_marker: bool,
-) -> Option<EventId> {
+    tier: Tier,
+) -> Option<Vec<EventId>> {
     let kind = if op == Operation::Mkdir {
         FileKind::Directory
     } else {
         FileKind::Regular
     };
-    unique(rows.get(path)?.iter().filter(|row| {
+    let is_matching_create = |row: &CaptureEvent| {
         matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Create { inode, kind: observed, .. })
-            if observed == kind && (inode == object || (allow_marker && inode == InodeRef::new(0, 0))))
-    }))
-    .map(|row| row.id)
+            if observed == kind && (inode == object || (tier == Tier::Lsm && inode == InodeRef::new(0, 0))))
+    };
+    let entries = rows.get(path)?;
+    if tier != Tier::Dyld {
+        return unique(entries.iter().filter(|row| is_matching_create(row)))
+            .map(|row| vec![row.id]);
+    }
+    // DYLD proves the exclusive create. FSEvents can also report the
+    // same name and inode after statting that entry.
+    let mut ids = Vec::new();
+    for &row in entries {
+        if matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Create { .. })) {
+            if !is_matching_create(row) {
+                return None;
+            }
+            ids.push(row.id);
+        }
+    }
+    ids.sort_unstable();
+    (!ids.is_empty()).then_some(ids)
 }
 
 fn same_parent(a: &Path, b: &Path, probe: &dyn crate::StateProbe) -> bool {

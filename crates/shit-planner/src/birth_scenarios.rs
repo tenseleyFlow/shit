@@ -578,6 +578,8 @@ fn dyld_replacement_chain_preserves_the_first_image() {
                     kind: FileKind::Regular,
                     mode: 0o100644,
                 }));
+                let create = sim.events[first..].iter().find(|row| matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Create { path, .. }) if *path == sim.p(name))).unwrap().kind.clone();
+                sim.emit(create);
             }
         }
         journal_diff(&mut sim, "d", FileKind::Directory);
