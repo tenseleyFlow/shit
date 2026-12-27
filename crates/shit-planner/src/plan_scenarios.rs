@@ -2166,6 +2166,7 @@ fn undo_two(s: &Sim, split: usize, dry_run: bool) -> Vec<crate::ExecutionReport>
     run_undo_request(
         [(newer, newer_events), (older, older_events.to_vec())],
         &s.store,
+        &s.blobs,
         &LiveStateProbe::new(),
         |_| FileExecutor::new(&s.blobs),
         &UndoOptions {
@@ -2415,4 +2416,45 @@ fn pip_style_reinstall_removes_temporary_names_reintroduced_by_reverse_renames()
     s.events.last_mut().unwrap().ts = stamp;
     s.rm_rf("old-site");
     assert_restored(&s, &before);
+}
+
+#[test]
+fn projected_append_truncation_keeps_the_older_content_drift_check() {
+    for drift in [false, true] {
+        let mut s = Sim::new();
+        s.seed_file("file", b"before", 0o600);
+        s.write("file", b"after");
+        let CaptureEventKind::FilePreImage {
+            post_content_hash, ..
+        } = &mut s.events.last_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        *post_content_hash = Some(BlobHash::from_bytes(*blake3::hash(b"after").as_bytes()));
+        let split = s.events.len();
+        let path = s.p("file");
+        s.emit(CaptureEventKind::FileAppendPreStash {
+            inode: Sim::inode_of(&path),
+            path: path.clone(),
+            pre_size: 5,
+        });
+        let post: &[u8] = if drift {
+            b"drift + append"
+        } else {
+            b"after + append"
+        };
+        std::fs::write(&path, post).unwrap();
+        let dry = undo_two(&s, split, true);
+        assert_eq!(std::fs::read(&path).unwrap(), post);
+        let real = undo_two(&s, split, false);
+        for reports in [dry, real] {
+            let hard = reports
+                .iter()
+                .flat_map(|r| &r.records)
+                .any(|r| r.outcome_kind == OutcomeKind::ConflictHard);
+            assert_eq!(hard, drift, "{reports:#?}");
+        }
+        let expected: &[u8] = if drift { b"drift" } else { b"before" };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
 }

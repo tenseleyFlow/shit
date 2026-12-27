@@ -66,6 +66,19 @@ impl StateProbe for LiveStateProbe {
         }
         hash_file(path).ok()
     }
+
+    fn content_hash_prefix(&self, path: &Path, bytes: u64) -> Option<BlobHash> {
+        use std::io::Read;
+
+        let file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut prefix = io::BufReader::new(file).take(bytes);
+        let mut hasher = blake3::Hasher::new();
+        let read = io::copy(&mut prefix, &mut hasher).ok()?;
+        (read == bytes).then(|| BlobHash::from_bytes(*hasher.finalize().as_bytes()))
+    }
 }
 
 /// M03.x.SETATTR — read BSD/macOS `st_flags` for the path. Linux has

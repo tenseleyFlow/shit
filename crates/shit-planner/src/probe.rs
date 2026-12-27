@@ -21,6 +21,15 @@ pub trait StateProbe {
     /// the path doesn't exist or isn't a regular file.
     fn content_hash(&self, path: &Path) -> Option<BlobHash>;
 
+    fn content_hash_prefix(&self, _path: &Path, _bytes: u64) -> Option<BlobHash> {
+        None
+    }
+
+    /// An earlier projected operation changed the bytes on this path.
+    fn has_projected_content_change(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Cheap existence check; defaults to `stat(...).is_some()` but can be
     /// implemented more efficiently per-backend.
     fn exists(&self, path: &Path) -> bool {

@@ -1568,6 +1568,7 @@ fn handle_undo(
     let reports = run_undo_request(
         commands,
         index,
+        &reader,
         &probe,
         executor_for,
         &UndoOptions {

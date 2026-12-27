@@ -1038,6 +1038,12 @@ fn renames_over_earlier_walks(
                 CaptureEventKind::FilePreImage { path, source, .. } if path == to && source.has_content()
             )
         };
+        if events[birth + 1..i]
+            .iter()
+            .any(|event| event_touches_name(event, to))
+        {
+            continue;
+        }
         if events[..moved].iter().any(|event| {
             matches!(
                 &event.kind,
@@ -1111,7 +1117,7 @@ fn scratch_replacements_in_born_dirs(
         let dest_created = born
             .iter()
             .rev()
-            .find(|event| event_path(event).is_some_and(|p| p == to));
+            .find(|event| event_touches_name(event, to));
         if born.iter().any(|event| event.id == *source_birth)
             && dest_created.is_some_and(|event| matches!(
                 &event.kind,
@@ -1123,6 +1129,16 @@ fn scratch_replacements_in_born_dirs(
         }
     }
     replacements
+}
+
+fn event_touches_name(event: &CaptureEvent, name: &Path) -> bool {
+    match &event.kind {
+        CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) => {
+            name.starts_with(from) || name.starts_with(to)
+        }
+        CaptureEventKind::TreeOp(TreeOp::Link { target, .. }) => name == target,
+        _ => event_path(event).is_some_and(|path| path == name),
+    }
 }
 
 /// Chronological event positions by every path an event names, so a
@@ -1685,16 +1701,20 @@ fn emit_for_event(
             // clobber those edits. Surface as Hard so the user must opt in.
             if conflict.is_none()
                 && let Some(expected_post) = post_content_hash
-                && let Some(current) = probe.content_hash(path)
-                && &current != expected_post
             {
-                conflict = Some(Conflict::Hard {
-                    detail: format!(
+                let reason = match probe.content_hash(path) {
+                    Some(current) if &current != expected_post => Some(format!(
                         "{} has been modified since the original command; \
                          restore would overwrite the later edits",
                         path.display()
-                    ),
-                });
+                    )),
+                    None if probe.has_projected_content_change(path) => Some(format!(
+                        "{}: cannot verify post-command content after the planned truncation",
+                        path.display()
+                    )),
+                    _ => None,
+                };
+                conflict = reason.map(|detail| Conflict::Hard { detail });
             }
             nodes.push(PlanNode {
                 op: InverseOp::RestoreContent {

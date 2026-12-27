@@ -7,7 +7,9 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{BlobHash, FileKind, FileMetadata, InodeRef, InverseOp, ProbeStat, StateProbe};
+use crate::{
+    BlobHash, BlobReader, FileKind, FileMetadata, InodeRef, InverseOp, ProbeStat, StateProbe,
+};
 
 #[derive(Clone)]
 struct Entry {
@@ -26,6 +28,7 @@ struct InodeChanges {
 
 pub(crate) struct ProjectedState<'a> {
     live: &'a dyn StateProbe,
+    blobs: Option<&'a dyn BlobReader>,
     entries: BTreeMap<PathBuf, Option<Entry>>,
     inodes: HashMap<InodeRef, InodeChanges>,
     next_inode: u64,
@@ -35,10 +38,16 @@ impl<'a> ProjectedState<'a> {
     pub(crate) fn new(live: &'a dyn StateProbe) -> Self {
         Self {
             live,
+            blobs: None,
             entries: BTreeMap::new(),
             inodes: HashMap::new(),
             next_inode: 0,
         }
+    }
+
+    pub(crate) fn with_blobs(mut self, blobs: &'a dyn BlobReader) -> Self {
+        self.blobs = Some(blobs);
+        self
     }
 
     fn entry(&self, path: &Path) -> Option<Entry> {
@@ -256,18 +265,29 @@ impl StateProbe for ProjectedState<'_> {
 
     fn content_hash(&self, path: &Path) -> Option<BlobHash> {
         let entry = self.entry(path)?;
-        if self
+        if let Some(size) = self
             .inodes
             .get(&entry.stat.inode)
-            .is_some_and(|change| change.size.is_some())
+            .and_then(|change| change.size)
         {
-            // Truncation is a size-only journal operation. The old full-file
-            // hash is no longer the hash of the projected content.
-            return None;
+            // Read the prefix lazily when an older plan actually needs its
+            // hash. Most append undos never read any file content.
+            if let Some(backing) = &entry.backing {
+                return self.live.content_hash_prefix(backing, size);
+            }
+            let content = self.blobs?.read(&entry.hash?).ok()?;
+            let prefix = content.get(..usize::try_from(size).ok()?)?;
+            return Some(BlobHash::from_bytes(*blake3::hash(prefix).as_bytes()));
         }
         entry
             .hash
             .or_else(|| self.live.content_hash(entry.backing.as_deref()?))
+    }
+
+    fn has_projected_content_change(&self, path: &Path) -> bool {
+        self.entry(path)
+            .and_then(|entry| self.inodes.get(&entry.stat.inode))
+            .is_some_and(|change| change.size.is_some())
     }
 
     fn children(&self, dir: &Path) -> io::Result<Vec<OsString>> {

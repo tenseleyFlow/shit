@@ -106,11 +106,12 @@ pub struct UndoOptions {
 pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     commands: impl IntoIterator<Item = (CommandRecord, Vec<CaptureEvent>)>,
     store: &dyn PlannerStore,
+    blobs: &dyn crate::BlobReader,
     probe: &P,
     executor_for: impl Fn(&CommandRecord) -> E,
     options: &UndoOptions,
 ) -> Vec<ExecutionReport> {
-    let mut state = ProjectedState::new(probe);
+    let mut state = ProjectedState::new(probe).with_blobs(blobs);
     let mut prepared = Vec::new();
     for (command, events) in commands {
         let executor = executor_for(&command);
@@ -186,13 +187,19 @@ impl Preflight {
     }
 
     fn diverged(&self, report: &ExecutionReport) -> bool {
-        self.file_effects.iter().any(|&index| {
+        let missed_effect = self.file_effects.iter().any(|&index| {
             report
                 .records
                 .binary_search_by_key(&index, |r| r.op_index)
                 .ok()
                 .is_none_or(|i| report.records[i].outcome_kind != OutcomeKind::Applied)
-        })
+        });
+        missed_effect
+            || report.records.iter().any(|r| {
+                r.tier == InverseTier::Files
+                    && r.outcome_kind == OutcomeKind::Applied
+                    && self.file_effects.binary_search(&r.op_index).is_err()
+            })
     }
 }
 
