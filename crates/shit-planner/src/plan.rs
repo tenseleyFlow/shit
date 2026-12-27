@@ -263,17 +263,19 @@ fn plan_inner(
         );
     }
     for transfer in &shim_births.transfers {
-        let mut guards = vec![
-            transfer.source_guard.clone(),
-            EntryGuard {
+        let mut guards: Vec<_> = transfer
+            .source_guard
+            .clone()
+            .into_iter()
+            .chain(std::iter::once(EntryGuard {
                 path: transfer.to.clone(),
                 parent: transfer.to_parent,
                 expected: EntryBinding::Present {
                     inode: transfer.object,
                     kind: crate::FileKind::Regular,
                 },
-            },
-        ];
+            }))
+            .collect();
         guards.extend(
             transfer
                 .earlier_sources
@@ -1798,7 +1800,7 @@ impl Provenance {
 /// but the skip pass missed the MetadataChange event so a
 /// RestoreMetadata inverse leaked through and tripped ConflictMissing
 /// because the swap path is gone at undo time.
-fn event_path(ev: &CaptureEvent) -> Option<&PathBuf> {
+pub(crate) fn event_path(ev: &CaptureEvent) -> Option<&PathBuf> {
     match &ev.kind {
         CaptureEventKind::FilePreImage { path, .. } => Some(path),
         CaptureEventKind::MetadataChange { path, .. } => Some(path),
