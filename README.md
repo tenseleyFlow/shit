@@ -261,7 +261,9 @@ fingerprints of a class.
 | 2 | 30 | flagged in stage 1 | with p < 0.05 |
 | 3 | 100 | still higher in stage 2 | with p < 0.05 |
 
-p is that of Fisher's one-sided exact test on the runs of that stage alone.
+p is that of Fisher's one-sided exact test on the runs of that stage alone. Runs
+that were unsupported decide nothing: a flagged case stays undecided unless all
+its repeats were supported.
 
 An unknown fingerprint in an open case also goes to repeats, where the count of
 its class decides. The report lists it under "Unlisted results in open cases"
@@ -276,7 +278,10 @@ result. Someone has to read it; until then the comparison is not a pass.
 The exit status is 0 for not worse, 1 for worse, 2 when the input is refused, and
 3 when flagged cases still need repeats or results still have to be read. Finished
 directories cannot be repeated, so they can end in 3, which is not a pass;
-continue with `--run --first BASE_RESULTS HEAD_RESULTS`.
+continue with `--run --first BASE_RESULTS HEAD_RESULTS`. The directories have to
+hold exactly the cases that `--suite`, `--config` and `--profile` select, or the
+input is refused. Without `--run` that is checked only if one of these options is
+given.
 
 `accepted-changes.json` can accept one thing, by open issue number: a named case
 that was restored and is now refused with the tree unchanged. `--gate` also

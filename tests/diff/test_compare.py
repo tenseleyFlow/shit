@@ -332,16 +332,58 @@ class StagesTest(unittest.TestCase):
         self.assertIn(f"Flagged, needs repeats: `{CASE}`", result.stdout)
         self.assertIn("0 case(s) worse, 1 not decided", result.stdout)
 
-    def test_repeats_can_continue_from_finished_results(self):
-        self.compare([[SILENT], []], [[SILENT] * 2, []])
+    BUILDS = [{"sha256": {"shit": "1"}}, {"sha256": {"shit": "2"}}]
+
+    def finished_stage(self, base, head):
+        """The options that continue from these results."""
+        self.compare([base, []], [head, []])
         first = self.tmp / "out/stage-1"
-        for side, digests in (("base", {"shit": "1"}), ("head", {"shit": "2"})):
+        for side, build in zip(("base", "head"), self.BUILDS):
             (first / side / "batch.json").write_text(json.dumps({
                 "tier": "ebpf-lsm", "kernel": "7.2.4", "load": [1, 1], "seconds": 1, "runs": 20,
-                "build": {"version": ["commit: x"], "sha256": digests},
+                "build": {"version": ["commit: x"], **build},
             }))
-        builds = [{"sha256": {"shit": "1"}}, {"sha256": {"shit": "2"}}]
-        options = "--first", first / "base", first / "head"
+        return "--first", first / "base", first / "head"
+
+    def test_unsupported_repeats_do_not_clear_a_flagged_case(self):
+        unsupported = rows("unsupported", 30)
+        for base, head, verdict in (
+            (unsupported, unsupported, "only 0 of 30 repeats were supported"),
+            (unsupported[:1], unsupported[:1], "only 29 of 30 repeats were supported"),
+        ):
+            with self.subTest(verdict=verdict):
+                status, output = self.compare([[SILENT], base], [[SILENT] * 3, head])
+                self.assertEqual(status, 3)
+                self.assertIn(verdict, output)
+                self.assertIn(f"Flagged, needs repeats: `{CASE}`", output)
+                self.assertEqual(self.count(3, "base"), 0)
+        # The same in the last stage, unless the supported runs already show a loss.
+        base = [[SILENT], [SILENT] * 5]
+        for last, status in (([SILENT] * 20, 3), ([SILENT] * 60, 1)):
+            head = [[SILENT] * 3, [SILENT] * 15, unsupported + last]
+            self.assertEqual(self.compare([*base, unsupported + [SILENT] * 20], head)[0], status)
+
+    def test_finished_results_must_hold_the_cases_asked_for(self):
+        options = self.finished_stage([], [])
+        for more in (("--profile", "pip-shape"), ("--suite", "operations")):
+            with self.subTest(more=more), mock.patch.object(compare, "build_identity", side_effect=self.BUILDS), \
+                    self.assertRaisesRegex(compare.GateError, "does not hold the .* selected case"):
+                self.compare([], [], *options, *more)
+        # Without --run the options select too, and a mismatch is no verdict.
+        for selection, status in (
+            (("--profile", "implicit", "--profile", "nested"), 0),
+            (("--suite", "review"), 2), (("--profile", "nested"), 2),
+        ):
+            with self.subTest(selection=selection):
+                result = subprocess.run(
+                    [sys.executable, HERE / "compare.py", *options[1:], "--config", "hook", *selection],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_repeats_can_continue_from_finished_results(self):
+        options = self.finished_stage([SILENT], [SILENT] * 2)
+        builds = self.BUILDS
         with mock.patch.object(compare, "build_identity", side_effect=builds):
             status, _ = self.compare([None, [SILENT] * 5], [None, [SILENT] * 5], *options)
         self.assertEqual((status, self.count(1, "base"), self.count(2, "base")), (0, 0, 30))

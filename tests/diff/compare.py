@@ -24,8 +24,10 @@ Some cases go wrong in a share of the runs of any build. When the head has more
 runs of a known result, or of a class, the case is flagged and decided by
 repeats: 30 runs of each build, and 100 more if the head's count is still higher
 with p < 0.05 in Fisher's one-sided exact test. It fails if that holds for the
-100 runs too. Counts of different stages are not added up. Only --run can repeat
-cases; --first continues from two finished result directories.
+100 runs too. Counts of different stages are not added up. Repeats that were
+unsupported decide nothing, so the case stays undecided. Only --run can repeat
+cases; --first continues from two finished result directories, which have to hold
+the cases that --suite, --config and --profile select.
 
 Any other case is open. An unknown fingerprint in it is flagged too, decided on
 the count of its class, and listed until --read names it.
@@ -331,6 +333,7 @@ class CaseResult:
     def __init__(self, case, record, base_rows, head_rows):
         self.case, self.record = case, record
         self.stages, self.failures, self.accepted = [], [], ""
+        self.short = None  # supported runs of a repeat that had too few
         self.always_restored, self.refused = True, 0  # the base runs so far, and the head runs
         self.shown = set()  # by the base runs
         self.found = {}  # on the head: {(kind, signature): runs}
@@ -351,6 +354,8 @@ class CaseResult:
             ]
             return
         runs = len(base_rows) - base["unsupported"]
+        if len(self.stages) > 1 and runs < STAGES[len(self.stages) - 1]:
+            self.short = runs
         wrong = [[row for row in rows if row["outcome"] == "wrong"] for rows in (base_rows, head_rows)]
         before, after = (Counter((outcome_class(row), row["signature"]) for row in rows) for rows in wrong)
         self.shown |= set(before)
@@ -422,10 +427,19 @@ class CaseResult:
 
     @property
     def undecided(self):
-        """The first stage flags any higher count, a later one needs p."""
-        if self.failures or len(self.stages) == len(STAGES):
+        """The first stage flags any higher count, a later one needs p. Only
+        supported repeats can clear a case."""
+        if self.problems:
+            return False
+        if self.short is not None:
+            return True
+        if len(self.stages) == len(STAGES):
             return False
         return bool(self.significant if len(self.stages) > 1 else self.higher(self.stages[0]) or self.unlisted)
+
+    @property
+    def needs_repeats(self):
+        return self.undecided and self.short is None
 
     @property
     def decided(self):
@@ -445,6 +459,8 @@ class CaseResult:
     def verdict(self):
         if self.problems:
             return "WORSE: " + "; ".join(self.problems)
+        if self.short is not None:
+            return f"flagged: only {self.short} of {STAGES[len(self.stages) - 1]} repeats were supported"
         if self.undecided:
             return f"flagged: needs {STAGES[len(self.stages)]} runs of each build"
         if self.unread:
@@ -477,7 +493,7 @@ def compare(base, head, record):
 def add_stage(results, base, head):
     """Adds the repeats of the cases that were not decided."""
     for result in results:
-        if result.undecided:
+        if result.needs_repeats:
             result.add(base.get(result.case, []), head.get(result.case, []))
 
 
@@ -686,6 +702,30 @@ def check_first(directories, tier, bin_dirs):
             raise GateError(f"{directory} does not hold results of {bin_dir} on {tier}")
 
 
+def select(args, tier, record):
+    """The cases that the options ask for."""
+    suite = args.suite or "compare"
+    chosen, unstable = set(SUITES[suite](tier)), unstable_cases(record.runs)
+    return [
+        case for case in SUITES["all"](tier)
+        if (case in chosen or (suite == "compare" and case.id in unstable))
+        and (not args.config or case.config in args.config)
+        and (not args.profile or case.profile in args.profile)
+    ]
+
+
+def check_coverage(directories, results, cases):
+    """Finished results must be of the cases asked for, no more and no less."""
+    wanted = {case.id for case in cases}
+    for directory, rows in zip(directories, results):
+        missing, extra = wanted - set(rows), set(rows) - wanted
+        if missing or extra:
+            raise GateError(
+                f"{directory} does not hold the {len(wanted)} selected case(s): {len(missing)} missing, "
+                f"{len(extra)} not selected, such as {min(missing or extra)}"
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("base", type=Path)
@@ -701,7 +741,7 @@ def main():
     running.add_argument("--run", action="store_true")
     running.add_argument("--tier", choices=TIERS)
     running.add_argument("--output", type=Path)
-    running.add_argument("--suite", choices=SUITES, default="compare")
+    running.add_argument("--suite", choices=SUITES, help="default compare")
     running.add_argument("--profile", action="append")
     running.add_argument("--config", action="append", choices=("hook", "preload", "static"))
     running.add_argument("--repeat", type=int, default=STAGES[0], help="runs of the first stage, default 10")
@@ -748,24 +788,21 @@ def main():
         check_first(args.first, args.tier, builds)
         directories = args.first
     elif args.run:
-        chosen, unstable = set(SUITES[args.suite](args.tier)), unstable_cases(record.runs)
-        cases = [
-            case for case in SUITES["all"](args.tier)
-            if (case in chosen or (args.suite == "compare" and case.id in unstable))
-            and (not args.config or case.config in args.config)
-            and (not args.profile or case.profile in args.profile)
-        ]
-        directories = run_stage(args, record.rules, 1, cases, args.repeat)
+        directories = run_stage(args, record.rules, 1, select(args, args.tier, record), args.repeat)
     else:
         directories = builds
-    results = compare(*load(directories), record)
+    rows = load(directories)
+    if args.first or (not args.run and (args.suite or args.config or args.profile)):
+        tier = args.tier or next((case.split("/")[0] for side in rows for case in side), TIERS[0])
+        check_coverage(directories, rows, select(args, tier, record))
+    results = compare(*rows, record)
     header = describe_files(files) + describe_builds(1, directories)
     if args.run:
         by_id = {case.id: case for case in SUITES["all"](args.tier)}
         for stage, repeat in enumerate(STAGES[1:], 2):
-            undecided = [by_id[result.case] for result in results if result.undecided]
-            if undecided:
-                directories = run_stage(args, record.rules, stage, undecided, repeat)
+            repeated = [by_id[result.case] for result in results if result.needs_repeats]
+            if repeated:
+                directories = run_stage(args, record.rules, stage, repeated, repeat)
                 add_stage(results, *load(directories))
                 header += describe_builds(stage, directories)
 
