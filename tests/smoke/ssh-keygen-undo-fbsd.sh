@@ -86,15 +86,15 @@ sleep 0.5
     --session "${SESSION}" --seq 1 --exit-code 0 --sock "${SHIT_HOOK_SOCK}"
 sleep 1.0
 
-N_EVENTS="$(smoke_journal_count "1=1" 2>/dev/null || echo 0)"
-smoke_log "journal events after ssh-keygen: ${N_EVENTS}"
-[ "${N_EVENTS}" -ge 2 ] || smoke_fail "expected ≥2 Create events for the 2 keyfiles; got ${N_EVENTS}"
-# Guard against the /dev/null regression: ssh-keygen opens
-# /dev/null for stderr suppression; if the shim journals that as
-# a Create, undo will try to unlink /dev/null and fail. Cap at 3
-# (private + public + a small slack for the random-art write to
-# the same tty); >3 means a /dev/* spurious-Create leaked.
-[ "${N_EVENTS}" -le 3 ] || smoke_fail "expected ≤3 events; got ${N_EVENTS} — /dev/null spurious-Create regression?"
+for key in "${KEY_PRIV}" "${KEY_PUB}"; do
+    key_sql="${key//\'/\'\'}"
+    creates="$(smoke_journal_count "discriminant = 'TreeOpCreate' AND path = '${key_sql}'")"
+    [ "${creates}" -eq 1 ] || smoke_fail "expected one Create event for ${key}; got ${creates}"
+done
+# The shim can publish a birth receipt alongside each Create. Check the
+# mutation rows directly for the /dev/null regression.
+dev_creates="$(smoke_journal_count "discriminant = 'TreeOpCreate' AND path GLOB '/dev/*'")"
+[ "${dev_creates}" -eq 0 ] || smoke_fail "unexpected ${dev_creates} Create events under /dev"
 
 smoke_log "running: shit undo --yes"
 set +e
