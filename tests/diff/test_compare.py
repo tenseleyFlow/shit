@@ -3,7 +3,9 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -277,6 +279,84 @@ class AllowFileTest(unittest.TestCase):
     def test_reports_entries_that_were_not_needed(self):
         result = judge(rows("exact", 1), rows("exact", 1))
         self.assertIn("Allowed but not seen", "\n".join(report([result], {CASE: 320}, 0.2)))
+
+
+BASE_COMMIT, HEAD_COMMIT = "a" * 40, "b" * 40
+
+
+class GateTest(unittest.TestCase):
+    """Runs the program on result directories, as a reviewer would."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        (self.tmp / "allow.json").write_text(json.dumps({"320": {"note": "No creation facts.", "refused": [CASE]}}))
+        # Stands in for gh; the state of the issue comes from the environment.
+        gh = self.tmp / "gh"
+        gh.write_text('#!/bin/sh\necho "$2" >> "$0.log"\n[ -n "$STATE" ] && echo "$STATE"\n')
+        gh.chmod(0o755)
+
+    def batch(self, name, data, commit, binary=None, tier="ebpf-lsm", **info):
+        directory = self.tmp / name
+        directory.mkdir()
+        (directory / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in data))
+        (directory / "batch.json").write_text(json.dumps({
+            "tier": tier, "kernel": "7.2.4", "load": [1, 1], "seconds": 1, "runs": len(data),
+            "build": {"version": ["shit 0.1.0", f"commit: {commit}"], "sha256": {"shit": binary or commit}}, **info,
+        }))
+        return directory
+
+    def run_gate(self, base, head, *options, state="open", gate=True):
+        gate = ["--gate", "--base-commit", BASE_COMMIT, "--head-commit", HEAD_COMMIT] if gate else []
+        env = {**os.environ, "PATH": f"{self.tmp}:{os.environ['PATH']}", "STATE": state}
+        return subprocess.run(
+            [sys.executable, compare.HERE / "compare.py", base, head, *gate, *options],
+            env=env, capture_output=True, text=True,
+        )
+
+    def test_accepts_two_builds_of_the_commits_asked_for(self):
+        base = self.batch("base", rows("exact", 10), BASE_COMMIT)
+        head = self.batch("head", rows("refused", 10), HEAD_COMMIT)
+        self.assertEqual(self.run_gate(base, head).returncode, 1)
+        result = self.run_gate(base, head, "--allow", self.tmp / "allow.json")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn("issues/320", (self.tmp / "gh.log").read_text())
+        self.assertNotIn("Warning", result.stdout)
+
+    def test_requires_open_issues(self):
+        base = self.batch("base", rows("exact", 10), BASE_COMMIT)
+        head = self.batch("head", rows("refused", 10), HEAD_COMMIT)
+        for state, message in (("closed", "not an open issue"), ("", "cannot read issue")):
+            result = self.run_gate(base, head, "--allow", self.tmp / "allow.json", state=state)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(message, result.stderr)
+
+    def test_rejects_results_that_do_not_show_two_distinct_builds(self):
+        data = rows("exact", 10)
+        base = self.batch("base", data, BASE_COMMIT)
+        for name, head, message in (
+            ("same directory", base, "not bbbb"),
+            ("same commit", self.batch("commit", data, BASE_COMMIT, "other"), "not bbbb"),
+            ("same binaries", self.batch("binaries", data, HEAD_COMMIT, BASE_COMMIT), "the same build"),
+            ("another commit", self.batch("another", data, "c" * 40), f"is of {'c' * 40}"),
+            ("no commit", self.batch("none", data, "unknown"), "records no commit"),
+            ("another tier", self.batch("tier", data, HEAD_COMMIT, tier="fanotify-perm"), "different tiers"),
+            ("missing rows", self.batch("rows", data, HEAD_COMMIT, runs=11), "is incomplete"),
+        ):
+            with self.subTest(name):
+                result = self.run_gate(base, head)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(message, result.stderr)
+        with self.assertRaisesRegex(compare.GateError, "the same build"):
+            build = json.loads((base / "batch.json").read_text())["build"]
+            compare.check_builds([build, build], [BASE_COMMIT, BASE_COMMIT])
+
+    def test_warns_below_ten_repeats(self):
+        base = self.batch("base", rows("exact", 3), BASE_COMMIT)
+        head = self.batch("head", rows("exact", 3), HEAD_COMMIT)
+        for gate in (True, False):
+            self.assertIn("ran fewer than 10 times, the least 3", self.run_gate(base, head, gate=gate).stdout)
 
 
 if __name__ == "__main__":

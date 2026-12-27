@@ -21,6 +21,10 @@ cases that known-failures.json lists as varying between runs of one build and
 that had a wrong base run. It is --tolerance times the runs, rounded down. What
 all cases use of it together may not exceed the same share of the partly
 applied base runs.
+
+--gate is for a decision about a change. It also requires two different builds
+of the commits named, complete result sets of one tier, and open issues in the
+allow file. It exits with status 2 when one of these does not hold.
 """
 
 import argparse
@@ -28,17 +32,21 @@ from collections import Counter
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 from scoreboard import (
-    CASE_IDS, HERE, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, VaryingResult, load_known, one_line,
-    wrong_kind,
+    CASE_IDS, HERE, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, VaryingResult, build_identity,
+    load_known, one_line, wrong_kind,
 )
 
 
 RIGHT = ("exact", "dir-mtime")
 SPECIAL = ("error", "unsupported")
+REPEATS = 10
 COUNTS = ("exact", "dir-mtime", "refused", "partial", "silent")
 
 
@@ -322,22 +330,78 @@ def report(results, allowed, tolerance):
     return lines
 
 
-def describe_builds(base, head):
-    lines, hashes = [], []
-    for name, directory in (("Base", base), ("Head", head)):
-        path = directory / "batch.json"
-        if not path.exists():
-            continue
-        info = json.loads(path.read_text())
-        commit = next((line.split()[-1] for line in info["build"]["version"] if line.startswith("commit")), "?")
-        hashes.append(info["build"]["sha256"])
-        lines.append(
-            f"{name}: {commit}, {info['tier']}, Linux {info['kernel']}, {info['runs']} runs in "
-            f"{info['seconds']:.0f} s, load average {info['load'][0]} to {info['load'][-1]}."
+class GateError(Exception):
+    """The results cannot support a decision."""
+
+
+def commit(build):
+    found = [line.split()[-1] for line in build["version"] if re.match(r"commit:\s+\S", line)]
+    return found[0] if len(found) == 1 else "unknown"
+
+
+def check_builds(builds, expected):
+    """Two different builds, each of the commit that was asked for."""
+    for name, build, wanted in zip(("base", "head"), builds, expected):
+        if not re.fullmatch(r"[0-9a-f]{12,40}", wanted):
+            raise GateError(f"--{name}-commit needs at least 12 hexadecimal digits")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit(build)):
+            raise GateError(f"the {name} build records no commit")
+        if not commit(build).startswith(wanted):
+            raise GateError(f"the {name} build is of {commit(build)}, not {wanted}")
+    if commit(builds[0]) == commit(builds[1]) or builds[0]["sha256"] == builds[1]["sha256"]:
+        raise GateError("both sides are the same build")
+
+
+def load_batch(directory):
+    path = directory / "batch.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def check_batches(directories, results, expected):
+    infos = [load_batch(directory) for directory in directories]
+    for directory, info, rows in zip(directories, infos, results):
+        if info is None:
+            raise GateError(f"{directory} has no batch.json")
+        if info["runs"] != sum(map(len, rows.values())):
+            raise GateError(f"{directory} is incomplete")
+    if infos[0]["tier"] != infos[1]["tier"]:
+        raise GateError("the two sides ran on different tiers")
+    check_builds([info["build"] for info in infos], expected)
+
+
+def check_issues(allowed):
+    """An accepted refusal needs an issue that is still open."""
+    repository = os.environ.get("GITHUB_REPOSITORY", "tenseleyFlow/shit")
+    for issue in sorted(set(allowed.values())):
+        result = subprocess.run(
+            ["gh", "api", f"repos/{repository}/issues/{issue}", "--jq", "select(.pull_request == null) | .state"],
+            stdout=subprocess.PIPE, text=True,
         )
-    if len(hashes) == 2 and hashes[0] == hashes[1]:
+        if result.returncode:
+            raise GateError(f"cannot read issue #{issue}")
+        if result.stdout.strip() != "open":
+            raise GateError(f"#{issue} in the allow file is not an open issue")
+
+
+def describe_builds(base, head):
+    infos = [(name, load_batch(directory)) for name, directory in (("Base", base), ("Head", head))]
+    lines = [
+        f"{name}: {commit(info['build'])}, {info['tier']}, Linux {info['kernel']}, {info['runs']} runs in "
+        f"{info['seconds']:.0f} s, load average {info['load'][0]} to {info['load'][-1]}."
+        for name, info in infos if info
+    ]
+    if len(lines) == 2 and infos[0][1]["build"]["sha256"] == infos[1][1]["build"]["sha256"]:
         lines.append("Warning: both sides ran the same binaries.")
     return [*lines, ""] if lines else []
+
+
+def describe_repeats(results):
+    runs = [sum(result.base.values()) for result in results]
+    few = sum(count < REPEATS for count in runs)
+    if not few:
+        return []
+    return [f"Warning: {few} case(s) ran fewer than {REPEATS} times, the least {min(runs)}. "
+            "Cases that vary can change verdict by chance.", ""]
 
 
 def run_both(args, known):
@@ -368,6 +432,9 @@ def main():
     parser.add_argument("--allow", type=Path, help="accepted changes, keyed by issue number")
     parser.add_argument("--known-failures", type=Path, default=HERE / "known-failures.json")
     parser.add_argument("--tolerance", type=float, default=0.2, help="share of the runs, default 0.2")
+    parser.add_argument("--gate", action="store_true", help="also check builds, result sets and issues")
+    parser.add_argument("--base-commit", default="", help="commit the base must be, for --gate")
+    parser.add_argument("--head-commit", default="", help="commit the head must be, for --gate")
     running = parser.add_argument_group("running two builds")
     running.add_argument("--run", action="store_true")
     running.add_argument("--tier", choices=TIERS)
@@ -375,19 +442,29 @@ def main():
     running.add_argument("--suite", choices=SUITES, default="sequences")
     running.add_argument("--profile", action="append")
     running.add_argument("--config", action="append", choices=("hook", "preload", "static"))
-    running.add_argument("--repeat", type=int, default=10)
+    running.add_argument("--repeat", type=int, default=REPEATS)
     running.add_argument("--tools", type=Path, help="mutator and shit-tree for both builds, default BASE")
     args = parser.parse_args()
+    if bool(args.base_commit or args.head_commit) != args.gate:
+        parser.error("--gate needs --base-commit and --head-commit, and they need --gate")
     if args.run != bool(args.tier and args.output):
         parser.error("--run needs --tier and --output, and they need --run")
     if not 0 <= args.tolerance < 1 or args.repeat < 1:
         parser.error("--tolerance must be in [0, 1) and --repeat at least 1")
     known = load_known(args.known_failures)
     allowed = load_allowed(args.allow) if args.allow else {}
-    base, head = run_both(args, known) if args.run else (args.base, args.head)
+    expected = args.base_commit, args.head_commit
+    if args.gate:
+        check_issues(allowed)
+        if args.run:
+            check_builds([build_identity(path) for path in (args.base, args.head)], expected)
+    directories = run_both(args, known) if args.run else (args.base, args.head)
+    rows = [load_results(directory) for directory in directories]
+    if args.gate:
+        check_batches(directories, rows, expected)
 
-    results = compare(load_results(base), load_results(head), known, allowed, args.tolerance)
-    lines = describe_builds(base, head) + report(results, allowed, args.tolerance)
+    results = compare(*rows, known, allowed, args.tolerance)
+    lines = describe_builds(*directories) + describe_repeats(results) + report(results, allowed, args.tolerance)
     print("\n".join(lines))
     if args.run:
         (args.output / "compare.md").write_text("\n".join(lines) + "\n")
@@ -395,4 +472,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except GateError as error:
+        print(f"Gate: {error}", file=sys.stderr)
+        sys.exit(2)
