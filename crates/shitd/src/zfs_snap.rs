@@ -90,6 +90,12 @@ pub fn after_prune(index: &Index) {
     }
 }
 
+pub fn finish(command: CommandId) {
+    if let Some(m) = manager() {
+        m.finish(command);
+    }
+}
+
 pub fn physical_watch_root(cwd: &Path, dev: u64, ino: u64) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let physical = cwd.canonicalize().ok()?;

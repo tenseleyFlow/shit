@@ -339,6 +339,7 @@ fn finalize_post_exec(
     if let Some(map) = ctx.watch_ready.as_ref() {
         map.forget(command);
     }
+    crate::zfs_snap::finish(command);
     ctx.closing.finish(command);
 }
 

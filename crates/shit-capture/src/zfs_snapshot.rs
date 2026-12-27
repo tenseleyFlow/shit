@@ -12,8 +12,9 @@
 //! Snapshots are named `shitd-<owner>-<session>-<seq>`. `owner` is a
 //! random id kept in the daemon's state dir, so a daemon only ever
 //! destroys its own snapshots. The daemon keeps a snapshot while its
-//! command is in the journal, up to a cap on live snapshots; at start
-//! and after every prune it destroys the rest ([`SnapshotManager::reconcile`]).
+//! command is in the journal, and declines new snapshots at the cap.
+//! At start and after every prune it destroys unused snapshots
+//! ([`SnapshotManager::reconcile`]).
 //! A crash between taking a snapshot and journaling anything leaves a
 //! snapshot whose command is not in the journal, which the next start
 //! destroys.
@@ -22,7 +23,7 @@
 //! every platform. [`SystemZfs`] shells out to `/sbin/zfs`; where that
 //! does not exist every call fails and capture stays read-time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -264,6 +265,8 @@ pub struct SnapshotManager<Z: ZfsOps = SystemZfs> {
     cap: usize,
     /// Datasets the last snapshot attempt failed on, with the reason.
     denied: Mutex<HashMap<String, (Instant, String)>>,
+    /// Serializes creation and destruction, including the cap check.
+    active: Mutex<HashSet<CommandId>>,
     taken: Mutex<HashMap<CommandId, Taken>>,
 }
 
@@ -274,6 +277,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             owner,
             cap: cap.max(1),
             denied: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashSet::new()),
             taken: Mutex::new(HashMap::new()),
         }
     }
@@ -283,7 +287,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
     }
 
     /// Snapshot the dataset holding `cwd` for `command`, before it runs.
-    /// Also releases the oldest snapshots past the cap.
+    /// Declines new snapshots once the cap is reached.
     pub fn take(&self, command: CommandId, cwd: &Path) -> PreImageSource {
         use std::os::unix::fs::MetadataExt;
         let dataset = match self.zfs.dataset_for(cwd) {
@@ -324,6 +328,17 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             dataset: dataset.name.clone(),
             name: snapshot_name(&self.owner, command),
         };
+        let mut active = self.active.lock().unwrap();
+        match self.ours() {
+            Ok(ours) if ours.len() < self.cap => {}
+            Ok(_) => {
+                return PreImageSource::ReadTime(format!(
+                    "zfs snapshot cap ({}) reached",
+                    self.cap
+                ));
+            }
+            Err(e) => return PreImageSource::ReadTime(format!("cannot count zfs snapshots: {e}")),
+        }
         if let Err(e) = self.zfs.snapshot(&id) {
             let why = format!("cannot snapshot {}: {e}", dataset.name);
             self.denied
@@ -339,8 +354,13 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             dev,
         };
         self.taken.lock().unwrap().insert(command, taken.clone());
-        self.enforce_cap();
+        active.insert(command);
         PreImageSource::Snapshot(taken)
+    }
+
+    /// The close barrier finished. The journal now decides retention.
+    pub fn finish(&self, command: CommandId) {
+        self.active.lock().unwrap().remove(&command);
     }
 
     /// The snapshot taken for `command`, if it is still live. After a
@@ -394,29 +414,17 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         }
     }
 
-    /// Destroy the oldest snapshots past the cap.
-    fn enforce_cap(&self) -> usize {
-        let Ok(ours) = self.ours() else {
-            return 0;
-        };
-        let over = ours.len().saturating_sub(self.cap);
-        ours.iter()
-            .take(over)
-            .filter(|(id, command)| self.release(id, *command))
-            .count()
-    }
-
     /// Destroy every snapshot of this daemon whose command `keep` says
-    /// is gone, then enforce the cap. Run at daemon start and after a
-    /// prune. Returns how many were destroyed.
+    /// is gone and is no longer capturing. Returns how many were destroyed.
     pub fn reconcile(&self, keep: impl Fn(CommandId) -> bool) -> Result<usize, String> {
+        let active = self.active.lock().unwrap();
         let ours = self.ours()?;
         let gone = ours
             .iter()
-            .filter(|(_, command)| !keep(*command))
+            .filter(|(_, command)| !active.contains(command) && !keep(*command))
             .filter(|(id, command)| self.release(id, *command))
             .count();
-        Ok(gone + self.enforce_cap())
+        Ok(gone)
     }
 }
 
@@ -751,23 +759,31 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_releases_the_oldest_snapshots() {
+    fn the_cap_preserves_active_and_journaled_snapshots() {
         let dir = tempdir();
-        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 2);
-        for seq in 1..=4 {
+        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 1);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| m.take(cmd(1), dir.path()));
+            let b = s.spawn(|| m.take(cmd(2), dir.path()));
+            let active = match (a.join().unwrap(), b.join().unwrap()) {
+                (PreImageSource::Snapshot(_), PreImageSource::ReadTime(_)) => cmd(1),
+                (PreImageSource::ReadTime(_), PreImageSource::Snapshot(_)) => cmd(2),
+                sources => panic!("expected exactly one snapshot: {sources:?}"),
+            };
+            assert_eq!(m.reconcile(|_| false), Ok(0));
+            m.finish(active);
+            assert_eq!(m.reconcile(|c| c == active), Ok(0));
             assert!(matches!(
-                m.take(cmd(seq), dir.path()),
+                m.take(cmd(3), dir.path()),
+                PreImageSource::ReadTime(_)
+            ));
+            assert_eq!(m.zfs.names(), vec![snapshot_name("0a1b2c3d", active)]);
+            assert_eq!(m.reconcile(|_| false), Ok(1));
+            assert!(matches!(
+                m.take(cmd(4), dir.path()),
                 PreImageSource::Snapshot(_)
             ));
-        }
-        assert_eq!(
-            m.zfs.names(),
-            vec![
-                snapshot_name("0a1b2c3d", cmd(3)),
-                snapshot_name("0a1b2c3d", cmd(4))
-            ]
-        );
-        assert!(m.taken.lock().unwrap().get(&cmd(1)).is_none());
+        });
     }
 
     #[test]
@@ -787,6 +803,7 @@ mod tests {
         let m = SnapshotManager::new(z, "0a1b2c3d".into(), 8);
         for seq in 1..=3 {
             m.take(cmd(seq), dir.path());
+            m.finish(cmd(seq));
         }
         // A crash after the snapshot of seq 3, before it was journaled,
         // and a prune of seq 1: only seq 2 is in the journal.
