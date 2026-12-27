@@ -418,12 +418,6 @@ pub trait InverseOpExecutor {
         Ok(())
     }
 
-    /// Check whether a removal would leave entries the preceding inverses
-    /// do not account for.
-    fn verify_removal(&self, _op: &InverseOp, _preceding: &[&InverseOp]) -> Result<(), String> {
-        Ok(())
-    }
-
     /// Apply the op. The implementor is responsible for:
     /// - probing the live state and emitting `Conflict { .. }` when the
     ///   state isn't what was captured (subject to `policy`),

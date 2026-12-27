@@ -2151,3 +2151,268 @@ fn scratch_file_carried_by_its_dirs_rename_then_removed_leaves_nothing() {
     );
     assert_restored(&sim, &before);
 }
+
+fn undo_two(s: &Sim, split: usize, dry_run: bool) -> Vec<crate::ExecutionReport> {
+    use crate::orchestrator::{UndoOptions, run_undo_request};
+
+    let (older_events, newer_events) = s.events.split_at(split);
+    let older = command_record();
+    let mut newer = older.clone();
+    newer.command.seq += 1;
+    let mut newer_events = newer_events.to_vec();
+    for event in &mut newer_events {
+        event.command = newer.command;
+    }
+    run_undo_request(
+        [(newer, newer_events), (older, older_events.to_vec())],
+        &s.store,
+        &LiveStateProbe::new(),
+        |_| FileExecutor::new(&s.blobs),
+        &UndoOptions {
+            dry_run,
+            ..Default::default()
+        },
+    )
+}
+
+fn assert_request_refused(reports: &[crate::ExecutionReport], class: &str) {
+    let records: Vec<_> = reports.iter().flat_map(|report| &report.records).collect();
+    assert!(
+        records.iter().any(|r| matches!(
+            &r.op, crate::InverseOp::Refuse { class: found, .. } if found == class
+        )),
+        "{reports:#?}"
+    );
+    assert!(
+        !records.iter().any(|r| matches!(
+            r.outcome_kind,
+            OutcomeKind::Applied | OutcomeKind::WouldApply
+        )),
+        "{reports:#?}"
+    );
+}
+
+#[test]
+fn older_create_is_visible_at_its_original_name_after_projecting_a_newer_rename() {
+    let mut s = Sim::new();
+    s.mkdir("d");
+    s.write("d/f", b"bytes");
+    let split = s.events.len();
+    s.mv("d/f", "out");
+    let post = s.snapshot();
+    let dry = undo_two(&s, split, true);
+    assert!(
+        dry.iter().all(crate::ExecutionReport::fully_applied),
+        "{dry:#?}"
+    );
+    assert_eq!(dry.iter().map(|r| r.records.len()).sum::<usize>(), 3);
+    assert_eq!(s.snapshot(), post);
+    let real = undo_two(&s, split, false);
+    assert!(
+        real.iter().all(crate::ExecutionReport::fully_applied),
+        "{real:#?}"
+    );
+    assert!(s.snapshot().is_empty());
+}
+
+#[test]
+fn implicit_parent_blocks_older_directory_removal_before_any_command_runs() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    s.mkdir("d");
+    let split = s.events.len();
+    s.mkdir_unseen("d/sub");
+    s.mv("f", "d/sub/f");
+    s.rmtree_top_unseen("d/sub");
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "directory-not-empty");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn implicit_parent_in_the_same_command_blocks_undo() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    s.mkdir("d");
+    s.mkdir_unseen("d/sub");
+    s.mv("f", "d/sub/f");
+    s.rmtree_top_unseen("d/sub");
+    let post = s.snapshot();
+    let log = s.undo();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("refused (directory-not-empty)")),
+        "{log:?}"
+    );
+    assert_eq!(s.snapshot(), post, "{log:?}");
+}
+
+#[test]
+fn a_newer_mode_restore_does_not_invalidate_an_empty_directory_check() {
+    use crate::StateProbe;
+
+    let mut s = Sim::new();
+    s.mkdir("d");
+    let path = s.p("d");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if let CaptureEventKind::TreeOp(TreeOp::Create { mode, .. }) = &mut s.events[0].kind {
+        *mode = 0o40300;
+    }
+    let split = s.events.len();
+    let probe = LiveStateProbe::new();
+    let before = probe.stat(&path).unwrap().meta;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let after = probe.stat(&path).unwrap().meta;
+    s.emit(CaptureEventKind::MetadataChange {
+        inode: Sim::inode_of(&path),
+        path,
+        before,
+        after,
+    });
+    let reports = undo_two(&s, split, false);
+    assert!(
+        reports.iter().all(crate::ExecutionReport::fully_applied),
+        "{reports:#?}"
+    );
+    assert!(s.snapshot().is_empty());
+}
+
+fn nested_scratch_directory(s: &mut Sim) {
+    s.mkdir("a");
+    s.mkdir("a/b");
+    s.mv("f", "a/b/f");
+    s.rm_rf("a/b");
+}
+
+#[test]
+fn nested_scratch_directory_cleanup_precedes_removal_of_its_parent() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    let before = s.snapshot();
+    nested_scratch_directory(&mut s);
+    assert_restored(&s, &before);
+}
+
+#[test]
+fn nested_scratch_directory_cleanup_is_in_the_prepared_multi_command_plan() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    let before = s.snapshot();
+    nested_scratch_directory(&mut s);
+    let split = s.events.len();
+    s.write("newer", b"new");
+    let post = s.snapshot();
+    let dry = undo_two(&s, split, true);
+    assert!(
+        dry.iter().all(crate::ExecutionReport::fully_applied),
+        "{dry:#?}"
+    );
+    assert_eq!(s.snapshot(), post);
+    let real = undo_two(&s, split, false);
+    assert!(
+        real.iter().all(crate::ExecutionReport::fully_applied),
+        "{real:#?}"
+    );
+    assert_eq!(s.snapshot(), before, "{real:#?}");
+}
+
+#[test]
+fn parallel_reverse_rename_of_parent_precedes_child_rename() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    let before = s.snapshot();
+    s.mkdir("d");
+    s.mv("f", "d/f");
+    s.mv_walk_skipping("d", "e", Some("d/f"));
+    s.mkdir("d");
+    let probe = LiveStateProbe::new();
+    let plan = plan(command_record(), &s.events, &probe, &s.store);
+    assert!(
+        plan.nodes[1].cohort < plan.nodes[2].cohort,
+        "{:#?}",
+        plan.nodes
+    );
+    let exec = FileExecutor::new(&s.blobs);
+    let reports =
+        Orchestrator::new(&exec, &probe).run_parallel(&plan, false, ConflictPolicy::Abort, 4);
+    assert_eq!(s.snapshot(), before, "{reports:#?}");
+}
+
+#[test]
+fn retained_scratch_directory_is_reported_as_skipped() {
+    let mut s = Sim::new();
+    s.mkdir("d");
+    s.write_unseen("d/f", b"captured bytes");
+    s.rm_rf("d");
+    let probe = LiveStateProbe::new();
+    let plan = plan(command_record(), &s.events, &probe, &s.store);
+    let exec = FileExecutor::new(&s.blobs);
+    let orch = Orchestrator::new(&exec, &probe);
+    for dry_run in [true, false] {
+        let report = orch.run(&plan, dry_run, ConflictPolicy::Abort);
+        assert!(!report.fully_applied(), "{report:#?}");
+        assert!(
+            report
+                .records
+                .iter()
+                .any(|r| matches!(r.op, crate::InverseOp::RemoveBornDir { .. })
+                    && r.outcome_kind == OutcomeKind::Skipped),
+            "{report:#?}"
+        );
+    }
+    assert_eq!(std::fs::read(s.p("d/f")).unwrap(), b"captured bytes");
+}
+
+#[test]
+fn missing_blob_for_a_transient_file_does_not_block_unrelated_undo() {
+    let mut s = Sim::new();
+    s.write("tmp", b"tmp");
+    s.rm_rf("tmp");
+    let split = s.events.len();
+    s.write("newer", b"bytes");
+    s.blobs = InMemoryBlobReader::new();
+    let reports = undo_two(&s, split, false);
+    assert!(
+        reports.iter().all(crate::ExecutionReport::fully_applied),
+        "{reports:#?}"
+    );
+    assert!(s.snapshot().is_empty());
+}
+
+#[test]
+fn pip_style_reinstall_removes_temporary_names_reintroduced_by_reverse_renames() {
+    let mut s = Sim::new();
+    s.seed_dir("site/__pycache__", 0o755);
+    s.seed_file("site/__pycache__/module.pyc", b"old cache", 0o644);
+    s.seed_dir("site/v1.dist-info", 0o755);
+    s.seed_file("site/v1.dist-info/INSTALLER", b"old installer", 0o644);
+    let before = s.snapshot();
+    s.mv("site", "old-site");
+    s.mkdir("site");
+    s.mkdir("site/__pycache__");
+    s.write("site/__pycache__/module.pyc.tmp", b"new cache");
+    s.mv(
+        "site/__pycache__/module.pyc.tmp",
+        "site/__pycache__/module.pyc",
+    );
+    s.mkdir("site/v2.dist-info");
+    s.write("site/v2.dist-info/INSTALLER.tmp", b"new installer");
+    s.mv(
+        "site/v2.dist-info/INSTALLER.tmp",
+        "site/v2.dist-info/INSTALLER",
+    );
+    s.write("site/v2.dist-info/RECORD", b"wheel record");
+    s.write("site/v2.dist-info/RECORD.tmp", b"final record");
+    let from = s.p("site/v2.dist-info/RECORD.tmp");
+    let to = s.p("site/v2.dist-info/RECORD");
+    let inode = Sim::inode_of(&from);
+    s.pre_image(&to, FilePreImageSource::ShimPreMutation);
+    let stamp = s.events.last().unwrap().ts;
+    std::fs::rename(&from, &to).unwrap();
+    s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
+    s.events.last_mut().unwrap().ts = stamp;
+    s.rm_rf("old-site");
+    assert_restored(&s, &before);
+}

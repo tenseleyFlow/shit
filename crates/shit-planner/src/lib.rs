@@ -32,6 +32,7 @@ mod plan_scenarios;
 pub mod probe;
 pub mod probe_live;
 pub mod proc;
+mod projected;
 pub mod refuse;
 mod rename_calls;
 pub mod services;

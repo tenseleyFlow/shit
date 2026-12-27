@@ -78,13 +78,6 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         Ok(())
     }
 
-    fn verify_removal(&self, op: &InverseOp, preceding: &[&InverseOp]) -> Result<(), String> {
-        let InverseOp::Unlink { path } = op else {
-            return Ok(());
-        };
-        verify_directory_removal(path, preceding)
-    }
-
     fn execute(&self, op: &InverseOp, dry_run: bool, _policy: ConflictPolicy) -> ExecutionOutcome {
         if !self.supports(op) {
             return ExecutionOutcome::Failed {
@@ -710,105 +703,6 @@ fn restore_mtime_only(path: &Path, target: &crate::metadata::FileMetadata) -> Re
     .map_err(|e| format!("utimensat {path:?}: {e}"))
 }
 
-/// Follow prior renames back to the directory's current location, then
-/// check where the prior inverses would leave each of its current children.
-fn verify_directory_removal(path: &Path, preceding: &[&InverseOp]) -> Result<(), String> {
-    let current_meta = fs::symlink_metadata(path);
-    if current_meta.as_ref().is_ok_and(|meta| !meta.is_dir()) && preceding.is_empty() {
-        return Ok(());
-    }
-    let mut current = path.to_path_buf();
-    for (i, op) in preceding.iter().enumerate().rev() {
-        // A prior inverse can also put a child in the directory before
-        // the removal, even when the directory is empty at preflight.
-        let incoming = match op {
-            InverseOp::Rename { to, .. } => Some(to),
-            InverseOp::RestoreContent { path, .. }
-            | InverseOp::CreateSymlink { path, .. }
-            | InverseOp::RecreatePath { path, .. }
-            | InverseOp::EnsureDir { path, .. } => Some(path),
-            InverseOp::CreateHardlink { target, .. } => Some(target),
-            _ => None,
-        };
-        if let Some(entry) = incoming
-            && *entry != current
-            && entry.starts_with(&current)
-            && entry_remains_under(entry.clone(), path, &preceding[i + 1..])
-        {
-            return Err(unplanned_directory_entry(path, entry));
-        }
-        match op {
-            InverseOp::Rename { from, to } if current.starts_with(to) => {
-                current = from.join(current.strip_prefix(to).unwrap());
-            }
-            InverseOp::Unlink { path } | InverseOp::RecreatePath { path, .. }
-                if current.starts_with(path) =>
-            {
-                // The current directory generation is gone by this point.
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-    let meta = match if current == path {
-        current_meta
-    } else {
-        fs::symlink_metadata(&current)
-    } {
-        Ok(meta) => meta,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(format!(
-                "{}: cannot check directory removal: {e}",
-                path.display()
-            ));
-        }
-    };
-    if !meta.is_dir() {
-        return Ok(());
-    }
-    let read_error = |e| format!("{}: cannot list directory before undo: {e}", path.display());
-    for entry in fs::read_dir(&current).map_err(read_error)? {
-        let entry = entry.map_err(read_error)?.path();
-        if entry_remains_under(entry.clone(), path, preceding) {
-            return Err(unplanned_directory_entry(path, &entry));
-        }
-    }
-    Ok(())
-}
-
-fn unplanned_directory_entry(dir: &Path, entry: &Path) -> String {
-    format!(
-        "{}: no planned removal or move out for {}",
-        dir.display(),
-        entry.display(),
-    )
-}
-
-fn entry_remains_under(mut entry: PathBuf, dir: &Path, preceding: &[&InverseOp]) -> bool {
-    for op in preceding {
-        match op {
-            InverseOp::Rename { from, to } if entry.starts_with(from) => {
-                entry = to.join(entry.strip_prefix(from).unwrap());
-            }
-            InverseOp::Unlink { path } | InverseOp::RemoveBornDir { path }
-                if entry.starts_with(path) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    entry.starts_with(dir)
-}
-
 /// Remove `path`. Auto-detects file-vs-directory via lstat so the
 /// caller doesn't need to pass `FileKind`.
 ///
@@ -904,8 +798,8 @@ fn remove_born_dir(path: &Path) -> ExecutionOutcome {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExecutionOutcome::Applied,
         Ok(m) if !m.is_dir() => {
-            return ExecutionOutcome::AppliedWithNote {
-                note: format!(
+            return ExecutionOutcome::Skipped {
+                reason: format!(
                     "{} was created by the command and is now not a directory; left in place",
                     path.display()
                 ),
@@ -916,14 +810,12 @@ fn remove_born_dir(path: &Path) -> ExecutionOutcome {
     match fs::remove_dir(path) {
         Ok(()) => ExecutionOutcome::Applied,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExecutionOutcome::Applied,
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-            ExecutionOutcome::AppliedWithNote {
-                note: format!(
-                    "{} was created by the command but is not empty after undo; left in place",
-                    path.display()
-                ),
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => ExecutionOutcome::Skipped {
+            reason: format!(
+                "{} was created by the command but is not empty after undo; left in place",
+                path.display()
+            ),
+        },
         Err(e) => ExecutionOutcome::Failed {
             err: format!("rmdir {path:?}: {e}"),
         },
@@ -1418,10 +1310,7 @@ mod tests {
             ExecutionOutcome::Applied,
             "gone already is fine"
         );
-        assert!(matches!(
-            run(&full),
-            ExecutionOutcome::AppliedWithNote { .. }
-        ));
+        assert!(matches!(run(&full), ExecutionOutcome::Skipped { .. }));
         assert!(full.join("later").exists());
     }
 

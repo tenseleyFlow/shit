@@ -110,8 +110,8 @@ fn touches(op: &InverseOp) -> Vec<TouchKey> {
     let mut out = Vec::new();
     match op {
         InverseOp::Rename { from, to, .. } => {
-            out.push(TouchKey::Path(from.clone()));
-            out.push(TouchKey::Path(to.clone()));
+            out.push(TouchKey::Subtree(from.clone()));
+            out.push(TouchKey::Subtree(to.clone()));
         }
         InverseOp::RestoreContent { path, inode, .. }
         | InverseOp::RestoreMetadata { path, inode, .. }

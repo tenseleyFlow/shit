@@ -9,6 +9,8 @@
 
 use crate::inode::{BlobHash, InodeRef};
 use crate::metadata::FileMetadata;
+use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 
 pub trait StateProbe {
@@ -23,6 +25,13 @@ pub trait StateProbe {
     /// implemented more efficiently per-backend.
     fn exists(&self, path: &Path) -> bool {
         self.stat(path).is_some()
+    }
+
+    /// Immediate directory entries, needed when preflight checks an unlink.
+    fn children(&self, path: &Path) -> io::Result<Vec<OsString>> {
+        std::fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect()
     }
 }
 
@@ -68,6 +77,15 @@ pub mod mock {
 
         fn content_hash(&self, path: &Path) -> Option<BlobHash> {
             self.by_path.get(path).and_then(|(_, h)| *h)
+        }
+
+        fn children(&self, path: &Path) -> io::Result<Vec<OsString>> {
+            Ok(self
+                .by_path
+                .keys()
+                .filter(|p| p.parent() == Some(path))
+                .filter_map(|p| p.file_name().map(OsString::from))
+                .collect())
         }
     }
 }

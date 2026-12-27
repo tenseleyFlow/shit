@@ -202,7 +202,12 @@ async fn handle_client(
             }
         }
         CtlRequest::Metrics => CtlResponse::Metrics(metrics_snapshot(&stats, &index)),
-        CtlRequest::Undo(req) => {
+        request @ (CtlRequest::Undo(_) | CtlRequest::UndoPartial(_)) => {
+            let (req, allow_partial) = match request {
+                CtlRequest::Undo(req) => (req, false),
+                CtlRequest::UndoPartial(req) => (req, true),
+                _ => unreachable!(),
+            };
             // AU22 — handle_undo blocks on HelperLinkPrivilegedOpRouter's
             // synchronous mpsc::recv_timeout when a Fifo/Socket mknod
             // restore lands. Daemon's tokio runtime is single-threaded
@@ -221,7 +226,7 @@ async fn handle_client(
             let blob_store = Arc::clone(&blob_store);
             let helper_link = helper_link.as_ref().map(Arc::clone);
             match tokio::task::spawn_blocking(move || {
-                handle_undo(req, &index, &blob_store, helper_link)
+                handle_undo(req, allow_partial, &index, &blob_store, helper_link)
             })
             .await
             {
@@ -1134,14 +1139,6 @@ impl shit_planner::executor::InverseOpExecutor for MultiTierExecutor<'_> {
         self.file_executor.verify_sources(op)
     }
 
-    fn verify_removal(
-        &self,
-        op: &shit_planner::InverseOp,
-        preceding: &[&shit_planner::InverseOp],
-    ) -> Result<(), String> {
-        self.file_executor.verify_removal(op, preceding)
-    }
-
     fn execute(
         &self,
         op: &shit_planner::InverseOp,
@@ -1457,13 +1454,13 @@ fn time_point_to_unix_nanos(tp: shit_planner::TimePoint) -> i64 {
 /// commands. Returns a wire-friendly report; the CLI prints it as-is.
 fn handle_undo(
     req: UndoRequest,
+    allow_partial: bool,
     index: &Index,
     blob_store: &BlobStore,
     helper_link: Option<Arc<crate::helper_link::HelperLink>>,
 ) -> CtlResponse {
-    use shit_planner::{
-        ConflictPolicy, FileExecutor, LiveStateProbe, Orchestrator, OutcomeKind, plan,
-    };
+    use shit_planner::orchestrator::{UndoOptions, run_undo_request};
+    use shit_planner::{ConflictPolicy, FileExecutor, LiveStateProbe, OutcomeKind};
 
     let policy = match req.on_conflict {
         ConflictPolicyWire::Abort => ConflictPolicy::Abort,
@@ -1564,58 +1561,22 @@ fn handle_undo(
     };
 
     use shit_planner::PlannerStore;
-    let commands: Vec<_> = commands
-        .into_iter()
-        .map(|cmd| {
-            let events = index.events_for_command(cmd.command);
-            (cmd, events)
-        })
-        .collect();
-    let mut reports = Vec::new();
-    let mut preflight_evidence = std::collections::HashMap::new();
-    // Keep re-planning LIFO against live state: a newer undo can put a
-    // path back for an older inverse. Check all possible restore sources
-    // and refusals before the first command can change that state.
-    if commands.len() > 1 {
-        let mut earlier_plans = Vec::new();
-        for (i, (cmd, events)) in commands.iter().enumerate() {
-            let undo_plan = if i == 0 {
-                plan(cmd.clone(), events, &probe, index)
-            } else {
-                let (plan, evidence) =
-                    shit_planner::plan::plan_for_preflight(cmd.clone(), events, &probe, index);
-                preflight_evidence.insert(cmd.command, evidence);
-                plan
-            };
-            let executor = executor_for(cmd);
-            let orch = Orchestrator::new(&executor, &probe).with_paths_filter(paths_filter.clone());
-            reports.extend(orch.preflight(&undo_plan, req.dry_run, policy, &earlier_plans));
-            earlier_plans.push(undo_plan);
-        }
-    }
-    if reports.is_empty() {
-        let mut earlier_plans = Vec::new();
-        for (cmd, events) in commands {
-            let undo_plan = match preflight_evidence.remove(&cmd.command) {
-                Some(evidence) => evidence.replan(cmd.clone(), &events, &probe, index),
-                None => plan(cmd.clone(), &events, &probe, index),
-            };
-            let executor = executor_for(&cmd);
-            let orch = Orchestrator::new(&executor, &probe).with_paths_filter(paths_filter.clone());
-            let report = orch.run_with_preceding(&undo_plan, req.dry_run, policy, &earlier_plans);
-            let refused = report
-                .records
-                .iter()
-                .any(|r| matches!(r.op, shit_planner::InverseOp::Refuse { .. }));
-            reports.push(report);
-            if refused {
-                break;
-            }
-            if req.dry_run {
-                earlier_plans.push(undo_plan);
-            }
-        }
-    }
+    let commands = commands.into_iter().map(|cmd| {
+        let events = index.events_for_command(cmd.command);
+        (cmd, events)
+    });
+    let reports = run_undo_request(
+        commands,
+        index,
+        &probe,
+        executor_for,
+        &UndoOptions {
+            dry_run: req.dry_run,
+            policy,
+            paths_filter,
+            allow_partial,
+        },
+    );
     for report in reports {
         for rec in &report.records {
             match rec.outcome_kind {
@@ -1659,10 +1620,16 @@ fn handle_undo(
                         // by --paths, conflict-skip) stay silent here
                         // — their detail is either obvious from
                         // context or already surfaced elsewhere.
-                        if matches!(rec.op, shit_planner::InverseOp::ShellStateRestore { .. })
-                            && let Some(d) = rec.detail.as_deref()
-                        {
-                            detail_lines.push(format!("shell-state: {d}"));
+                        if let Some(d) = rec.detail.as_deref() {
+                            match rec.op {
+                                shit_planner::InverseOp::ShellStateRestore { .. } => {
+                                    detail_lines.push(format!("shell-state: {d}"));
+                                }
+                                shit_planner::InverseOp::RemoveBornDir { .. } => {
+                                    detail_lines.push(format!("directory cleanup skipped: {d}"));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }

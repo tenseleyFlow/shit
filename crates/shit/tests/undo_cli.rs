@@ -77,6 +77,15 @@ fn shit_undo_accepts_steps_positional() {
 
 #[test]
 fn refusal_is_nonzero_even_when_the_daemon_reports_an_applied_step() {
+    assert_mixed_report_is_nonzero(false);
+}
+
+#[test]
+fn partial_undo_is_explicit_and_names_what_stays_undone() {
+    assert_mixed_report_is_nonzero(true);
+}
+
+fn assert_mixed_report_is_nonzero(allow_partial: bool) {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
 
@@ -87,8 +96,15 @@ fn refusal_is_nonzero_even_when_the_daemon_reports_an_applied_step() {
         let (mut stream, _) = listener.accept().unwrap();
         let mut header = [0_u8; 4];
         stream.read_exact(&mut header).unwrap();
-        let mut body = vec![0; u32::from_be_bytes(header) as usize];
-        stream.read_exact(&mut body).unwrap();
+        let mut frame = header.to_vec();
+        frame.resize(4 + u32::from_be_bytes(header) as usize, 0);
+        stream.read_exact(&mut frame[4..]).unwrap();
+        let request: shit_proto::CtlRequest = shit_proto::decode_frame(&frame).unwrap();
+        assert!(match request {
+            shit_proto::CtlRequest::Undo(_) => !allow_partial,
+            shit_proto::CtlRequest::UndoPartial(_) => allow_partial,
+            _ => false,
+        });
         let report = shit_proto::UndoReportWire {
             commands_attempted: 1,
             ops_applied: 1,
@@ -104,18 +120,33 @@ fn refusal_is_nonzero_even_when_the_daemon_reports_an_applied_step() {
         let reply = shit_proto::encode_frame(&shit_proto::CtlResponse::UndoReport(report)).unwrap();
         stream.write_all(&reply).unwrap();
     });
-    let out = Command::new(shit_bin())
-        .args(["undo", "--ctl-sock"])
-        .arg(path)
-        .output()
-        .unwrap();
+    let mut cli = Command::new(shit_bin());
+    cli.args(["undo", "--ctl-sock"]).arg(path);
+    if allow_partial {
+        cli.arg("--allow-partial");
+    }
+    let out = cli.output().unwrap();
     daemon.join().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("refused (capture-gap): /old: missing pre-image"),
         "{stdout}"
     );
+    assert_eq!(
+        stdout.contains("Left undone (--allow-partial):"),
+        allow_partial
+    );
     assert!(!out.status.success(), "undo exited zero\n{stdout}");
+}
+
+#[test]
+fn bare_shit_rejects_allow_partial() {
+    let out = Command::new(shit_bin())
+        .arg("--allow-partial")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-partial"));
 }
 
 #[test]

@@ -20,12 +20,15 @@
 
 use std::sync::Mutex;
 
+use crate::events::{CaptureEvent, CommandRecord};
 use crate::executor::{
     ConflictPolicy, ExecutionOutcome, ExecutionRecord, ExecutionReport, InverseOpExecutor,
     OutcomeKind, PlanSummary,
 };
-use crate::inverse::{Conflict, InverseOp, PlanNode, UndoPlan};
+use crate::inverse::{Conflict, InverseOp, InverseTier, PlanNode, UndoPlan};
 use crate::probe::StateProbe;
+use crate::projected::{ProjectedState, is_dir};
+use crate::store::PlannerStore;
 
 /// Default cap on cohort-parallel concurrency per the S11/S12 sprint
 /// plans. Operators tune via the orchestrator constructor (S12 CLI:
@@ -88,6 +91,149 @@ fn group_by_cohort(nodes: &[PlanNode]) -> Vec<(u32, Vec<usize>)> {
     groups
 }
 
+/// Options for one complete undo request.
+#[derive(Debug, Default)]
+pub struct UndoOptions {
+    pub dry_run: bool,
+    pub policy: ConflictPolicy,
+    pub paths_filter: Option<globset::GlobSet>,
+    pub allow_partial: bool,
+}
+
+/// A projected request retains one plan per command so the caller can
+/// route shell-state operations to the correct session. The gate covers
+/// all of the plans together, before any of them dispatch an inverse.
+pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
+    commands: impl IntoIterator<Item = (CommandRecord, Vec<CaptureEvent>)>,
+    store: &dyn PlannerStore,
+    probe: &P,
+    executor_for: impl Fn(&CommandRecord) -> E,
+    options: &UndoOptions,
+) -> Vec<ExecutionReport> {
+    let mut state = ProjectedState::new(probe);
+    let mut prepared = Vec::new();
+    for (command, events) in commands {
+        let executor = executor_for(&command);
+        let plan = crate::plan(command, &events, &state, store);
+        let orch =
+            Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
+        let preflight = orch.prepare(&plan, &mut state, options.policy);
+        prepared.push((plan, executor, preflight));
+    }
+
+    if !options.allow_partial {
+        let refused: Vec<_> = prepared
+            .iter()
+            .filter_map(|(plan, _, preflight)| {
+                preflight.refusal_report(plan, options.dry_run, options.policy)
+            })
+            .collect();
+        if !refused.is_empty() {
+            return refused;
+        }
+    }
+
+    let mut reports = Vec::new();
+    let mut prepared = prepared.into_iter();
+    while let Some((plan, executor, preflight)) = prepared.next() {
+        let orch =
+            Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
+        let report = orch.run_prepared(&plan, &preflight, options.dry_run, options.policy);
+        // If a file operation diverged from its projection, an older plan
+        // can no longer assume the stated starting tree.
+        let diverged = !options.dry_run && preflight.diverged(&report);
+        reports.push(report);
+        if diverged {
+            reports.extend(prepared.filter_map(|(plan, _, preflight)| {
+                preflight.refusal_report(&plan, options.dry_run, options.policy)
+            }));
+            break;
+        }
+    }
+    reports
+}
+
+#[derive(Default)]
+struct Preflight {
+    records: Vec<Option<ExecutionRecord>>,
+    conflicts: Vec<Option<Conflict>>,
+    file_effects: Vec<usize>,
+}
+
+impl Preflight {
+    fn refusal_report(
+        &self,
+        plan: &UndoPlan,
+        dry_run: bool,
+        policy: ConflictPolicy,
+    ) -> Option<ExecutionReport> {
+        let records: Vec<_> = self
+            .records
+            .iter()
+            .flatten()
+            .filter(|r| matches!(r.op, InverseOp::Refuse { .. }))
+            .cloned()
+            .collect();
+        if records.is_empty() {
+            return None;
+        }
+        Some(ExecutionReport {
+            plan_summary: PlanSummary::from_plan(plan),
+            records,
+            dry_run,
+            policy,
+        })
+    }
+
+    fn diverged(&self, report: &ExecutionReport) -> bool {
+        self.file_effects.iter().any(|&index| {
+            report
+                .records
+                .binary_search_by_key(&index, |r| r.op_index)
+                .ok()
+                .is_none_or(|i| report.records[i].outcome_kind != OutcomeKind::Applied)
+        })
+    }
+}
+
+fn refusal_record(
+    op_index: usize,
+    class: &str,
+    reason: String,
+    remediation: Option<String>,
+) -> ExecutionRecord {
+    let detail = match &remediation {
+        Some(rem) => format!("refused ({class}): {reason}. Remediation: {rem}"),
+        None => format!("refused ({class}): {reason}"),
+    };
+    ExecutionRecord {
+        op_index,
+        tier: InverseTier::Refuse,
+        op: InverseOp::Refuse {
+            class: class.into(),
+            reason,
+            remediation,
+        },
+        outcome_kind: OutcomeKind::Skipped,
+        detail: Some(detail),
+    }
+}
+
+fn directory_leftover(state: &ProjectedState<'_>, path: &std::path::Path) -> Option<String> {
+    match state.first_child(path) {
+        Ok(None) => None,
+        Ok(Some(entry)) => Some(format!(
+            "{}: no planned removal or move out for {}",
+            path.display(),
+            entry.display(),
+        )),
+        Err(e) => Some(format!(
+            "{}: cannot list directory before undo: {e}",
+            path.display()
+        )),
+    }
+}
+
 /// The thing that walks an [`UndoPlan`] and applies it.
 ///
 /// Borrows the executor + probe; the orchestrator holds no state of
@@ -133,72 +279,104 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         }
     }
 
-    /// Check all selected nodes without evaluating conflicts or dispatching
-    /// any inverse. Include earlier plans when a newer command is still
-    /// waiting to be undone.
-    pub fn preflight(
+    /// Verify sources and project the selected inverses in execution order.
+    /// This pass is read-only and runs for every command before dispatch.
+    fn prepare(
         &self,
         plan: &UndoPlan,
-        dry_run: bool,
+        state: &mut ProjectedState<'_>,
         policy: ConflictPolicy,
-        earlier_plans: &[UndoPlan],
-    ) -> Option<ExecutionReport> {
-        let mut preceding: Vec<&InverseOp> = earlier_plans
-            .iter()
-            .flat_map(|plan| plan.nodes.iter().map(|node| &node.op))
-            .filter(|op| !self.filtered_out(op))
-            .collect();
-        let mut records = Vec::new();
+    ) -> Preflight {
+        let mut preflight = Preflight {
+            records: vec![None; plan.nodes.len()],
+            conflicts: vec![None; plan.nodes.len()],
+            file_effects: Vec::new(),
+        };
+        let mut aborted = false;
         for (op_index, node) in plan.nodes.iter().enumerate() {
-            if self.filtered_out(&node.op) {
+            let op = &node.op;
+            if self.filtered_out(op) {
                 continue;
             }
-            let refusal = match &node.op {
-                InverseOp::Refuse {
-                    class,
-                    reason,
-                    remediation,
-                } => Some((class.as_str(), reason.clone(), remediation.clone())),
-                op => self
-                    .executor
-                    .verify_sources(op)
-                    .err()
-                    .map(|reason| ("restore-source-unavailable", reason, None))
-                    .or_else(|| {
-                        self.executor
-                            .verify_removal(op, &preceding)
-                            .err()
-                            .map(|reason| ("directory-not-empty", reason, None))
-                    }),
-            };
-            if let Some((class, reason, remediation)) = refusal {
-                let detail = match &remediation {
-                    Some(rem) => format!("refused ({class}): {reason}. Remediation: {rem}"),
-                    None => format!("refused ({class}): {reason}"),
-                };
-                records.push(ExecutionRecord {
+            if let InverseOp::Refuse {
+                class,
+                reason,
+                remediation,
+            } = op
+            {
+                preflight.records[op_index] = Some(refusal_record(
                     op_index,
-                    tier: crate::inverse::InverseTier::Refuse,
-                    op: InverseOp::Refuse {
-                        class: class.into(),
-                        reason,
-                        remediation,
-                    },
-                    outcome_kind: OutcomeKind::Skipped,
-                    detail: Some(detail),
-                });
+                    class,
+                    reason.clone(),
+                    remediation.clone(),
+                ));
+                continue;
             }
-            preceding.push(&node.op);
+            if let Err(reason) = self.executor.verify_sources(op) {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "restore-source-unavailable",
+                    reason,
+                    None,
+                ));
+                continue;
+            }
+            let conflict = conflict_for(state, node);
+            let applies = !aborted && (conflict.is_none() || policy == ConflictPolicy::Force);
+            if policy == ConflictPolicy::Abort
+                && matches!(
+                    conflict,
+                    Some(Conflict::Hard { .. } | Conflict::Phantom { .. })
+                )
+            {
+                aborted = true;
+            }
+            preflight.conflicts[op_index] = conflict;
+            if !applies || op.tier() != InverseTier::Files {
+                continue;
+            }
+            match op {
+                InverseOp::Unlink { path }
+                    if state.stat(path).is_some_and(|stat| is_dir(&stat)) =>
+                {
+                    if let Some(reason) = directory_leftover(state, path) {
+                        preflight.records[op_index] = Some(refusal_record(
+                            op_index,
+                            "directory-not-empty",
+                            reason,
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+                InverseOp::RemoveBornDir { path } => {
+                    if let Some(stat) = state.stat(path) {
+                        let leftover = if is_dir(&stat) {
+                            directory_leftover(state, path)
+                        } else {
+                            Some(format!(
+                                "{} is now a different kind of entry",
+                                path.display()
+                            ))
+                        };
+                        if let Some(reason) = leftover {
+                            preflight.records[op_index] = Some(ExecutionRecord {
+                                op_index,
+                                op: op.clone(),
+                                tier: op.tier(),
+                                outcome_kind: OutcomeKind::Skipped,
+                                detail: Some(reason),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            preflight.file_effects.push(op_index);
+            state.apply(op);
         }
-        if records.is_empty() {
-            return None;
-        }
-        Some(ExecutionReport {
-            plan_summary: PlanSummary::from_plan(plan),
-            records,
-            dry_run,
-            policy,
-        })
+        preflight
     }
 
     /// Run the plan with cohort-level parallelism (DR-14 / S12.12).
@@ -229,7 +407,8 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         E: Sync,
         P: Sync,
     {
-        if let Some(report) = self.preflight(plan, dry_run, policy, &[]) {
+        let preflight = self.prepare(plan, &mut ProjectedState::new(self.probe), policy);
+        if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }
         let plan_summary = PlanSummary::from_plan(plan);
@@ -254,6 +433,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 let semaphore = std::sync::Arc::new(Mutex::new(0usize));
                 let cap = max_parallel.max(1);
 
+                let preflight = &preflight;
                 for op_index in cohort_indices.iter().copied() {
                     let node = &plan.nodes[op_index];
                     let sem = std::sync::Arc::clone(&semaphore);
@@ -273,7 +453,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                             drop(g);
                             std::thread::yield_now();
                         }
-                        let record = self.execute_one(op_index, node, dry_run, policy);
+                        let record = self.execute_one(op_index, node, preflight, dry_run, policy);
                         // Track whether this record triggers abort.
                         if matches!(policy, ConflictPolicy::Abort)
                             && matches!(
@@ -327,10 +507,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
     fn execute_one(
         &self,
         op_index: usize,
-        node: &crate::inverse::PlanNode,
+        node: &PlanNode,
+        preflight: &Preflight,
         dry_run: bool,
         policy: ConflictPolicy,
     ) -> ExecutionRecord {
+        if let Some(record) = &preflight.records[op_index] {
+            return record.clone();
+        }
         let op = &node.op;
         if self.filtered_out(op) {
             return ExecutionRecord {
@@ -346,16 +530,10 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 )),
             };
         }
-        // Honor the planner's plan-time conflict ONLY when it's a Hard
-        // drift signal (post-content-hash mismatch). Missing/Soft/Phantom
-        // from plan.rs are advisory: many inverse ops (RestoreContent,
-        // CreateHardlink, MakeDir) are explicitly designed to apply over
-        // a "missing" precondition — they CREATE the path. The
-        // existence-based precondition_conflict knows per-op rules; only
-        // override it for drift, which precondition can't see.
-        let conflict = match node.conflict.as_ref() {
-            Some(c @ Conflict::Hard { .. }) => Some(c.clone()),
-            _ => self.precondition_conflict(op),
+        let conflict = if dry_run {
+            preflight.conflicts[op_index].clone()
+        } else {
+            conflict_for(self.probe, node)
         };
         let outcome = match (conflict, policy) {
             (None, _) => self.executor.execute(op, dry_run, policy),
@@ -385,19 +563,20 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
 
     /// Walk the plan in node order.
     pub fn run(&self, plan: &UndoPlan, dry_run: bool, policy: ConflictPolicy) -> ExecutionReport {
-        self.run_with_preceding(plan, dry_run, policy, &[])
-    }
-
-    pub fn run_with_preceding(
-        &self,
-        plan: &UndoPlan,
-        dry_run: bool,
-        policy: ConflictPolicy,
-        earlier_plans: &[UndoPlan],
-    ) -> ExecutionReport {
-        if let Some(report) = self.preflight(plan, dry_run, policy, earlier_plans) {
+        let preflight = self.prepare(plan, &mut ProjectedState::new(self.probe), policy);
+        if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }
+        self.run_prepared(plan, &preflight, dry_run, policy)
+    }
+
+    fn run_prepared(
+        &self,
+        plan: &UndoPlan,
+        preflight: &Preflight,
+        dry_run: bool,
+        policy: ConflictPolicy,
+    ) -> ExecutionReport {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<ExecutionRecord> = Vec::with_capacity(plan.nodes.len());
 
@@ -407,7 +586,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             // was already applied; the recovery path re-runs the
             // plan starting after the last recorded record.
             shit_proto::fault_inject::maybe_inject("orchestrator.run.before_op");
-            let record = self.execute_one(op_index, node, dry_run, policy);
+            let record = self.execute_one(op_index, node, preflight, dry_run, policy);
             shit_proto::fault_inject::maybe_inject("orchestrator.run.after_op");
             let outcome_kind = record.outcome_kind;
             records.push(record);
@@ -422,6 +601,13 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                     ?outcome_kind,
                     "orchestrator: abort policy reached; halting remainder of plan"
                 );
+                records.extend(
+                    preflight.records[op_index + 1..]
+                        .iter()
+                        .flatten()
+                        .filter(|record| matches!(record.op, InverseOp::Refuse { .. }))
+                        .cloned(),
+                );
                 break;
             }
         }
@@ -433,138 +619,147 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             policy,
         }
     }
+}
 
-    /// Stage-1 precondition checker. Existence-based only.
-    ///
-    /// **Deferred (stage 2):** content-hash-based Hard conflicts. The
-    /// planner currently captures `post_content_hash` for files but
-    /// doesn't plumb it through `InverseOp::RestoreContent` — adding
-    /// that hash to the inverse-op variant is the natural shape for
-    /// stage 2. Until then we trust the planner's plan-time conflict
-    /// annotations on `PlanNode.conflict`.
-    fn precondition_conflict(&self, op: &InverseOp) -> Option<Conflict> {
-        match op {
-            // G01.3: RestoreContent does not require the target to
-            // exist — its executor writes a tmpfile in the parent
-            // dir and renames it into place, creating the target
-            // if it isn't there. Stripping the existence check
-            // unblocks the `git stash drop` shape where git
-            // deletes `.git/refs/stash` + `.git/logs/refs/stash`
-            // entirely after rewriting them. As long as the
-            // PARENT exists, the executor can succeed; if the
-            // parent is gone the executor returns its own
-            // ENOENT-with-context as Failed (which is the right
-            // signal — a true precondition violation, not a
-            // recoverable gap).
-            InverseOp::RestoreContent { .. } => None,
-            // #215: both executors check the path themselves; an
-            // existing directory and a missing one are each fine.
-            InverseOp::EnsureDir { .. } | InverseOp::RemoveBornDir { .. } => None,
-            InverseOp::RestoreMetadata { path, .. }
-            | InverseOp::Unlink { path }
-            | InverseOp::FileExtend { path, .. } => {
-                if self.probe.exists(path) {
-                    None
-                } else {
-                    Some(Conflict::Missing {
-                        detail: format!("{path:?} no longer exists"),
-                    })
-                }
-            }
-            InverseOp::RestoreFlags { inode, path, .. } => match self.probe.stat(path) {
-                None => Some(Conflict::Missing {
+fn conflict_for(probe: &dyn StateProbe, node: &PlanNode) -> Option<Conflict> {
+    // Only the plan-time hard drift signal is authoritative. The other
+    // checks must see the tree at this particular inverse.
+    match node.conflict.as_ref() {
+        Some(c @ Conflict::Hard { .. }) => Some(c.clone()),
+        _ => precondition_conflict(probe, &node.op),
+    }
+}
+
+/// Stage-1 precondition checker. Existence-based only.
+///
+/// **Deferred (stage 2):** content-hash-based Hard conflicts. The
+/// planner currently captures `post_content_hash` for files but
+/// doesn't plumb it through `InverseOp::RestoreContent` — adding
+/// that hash to the inverse-op variant is the natural shape for
+/// stage 2. Until then we trust the planner's plan-time conflict
+/// annotations on `PlanNode.conflict`.
+fn precondition_conflict(probe: &dyn StateProbe, op: &InverseOp) -> Option<Conflict> {
+    match op {
+        // G01.3: RestoreContent does not require the target to
+        // exist — its executor writes a tmpfile in the parent
+        // dir and renames it into place, creating the target
+        // if it isn't there. Stripping the existence check
+        // unblocks the `git stash drop` shape where git
+        // deletes `.git/refs/stash` + `.git/logs/refs/stash`
+        // entirely after rewriting them. As long as the
+        // PARENT exists, the executor can succeed; if the
+        // parent is gone the executor returns its own
+        // ENOENT-with-context as Failed (which is the right
+        // signal — a true precondition violation, not a
+        // recoverable gap).
+        InverseOp::RestoreContent { .. } => None,
+        // #215: both executors check the path themselves; an
+        // existing directory and a missing one are each fine.
+        InverseOp::EnsureDir { .. } | InverseOp::RemoveBornDir { .. } => None,
+        InverseOp::RestoreMetadata { path, .. }
+        | InverseOp::Unlink { path }
+        | InverseOp::FileExtend { path, .. } => {
+            if probe.exists(path) {
+                None
+            } else {
+                Some(Conflict::Missing {
                     detail: format!("{path:?} no longer exists"),
-                }),
-                Some(stat) if stat.inode != *inode => Some(Conflict::Phantom {
-                    detail: format!(
-                        "{path:?} now refers to inode {:?}, expected {:?}",
-                        stat.inode, inode
-                    ),
-                }),
-                Some(_) => None,
-            },
-            InverseOp::RecreatePath { path, kind, .. } => {
-                // G03 — a RecreatePath{Directory} that lands AFTER a
-                // child's RestoreContent has had to mkdir -p this path
-                // already. Treat dir-over-dir as no-conflict; the
-                // executor will chmod the captured mode onto the
-                // existing dir. Any other shape (file/symlink/etc. at
-                // a dir-recreate path, or anything at a non-dir
-                // recreate path) is still a real Phantom conflict.
-                match self.probe.stat(path) {
-                    None => None,
-                    Some(stat) => {
-                        let existing_kind = crate::metadata::FileKind::from_mode(stat.meta.mode);
-                        if matches!(kind, crate::metadata::FileKind::Directory)
-                            && existing_kind == Some(crate::metadata::FileKind::Directory)
-                        {
-                            None
-                        } else {
-                            Some(Conflict::Phantom {
-                                detail: format!("{path:?} already exists; cannot recreate"),
-                            })
-                        }
+                })
+            }
+        }
+        InverseOp::RestoreFlags { inode, path, .. } => match probe.stat(path) {
+            None => Some(Conflict::Missing {
+                detail: format!("{path:?} no longer exists"),
+            }),
+            Some(stat) if stat.inode != *inode => Some(Conflict::Phantom {
+                detail: format!(
+                    "{path:?} now refers to inode {:?}, expected {:?}",
+                    stat.inode, inode
+                ),
+            }),
+            Some(_) => None,
+        },
+        InverseOp::RecreatePath { path, kind, .. } => {
+            // G03 — a RecreatePath{Directory} that lands AFTER a
+            // child's RestoreContent has had to mkdir -p this path
+            // already. Treat dir-over-dir as no-conflict; the
+            // executor will chmod the captured mode onto the
+            // existing dir. Any other shape (file/symlink/etc. at
+            // a dir-recreate path, or anything at a non-dir
+            // recreate path) is still a real Phantom conflict.
+            match probe.stat(path) {
+                None => None,
+                Some(stat) => {
+                    let existing_kind = crate::metadata::FileKind::from_mode(stat.meta.mode);
+                    if matches!(kind, crate::metadata::FileKind::Directory)
+                        && existing_kind == Some(crate::metadata::FileKind::Directory)
+                    {
+                        None
+                    } else {
+                        Some(Conflict::Phantom {
+                            detail: format!("{path:?} already exists; cannot recreate"),
+                        })
                     }
                 }
             }
-            InverseOp::CreateSymlink { path, .. } => {
-                if self.probe.exists(path) {
-                    Some(Conflict::Phantom {
-                        detail: format!("{path:?} already exists; cannot recreate"),
-                    })
-                } else {
-                    None
-                }
-            }
-            // W09.20 — CreateHardlink needs source LIVE (we read its
-            // inode) and target ABSENT (we create it). Missing source
-            // is a hard failure; existing target is Phantom.
-            InverseOp::CreateHardlink { source, target } => {
-                if !self.probe.exists(source) {
-                    Some(Conflict::Missing {
-                        detail: format!(
-                            "hardlink source {source:?} no longer exists; cannot link {target:?}"
-                        ),
-                    })
-                } else if self.probe.exists(target) {
-                    Some(Conflict::Phantom {
-                        detail: format!("{target:?} already exists; cannot link"),
-                    })
-                } else {
-                    None
-                }
-            }
-            InverseOp::Rename { from, to } => {
-                if !self.probe.exists(from) {
-                    Some(Conflict::Missing {
-                        detail: format!("rename source {from:?} does not exist"),
-                    })
-                } else if self.probe.exists(to) {
-                    Some(Conflict::Phantom {
-                        detail: format!("rename target {to:?} already exists"),
-                    })
-                } else {
-                    None
-                }
-            }
-            // Non-file-tier ops: no FS preconditions; defer to the
-            // tier-specific executor's own checks.
-            InverseOp::SetEnv { .. }
-            | InverseOp::UnsetEnv { .. }
-            | InverseOp::PackageRollback { .. }
-            | InverseOp::NetworkRollback { .. }
-            | InverseOp::SystemdRollback { .. }
-            | InverseOp::ProcessNote { .. }
-            | InverseOp::DescriptorReverse { .. }
-            | InverseOp::KubectlReverse { .. }
-            | InverseOp::GhReverse { .. }
-            | InverseOp::AwsReverse { .. }
-            | InverseOp::TerraformReverse { .. }
-            | InverseOp::ContainerRestore { .. }
-            | InverseOp::ShellStateRestore { .. }
-            | InverseOp::DbNote { .. }
-            | InverseOp::Refuse { .. } => None,
         }
+        InverseOp::CreateSymlink { path, .. } => {
+            if probe.exists(path) {
+                Some(Conflict::Phantom {
+                    detail: format!("{path:?} already exists; cannot recreate"),
+                })
+            } else {
+                None
+            }
+        }
+        // W09.20 — CreateHardlink needs source LIVE (we read its
+        // inode) and target ABSENT (we create it). Missing source
+        // is a hard failure; existing target is Phantom.
+        InverseOp::CreateHardlink { source, target } => {
+            if !probe.exists(source) {
+                Some(Conflict::Missing {
+                    detail: format!(
+                        "hardlink source {source:?} no longer exists; cannot link {target:?}"
+                    ),
+                })
+            } else if probe.exists(target) {
+                Some(Conflict::Phantom {
+                    detail: format!("{target:?} already exists; cannot link"),
+                })
+            } else {
+                None
+            }
+        }
+        InverseOp::Rename { from, to } => {
+            if !probe.exists(from) {
+                Some(Conflict::Missing {
+                    detail: format!("rename source {from:?} does not exist"),
+                })
+            } else if probe.exists(to) {
+                Some(Conflict::Phantom {
+                    detail: format!("rename target {to:?} already exists"),
+                })
+            } else {
+                None
+            }
+        }
+        // Non-file-tier ops: no FS preconditions; defer to the
+        // tier-specific executor's own checks.
+        InverseOp::SetEnv { .. }
+        | InverseOp::UnsetEnv { .. }
+        | InverseOp::PackageRollback { .. }
+        | InverseOp::NetworkRollback { .. }
+        | InverseOp::SystemdRollback { .. }
+        | InverseOp::ProcessNote { .. }
+        | InverseOp::DescriptorReverse { .. }
+        | InverseOp::KubectlReverse { .. }
+        | InverseOp::GhReverse { .. }
+        | InverseOp::AwsReverse { .. }
+        | InverseOp::TerraformReverse { .. }
+        | InverseOp::ContainerRestore { .. }
+        | InverseOp::ShellStateRestore { .. }
+        | InverseOp::DbNote { .. }
+        | InverseOp::Refuse { .. } => None,
     }
 }
 
