@@ -292,18 +292,16 @@ pub struct MacReport {
     /// Helper handshake — shared shape with [`BsdReport`] /
     /// [`LinuxReport`]. Same wire, same semantics.
     pub helper_handshake: HelperHandshakeReport,
-    /// M03.x.POWER-USER — composed view: is this system in a state
-    /// where ES will actually run? True iff SIP-disabled (or custom
-    /// w/ filesystem protection off), authenticated-root disabled,
-    /// AMFI bypass boot-arg set, and the installed helper carries
-    /// the ES entitlement. Drives the doctor's "tier=endpoint-
-    /// security vs tier=fsevents-degraded" remediation surface.
+    /// True when SIP is disabled, the AMFI test boot argument is set,
+    /// and the helper carries the EndpointSecurity entitlement.
+    #[serde(default)]
+    pub es_configured: bool,
+    /// True when the lab prerequisites pass and the helper's runtime
+    /// probe successfully creates an EndpointSecurity client.
     #[serde(default)]
     pub es_capable: bool,
-    /// M03.x.POWER-USER — when `es_capable = false`, each blocker
-    /// names a specific prereq the user can fix + the command to
-    /// fix it. Empty when es_capable = true. Stable JSON so the
-    /// CLI's `shit setup-es-mode --print` can format the same data.
+    /// Missing configuration prerequisites and their remedies.
+    /// Client probe failures are reported in `endpoint_security.notes`.
     #[serde(default)]
     pub es_blockers: Vec<EsBlocker>,
     /// M07-doctor — dyld-shim install state. Reports whether the
@@ -347,15 +345,10 @@ pub struct DyldShimRcFile {
     pub snippet_installed: bool,
 }
 
-/// EndpointSecurity probe result.
-///
-/// M02 stages this — `entitlement_present` + `client_can_subscribe`
-/// remain false until M03 lands the real ES FFI. The `notes` field
-/// surfaces "M03 not yet implemented" until then.
+/// EndpointSecurity client creation probe result.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EndpointSecurityReport {
-    /// True iff `es_new_client` returns SUCCESS (entitlement
-    /// granted by Apple AND embedded in the binary's codesign).
+    /// True when the kernel accepts the helper's entitlement claim.
     pub entitlement_present: bool,
     /// True iff Full Disk Access has been granted to the helper.
     /// Detected via stat against known-FDA-protected paths
@@ -363,9 +356,7 @@ pub struct EndpointSecurityReport {
     /// fallback). EPERM → false; ENOENT-on-all-paths → false
     /// (indeterminate, conservative); success → true.
     pub fda_granted: bool,
-    /// True iff the helper can actually subscribe an ES client.
-    /// Encompasses entitlement_present + fda_granted plus any
-    /// sandbox/runtime constraints. M02 stub: always false.
+    /// True when the helper's runtime probe successfully creates a client.
     pub client_can_subscribe: bool,
     /// Subscribed event kinds when `client_can_subscribe = true`.
     /// Empty otherwise.
@@ -706,6 +697,7 @@ mod tests {
                 error: None,
                 degraded_reason: None,
             },
+            es_configured: false,
             es_capable: false,
             es_blockers: vec![],
             dyld_shim: DyldShimReport::default(),

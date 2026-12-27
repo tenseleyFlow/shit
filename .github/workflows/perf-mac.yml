@@ -19,6 +19,12 @@ on:
       - 'tools/perf/**'
       - '.github/workflows/perf-mac.yml'
 
+# A push to a branch or PR supersedes its earlier runs. Trunk runs are
+# never cancelled: each trunk commit keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/trunk' }}
+
 env:
   CARGO_TERM_COLOR: always
 

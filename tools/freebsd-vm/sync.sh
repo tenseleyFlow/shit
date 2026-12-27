@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # rsync the codebase into the VM. Excludes target/, vendor/, .docs/,
-# .refs/, .git. The VM rebuilds its own target dir.
+# .refs/, .git. Preserve the guest's target symlink to ~/target-lanes.
 
 set -euo pipefail
 
@@ -12,7 +12,8 @@ REPO_ROOT="$(cd "${FBSD_VM_SCRIPT_DIR}/../.." && pwd)"
 
 # .git is a file (not a dir) in a worktree checkout, so exclude both.
 exec rsync -a --delete \
-  --exclude=/target/ \
+  --exclude=/target \
+  --exclude=/target-lanes/ \
   --exclude=/vendor/ \
   --exclude=/.docs/ \
   --exclude=/.refs/ \

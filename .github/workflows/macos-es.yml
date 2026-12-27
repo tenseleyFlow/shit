@@ -1,0 +1,95 @@
+name: macos-es
+
+# Jobs run inside the Tart guest. Restrict this workflow to dispatch by
+# maintainers and trunk pushes because the repository is public.
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'one smoke path (tests/smoke/<name>.sh); empty runs all'
+        required: false
+        default: ''
+  push:
+    branches: [trunk]
+
+concurrency:
+  group: macos-es
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'tenseleyFlow/shit' && vars.MACOS_ES_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      smokes: ${{ steps.bucket.outputs.smokes }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: bucket
+        shell: bash
+        env:
+          WANT: ${{ inputs.smoke }}
+        run: |
+          smokes="$(bash tools/audit/smoke-driver.sh bucket macos-es)"
+          if [ -n "${WANT}" ]; then
+            if [[ "${WANT}" == *$'\n'* || "${WANT}" == *$'\r'* ]]; then
+              echo 'smoke must be a single line' >&2
+              exit 1
+            fi
+            smokes="$(grep -Fx -- "${WANT}" <<< "${smokes}" || true)"
+            if [ "${smokes}" != "${WANT}" ]; then
+              echo 'smoke must match exactly one macos-es bucket entry' >&2
+              exit 1
+            fi
+          fi
+          if [ -z "${smokes}" ]; then
+            echo 'no macos-es smoke selected' >&2
+            exit 1
+          fi
+          {
+            echo 'smokes<<SMOKE_LIST'
+            echo "${smokes}"
+            echo 'SMOKE_LIST'
+          } >> "${GITHUB_OUTPUT}"
+
+  es-smoke:
+    needs: plan
+    runs-on: [self-hosted, macos-es]
+    timeout-minutes: 45
+    steps:
+      - name: Update the guest checkout
+        shell: bash
+        run: |
+          # The existing checkout owns the release target. Keep source and
+          # target in one place so a job does not duplicate them on the VM disk.
+          cd "${HOME}/shit"
+          git init --quiet
+          git fetch --no-tags --depth=1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git checkout --force --detach "${GITHUB_SHA}"
+          git clean -ffdx -e '/target/release/'
+
+          # Fail if index flags could hide missing or modified tracked files.
+          git ls-files -v | awk '
+            /^[a-zS] / { print "incomplete checkout: " $0 > "/dev/stderr"; incomplete = 1 }
+            END { exit incomplete }
+          '
+          actual="$(git rev-parse --verify HEAD)"
+          status="$(git status --porcelain)"
+          if [ "${actual}" != "${GITHUB_SHA}" ] || [ -n "${status}" ]; then
+            echo "guest checkout does not match ${GITHUB_SHA}" >&2
+            printf '%s\n' "${status}" >&2
+            exit 1
+          fi
+      - name: Run EndpointSecurity smokes
+        env:
+          SMOKES: ${{ needs.plan.outputs.smokes }}
+          SHIT_ES_ALLOW_SKIP: '0'
+        run: |
+          cd "${HOME}/shit"
+          smokes=()
+          while IFS= read -r smoke; do
+            smokes+=("${smoke}")
+          done <<< "${SMOKES}"
+          tools/macos-tart-vm/run-es-smoke.sh --guest "${smokes[@]}"
