@@ -116,7 +116,9 @@ FLAGS_FILE="${SCRATCH%/*}/flags.txt"
 printf 'chflags canary\n' >"${FLAGS_FILE}"
 /usr/bin/xattr -w com.example.shit-test 'preserve me' "${FLAGS_FILE}"
 /usr/bin/chflags nodump "${FLAGS_FILE}"
-run_tracked_metadata 2 /usr/bin/chflags nodump "${FLAGS_FILE}"
+# The chflags utility skips the syscall if the flags already match.
+run_tracked_metadata 2 /usr/bin/python3 -c \
+    'import os, sys; path = sys.argv[1]; os.chflags(path, os.stat(path).st_flags)' "${FLAGS_FILE}"
 
 "${SHIT_BIN}" undo --yes >"${SHIT_SMOKE_TMP}/undo.log" 2>&1 || {
     cat "${SHIT_SMOKE_TMP}/undo.log" >&2
