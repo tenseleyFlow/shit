@@ -115,7 +115,13 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     let mut prepared = Vec::new();
     for (command, events) in commands {
         let executor = executor_for(&command);
-        let plan = crate::plan(command, &events, &state, store);
+        let plan = crate::plan::plan_for_paths(
+            command,
+            &events,
+            &state,
+            store,
+            options.paths_filter.as_ref(),
+        );
         let orch =
             Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
         let preflight = orch.prepare(&plan, &mut state, options.policy, Dispatch::Serial);

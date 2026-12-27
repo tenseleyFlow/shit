@@ -52,12 +52,42 @@ pub fn plan(
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
 ) -> UndoPlan {
+    plan_for_paths(command, events, probe, store, None)
+}
+
+pub(crate) fn plan_for_paths(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+    paths: Option<&globset::GlobSet>,
+) -> UndoPlan {
     let probe = PlanningProbe {
         probe,
         failures: RefCell::default(),
     };
     let mut plan = plan_inner(command, events, &probe, store);
     for (path, err) in probe.failures.into_inner() {
+        // A selected inverse can depend on a path the glob excludes, such
+        // as the source of a rename selected by its destination.
+        if let Some(paths) = paths
+            && !paths.is_match(&path)
+            && !plan.nodes.iter().any(|node| {
+                node.op.primary_path().is_some_and(|primary| {
+                    paths.is_match(primary)
+                        && (paths_overlap(primary, &path)
+                            || match &node.op {
+                                InverseOp::Rename { from, .. } => paths_overlap(from, &path),
+                                InverseOp::CreateHardlink { source, .. } => {
+                                    paths_overlap(source, &path)
+                                }
+                                _ => false,
+                            })
+                })
+            })
+        {
+            continue;
+        }
         plan.nodes.push(PlanNode {
             op: InverseOp::Refuse {
                 class: "path-unverified".into(),
@@ -69,6 +99,10 @@ pub fn plan(
         });
     }
     plan
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 struct PlanningProbe<'a> {

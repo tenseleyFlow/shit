@@ -2822,3 +2822,46 @@ fn short_append_source_refuses_before_the_newer_command_runs() {
         assert_eq!(s.snapshot(), post);
     }
 }
+
+#[test]
+fn excluded_unreadable_path_does_not_block_the_selected_undo() {
+    use crate::orchestrator::{UndoOptions, compile_paths_filter, run_undo_request};
+
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.write("d/unrelated", b"x");
+    s.write("chosen", b"y");
+    let dir = s.p("d");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::symlink_metadata(s.p("d/unrelated")).is_ok() {
+        return; // Requires an unprivileged filesystem probe.
+    }
+
+    let run = |patterns: &[String], dry_run| {
+        run_undo_request(
+            [(command_record(), s.events.clone())],
+            &s.store,
+            &s.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&s.blobs),
+            &UndoOptions {
+                dry_run,
+                paths_filter: compile_paths_filter(patterns).unwrap(),
+                ..Default::default()
+            },
+        )
+    };
+
+    for dry_run in [true, false] {
+        let all_paths = run(&[], dry_run);
+        assert_request_refused(&all_paths, "path-unverified");
+        assert!(s.p("chosen").exists());
+
+        let reports = run(&["**/chosen".into()], dry_run);
+        assert_eq!(s.p("chosen").exists(), dry_run);
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(reports[0].fully_applied(), "{reports:#?}");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(std::fs::read(s.p("d/unrelated")).unwrap(), b"x");
+}
