@@ -247,6 +247,8 @@ pub enum HookMessage {
     },
     /// Emitted when the shell exits.
     SessionClose { session: Uuid, ts_unix_nanos: u64 },
+    /// The pre-exec hook received a successful WaitWatchReady response.
+    WatchReadyObserved { session: Uuid, seq: u64 },
 }
 
 impl HookMessage {
@@ -259,7 +261,8 @@ impl HookMessage {
             | Self::PostExecEnv { session, .. }
             | Self::PreExecShellState { session, .. }
             | Self::PostExecShellState { session, .. }
-            | Self::SessionClose { session, .. } => *session,
+            | Self::SessionClose { session, .. }
+            | Self::WatchReadyObserved { session, .. } => *session,
         }
     }
 
@@ -273,6 +276,7 @@ impl HookMessage {
             Self::PreExecShellState { .. } => "pre-exec-shell-state",
             Self::PostExecShellState { .. } => "post-exec-shell-state",
             Self::SessionClose { .. } => "session-close",
+            Self::WatchReadyObserved { .. } => "watch-ready-observed",
         }
     }
 }

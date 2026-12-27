@@ -328,6 +328,14 @@ fn finalize_post_exec(
         existing.exit_code = Some(exit_code);
         if let Err(e) = index.put_command(&existing) {
             warn!(err = %e, "put_command (post) failed");
+        } else if barrier.is_ok()
+            && let Some(id) = ctx
+                .watch_ready
+                .as_ref()
+                .and_then(|m| m.completed_snapshot_capture(command))
+            && let Err(e) = index.clear_zfs_capture_refusal(id)
+        {
+            warn!(%command, err = %e, "could not clear pending zfs capture refusal");
         }
         // R3 slice B — the walk's failed ingests belonged to this command.
         ctx.live_baseline
@@ -341,6 +349,29 @@ fn finalize_post_exec(
     }
     crate::zfs_snap::finish(command);
     ctx.closing.finish(command);
+}
+
+fn register_snapshot_capture(
+    index: &Index,
+    map: &crate::watch_ready::WatchReadyMap,
+    command: CommandId,
+    cwd: &Path,
+) -> Result<(), shit_store::IndexError> {
+    use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId, ZFS_CAPTURE_UNPROVEN};
+    let id = index.put_event(&CaptureEvent {
+        id: EventId(0),
+        command,
+        ts: next_ts(),
+        partial: false,
+        kind: CaptureEventKind::CaptureRefused {
+            class: ZFS_CAPTURE_UNPROVEN.to_string(),
+            path: cwd.to_path_buf(),
+            detail: "ZFS capture readiness or completion could not be proven for this command"
+                .to_string(),
+        },
+    })?;
+    map.register_snapshot_capture(command, id);
+    Ok(())
 }
 
 /// L5 (review of #232, item 1): record the root a kernel tier will watch
@@ -441,7 +472,6 @@ fn handle(
             // to it. The shell-pid (`pid`) is the lookup key; tier
             // events arrive with the helper or wrapper pid and walk
             // ancestors to find this one.
-            active.insert(*pid, command);
             let cwd = shit_proto::wire_path::decode(cwd_path);
             // Keep capture paths and the baseline's cwd key in the same
             // physical namespace as the dataset snapshot.
@@ -466,7 +496,12 @@ fn handle(
             };
             if let Err(e) = index.put_command(&cmd) {
                 warn!(err = %e, "put_command failed");
+                if let Some(map) = &close_ctx.watch_ready {
+                    map.mark_failed(command, format!("command could not be journaled: {e}"));
+                }
+                return;
             }
+            active.insert(*pid, command);
             // S24.C: tell the privileged helper to start watching the
             // command's process tree. The kqueue producer (FreeBSD)
             // and the fanotify producer (Linux) both consume this.
@@ -475,9 +510,16 @@ fn handle(
             if let Some(link) = helper_link {
                 // Take the snapshot only after journaling the command, so
                 // its owner survives restart until the command is pruned.
-                let zfs_snapshot = physical_root
-                    .as_deref()
-                    .and_then(|root| crate::zfs_snap::take(command, root));
+                let zfs_snapshot = physical_root.as_deref().and_then(|root| {
+                    let map = close_ctx.watch_ready.as_ref()?;
+                    let snapshot = crate::zfs_snap::take(command, root)?;
+                    if let Err(e) = register_snapshot_capture(index, map, command, root) {
+                        warn!(%command, err = %e, "could not journal zfs capture guard");
+                        crate::zfs_snap::finish(command);
+                        return None;
+                    }
+                    Some(snapshot)
+                });
                 let req = shit_proto::HelperRequest::WatchTree {
                     root_pid: *pid,
                     descendants_too: true,
@@ -490,6 +532,11 @@ fn handle(
                 request_watch(&close_ctx.live_baseline, command, cmd.cwd, || {
                     link.send_request(&req)
                 });
+            }
+        }
+        HookMessage::WatchReadyObserved { seq, .. } => {
+            if let Some(map) = &close_ctx.watch_ready {
+                map.note_hook_confirmed(CommandId { session, seq: *seq });
             }
         }
         HookMessage::PostExec { seq, exit_code, .. } => {
@@ -872,6 +919,47 @@ mod close_barrier_tests {
         assert!(ctx.closing.begin(cmd(13)));
         finalize_post_exec(&ctx, cmd(13), 0, TimePoint::new(9, 9), Ok(()));
         assert!(refusal_details(&index, cmd(13)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn zfs_capture_requires_hook_confirmation_and_a_complete_flush_in_both_modes() {
+        for strict in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let commands = [cmd(50), cmd(51), cmd(52), cmd(53)];
+            let index = index_with(dir.path(), &commands);
+            let map = Arc::new(WatchReadyMap::new());
+            let (link, _peer) = crate::helper_link::HelperLink::for_test();
+            let ctx = ctx_with(&index, Some(Arc::new(link)), Some(map.clone()), strict);
+            for (i, command) in commands.into_iter().enumerate() {
+                register_snapshot_capture(&index, &map, command, dir.path()).unwrap();
+                map.mark_ready(command);
+                map.note_wait_succeeded(command);
+                // A server-side readiness response is insufficient if
+                // the shell timed out before receiving it.
+                if i != 0 {
+                    map.note_hook_confirmed(command);
+                }
+                if i == 2 {
+                    map.note_snapshot_loss(command);
+                }
+                let result = if i == 1 {
+                    Err(crate::helper_link::UnwatchError::Timeout(
+                        UNWATCH_FLUSH_TIMEOUT,
+                    ))
+                } else {
+                    Ok(())
+                };
+                assert!(ctx.closing.begin(command));
+                finalize_post_exec(&ctx, command, 0, TimePoint::new(9, 9), result);
+                assert_eq!(
+                    refusal_details(&index, command)
+                        .iter()
+                        .any(|detail| detail.contains("ZFS capture readiness or completion")),
+                    i != 3,
+                    "strict={strict}, case={i}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

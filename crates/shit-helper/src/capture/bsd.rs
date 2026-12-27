@@ -413,20 +413,24 @@ impl PumpState {
         Ok(())
     }
 
-    fn detach(&mut self, command: CommandId) {
+    fn detach(&mut self, command: CommandId) -> bool {
         if let Some(ws) = self.watches.remove(&command) {
             for raw in tracked_fds(&ws.subtree) {
                 self.fd_to_command.remove(&raw);
             }
             // Before the caller's UnwatchTreeFlushed, so the daemon sees
             // every loss for the command ahead of the close barrier.
-            send_observations(&self.conn, command, ws.acct.close(ws.send_failures, None));
+            let observations = ws.acct.close(ws.send_failures, None);
+            let complete = ws.snapshot.is_none() || observations.is_empty();
+            send_observations(&self.conn, command, observations);
             tracing::info!(
                 %command.session,
                 seq = command.seq,
                 "watch detached",
             );
+            return complete;
         }
+        true
     }
 
     fn handle_vnode(&mut self, fd: RawFd, kind: VnodeEventKind) {
@@ -1871,24 +1875,37 @@ fn pump(
                 // mappings still attribute it to this command. detach
                 // clears them, so anything handled later would be lost.
                 flush_token = flush_token.wrapping_add(1) & libc::NOTE_FFLAGSMASK;
-                if let Err(detail) = drain_pending_events(&drain_session, &mut state, flush_token) {
-                    tracing::warn!(
-                        %command.session,
-                        seq = command.seq,
-                        %detail,
-                        "bsd capture flush incomplete at detach"
-                    );
-                    let observation = HelperResponse::CaptureRefused {
-                        session: command.session,
-                        seq: command.seq,
-                        path: None,
-                        detail: format!("capture tail may be missing: {detail}"),
-                    };
-                    if let Err(e) = state.conn.send_response(&observation) {
-                        tracing::warn!(err = %e, "CaptureRefused observation send failed");
+                let snapshot = state
+                    .watches
+                    .get(&command)
+                    .is_some_and(|ws| ws.snapshot.is_some());
+                let drain_ok = match drain_pending_events(&drain_session, &mut state, flush_token) {
+                    Ok(()) => true,
+                    Err(detail) => {
+                        tracing::warn!(
+                            %command.session,
+                            seq = command.seq,
+                            %detail,
+                            "bsd capture flush incomplete at detach"
+                        );
+                        let observation = HelperResponse::CaptureRefused {
+                            session: command.session,
+                            seq: command.seq,
+                            path: None,
+                            detail: format!("capture tail may be missing: {detail}"),
+                        };
+                        if let Err(e) = state.conn.send_response(&observation) {
+                            tracing::warn!(err = %e, "CaptureRefused observation send failed");
+                        }
+                        false
                     }
+                };
+                let detached_complete = state.detach(command);
+                if snapshot && (!drain_ok || !detached_complete) {
+                    // A flush marker would clear the daemon's durable
+                    // refusal. Lost observations must never permit that.
+                    continue;
                 }
-                state.detach(command);
                 // After detach the pump attributes nothing more to this
                 // command, and every response it sent for the command is
                 // already on the wire ahead of this marker.

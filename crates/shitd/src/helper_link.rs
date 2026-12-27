@@ -1297,6 +1297,7 @@ fn dispatch_response(
             if path.is_none() && live_baseline.forget_command_watch(cmd) {
                 journal_lost_deferred_creates(index, cmd);
             }
+            watch_ready.note_snapshot_loss(cmd);
             if strict_capture {
                 tracing::warn!(%session, seq, ?path, %detail, "helper capture refusal (strict; journaling)");
                 journal_capture_refused_or_log(

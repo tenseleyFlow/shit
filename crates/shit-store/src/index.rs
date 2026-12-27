@@ -339,6 +339,17 @@ impl Index {
         Ok(())
     }
 
+    /// Clear the readiness/completion refusal written before enabling a
+    /// snapshot capture. Refusals carry no blob or path-history changes.
+    pub fn clear_zfs_capture_refusal(&self, id: EventId) -> Result<(), IndexError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM events WHERE id = ?1 AND discriminant = 'CaptureRefused'",
+            [id.0 as i64],
+        )?;
+        Ok(())
+    }
+
     /// Update the path-history table for a TreeOp event. Called by
     /// [`Self::put_event`] / [`Self::put_event_batch`] internally — exposed
     /// so the daemon can also rebuild history if it ever needs to.

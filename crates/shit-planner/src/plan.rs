@@ -50,6 +50,28 @@ pub fn plan(
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
 ) -> UndoPlan {
+    if let Some(detail) = events.iter().find_map(|event| match &event.kind {
+        CaptureEventKind::CaptureRefused { class, detail, .. }
+            if class == crate::events::ZFS_CAPTURE_UNPROVEN =>
+        {
+            Some(detail)
+        }
+        _ => None,
+    }) {
+        return UndoPlan {
+            command,
+            nodes: vec![PlanNode {
+                op: InverseOp::Refuse {
+                    class: crate::events::ZFS_CAPTURE_UNPROVEN.to_string(),
+                    reason: detail.clone(),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            }],
+            warnings: Vec::new(),
+        };
+    }
     // AR07.1: refuse-list short-circuit. If the original command
     // matches a refuse-list entry, the plan is a single Refuse node
     // carrying the catalog reason + remediation. We skip per-event
@@ -2737,6 +2759,43 @@ mod tests {
             .iter()
             .filter(|n| matches!(&n.op, InverseOp::Refuse { class, .. } if class == "capture-gap"))
             .count()
+    }
+
+    #[test]
+    fn unproven_zfs_capture_has_no_applicable_inverses() {
+        let cmd = dummy_command();
+        let event = |id, kind| CaptureEvent {
+            id: EventId(id),
+            ts: TimePoint::new(id, 0),
+            partial: false,
+            command: cmd.command,
+            kind,
+        };
+        let path = PathBuf::from("/tmp/x");
+        let events = [
+            event(
+                1,
+                CaptureEventKind::CaptureRefused {
+                    class: crate::events::ZFS_CAPTURE_UNPROVEN.into(),
+                    path: path.clone(),
+                    detail: "ZFS capture timed out".into(),
+                },
+            ),
+            event(
+                2,
+                CaptureEventKind::TreeOp(TreeOp::Create {
+                    inode: InodeRef::new(1, 2),
+                    path,
+                    kind: FileKind::Regular,
+                    mode: 0o100644,
+                }),
+            ),
+        ];
+        let plan = plan(cmd, &events, &InMemoryProbe::new(), &InMemoryStore::new());
+        assert!(matches!(
+            plan.nodes.as_slice(),
+            [PlanNode { op: InverseOp::Refuse { reason, .. }, .. }] if reason == "ZFS capture timed out"
+        ));
     }
 
     /// Review of #232 medium review, item 6: a command-scoped refusal reads

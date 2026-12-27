@@ -162,6 +162,9 @@ pub enum FilePreImageSource {
 /// is the command's cwd.
 pub const COMMAND_CAPTURE_GAP: &str = "command-capture-gap";
 
+/// The daemon could not prove a ZFS capture window was complete.
+pub const ZFS_CAPTURE_UNPROVEN: &str = "zfs-capture-unproven";
+
 impl FilePreImageSource {
     /// False for records that reuse the FilePreImage wire without
     /// carrying the file's content: a chflags or an xattr snapshot.

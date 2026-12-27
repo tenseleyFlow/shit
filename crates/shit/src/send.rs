@@ -427,7 +427,16 @@ pub fn run(kind: HookSendKind) -> Result<()> {
     };
     send_message(&sock, &msg)?;
     if let Some(p) = post {
-        wait_watch_ready(&p)?;
+        let ready = wait_watch_ready(&p);
+        if cfg!(target_os = "freebsd") && ready {
+            send_message(
+                &sock,
+                &HookMessage::WatchReadyObserved {
+                    session: p.session,
+                    seq: p.command_seq,
+                },
+            )?;
+        }
     }
     Ok(())
 }
@@ -611,7 +620,7 @@ fn to_op_wire(op: RedirectOp) -> RedirectOpWire {
 /// PreExec at the hook layer (the user's command would have run
 /// without capture anyway -- we're not making it worse). The hook
 /// has already journaled the PreExec via the datagram path.
-fn wait_watch_ready(p: &PostSend) -> Result<()> {
+fn wait_watch_ready(p: &PostSend) -> bool {
     let req = CtlRequest::WaitWatchReady {
         session: p.session,
         command_seq: p.command_seq,
@@ -619,10 +628,10 @@ fn wait_watch_ready(p: &PostSend) -> Result<()> {
     };
     let resp = match call_ctl(&p.ctl_sock, &req, p.timeout_ms) {
         Ok(r) => r,
-        Err(_) => return Ok(()),
+        Err(_) => return false,
     };
     match resp {
-        CtlResponse::WatchReady { ready: true, .. } => Ok(()),
+        CtlResponse::WatchReady { ready: true, .. } => true,
         CtlResponse::WatchReady {
             ready: false,
             reason,
@@ -635,11 +644,11 @@ fn wait_watch_ready(p: &PostSend) -> Result<()> {
                 "shit: PreExec wait-watch-ready returned not-ready (reason: {})",
                 reason.as_deref().unwrap_or("?")
             );
-            Ok(())
+            false
         }
         other => {
             eprintln!("shit: PreExec wait-watch-ready got unexpected response {other:?}");
-            Ok(())
+            false
         }
     }
 }
