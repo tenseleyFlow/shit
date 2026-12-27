@@ -31,6 +31,14 @@ pub(super) fn monotonic_ns() -> Option<u64> {
         .then(|| now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64)
 }
 
+pub(super) fn clock() -> Clock {
+    if cfg!(target_os = "linux") {
+        Clock::KernelMonotonic
+    } else {
+        Clock::HostMonotonic
+    }
+}
+
 fn producer_instance(pid: u32) -> u64 {
     static INSTANCE: AtomicU64 = AtomicU64::new(0);
     let mut instance = INSTANCE.load(Ordering::Relaxed);
@@ -73,11 +81,7 @@ pub(super) fn observation(
         pid: Some(pid),
         tid: Some(tid),
         call_id,
-        clock: if cfg!(target_os = "linux") {
-            Clock::KernelMonotonic
-        } else {
-            Clock::HostMonotonic
-        },
+        clock: clock(),
         begin_ns,
         end_ns,
         native_id: None,

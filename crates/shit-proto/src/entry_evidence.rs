@@ -59,6 +59,15 @@ pub enum Clock {
     Unknown,
 }
 
+/// Producer time around reading a pre-image from a single open file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageObservation {
+    pub clock: Clock,
+    pub begin_ns: u64,
+    pub end_ns: u64,
+    pub links: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     Open,

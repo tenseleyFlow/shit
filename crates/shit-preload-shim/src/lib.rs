@@ -1463,6 +1463,7 @@ mod policy {
             // The planner restores this record's metadata, flags
             // included, so it must hold the file's real st_flags.
             flags: read_st_flags(resolved, false).unwrap_or(0),
+            observed: None,
         }
     }
 
@@ -2364,17 +2365,44 @@ mod policy {
         path: &str,
         path_resolved: bool,
     ) -> Option<shit_proto::ShimPreImage> {
-        use std::os::unix::fs::MetadataExt;
+        use shit_proto::entry_evidence::ImageObservation;
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
         let decoded = decode_path(path);
-        let meta = std::fs::symlink_metadata(&decoded).ok()?;
-        if !meta.is_file() {
+        let begin = super::entry_note::monotonic_ns();
+        let on_path = std::fs::symlink_metadata(&decoded).ok()?;
+        if !on_path.is_file() || on_path.size() > shit_proto::SHIM_INLINE_PREIMAGE_CAP {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&decoded)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || (meta.dev(), meta.ino()) != (on_path.dev(), on_path.ino()) {
             return None;
         }
         let size = meta.size();
         if size > shit_proto::SHIM_INLINE_PREIMAGE_CAP {
             return None;
         }
-        let bytes = std::fs::read(&decoded).ok()?;
+        let mut bytes = Vec::new();
+        file.take(shit_proto::SHIM_INLINE_PREIMAGE_CAP + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 != size {
+            return None;
+        }
+        let observed = begin
+            .zip(super::entry_note::monotonic_ns())
+            .map(|(begin_ns, end_ns)| ImageObservation {
+                clock: super::entry_note::clock(),
+                begin_ns,
+                end_ns,
+                links: meta.nlink(),
+            });
         // Resolve to an absolute path so the daemon sees the same
         // identity regardless of the caller's cwd. `canonicalize`
         // follows symlinks; we'd rather emit the path the user saw,
@@ -2407,6 +2435,7 @@ mod policy {
             // build their own ShimPreImage with this set.
             xattr: None,
             flags,
+            observed,
         })
     }
 
@@ -2440,6 +2469,7 @@ mod policy {
             bytes: Vec::new(),
             xattr: None,
             flags,
+            observed: None,
         })
     }
 

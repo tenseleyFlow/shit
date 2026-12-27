@@ -1843,7 +1843,18 @@ fn ingest_pre_image_with_source(
             source,
         },
     };
-    put(index, ids, &event).map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    let image = put(index, ids, &event).map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    if let Some(observed) = pre.observed {
+        put(
+            index,
+            ids,
+            &CaptureEvent {
+                kind: CaptureEventKind::FilePreImageObservation { image, observed },
+                ..event
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    }
     Ok(())
 }
 
@@ -2824,6 +2835,7 @@ mod tests {
             bytes: b"hello".to_vec(),
             xattr: None,
             flags: 0,
+            observed: None,
         };
         let reserved_ts = TimePoint::new(777, 42);
         ingest_pre_image(
@@ -2903,6 +2915,7 @@ mod tests {
                 bytes: Vec::new(),
                 xattr: None,
                 flags: 7,
+                observed: None,
             }),
             extra_pre_images: Vec::new(),
             failure: None,
@@ -2984,6 +2997,7 @@ mod tests {
             bytes: bytes.to_vec(),
             xattr: None,
             flags: 0,
+            observed: None,
         }
     }
 

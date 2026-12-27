@@ -75,6 +75,7 @@ const JSON_ONLY_CAPTURE_EVENT_KINDS: &[&str] = &[
     "RenameCall",
     "RenameOutcome",
     "EntryEvidence",
+    "FilePreImageObservation",
 ];
 
 /// Subvariants of `TreeOp` that intentionally render via the JSON

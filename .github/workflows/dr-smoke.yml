@@ -1660,6 +1660,8 @@ jobs:
         env:
           SHIT_REQUIRE_OUTCOME_A: "1"
         run: bash tests/smoke/pip-install-user-undo-linux.sh
+      - name: verify preload undo across inode reuse
+        run: bash tests/smoke/preload-inode-reuse-undo-linux.sh
       - name: upload artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4

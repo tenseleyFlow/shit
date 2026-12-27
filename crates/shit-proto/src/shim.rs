@@ -72,6 +72,8 @@ pub struct ShimPreImage {
     /// keeps backward compat in both directions.
     #[serde(default)]
     pub flags: u32,
+    /// Capture time of the descriptor that supplied these bytes and stat fields.
+    pub observed: Option<crate::entry_evidence::ImageObservation>,
 }
 
 /// M07.B.4.1 — pre-syscall snapshot of one extended attribute.
@@ -332,6 +334,12 @@ mod tests {
                 bytes: b"hello".to_vec(),
                 xattr: None,
                 flags: 0,
+                observed: Some(crate::entry_evidence::ImageObservation {
+                    clock: crate::entry_evidence::Clock::KernelMonotonic,
+                    begin_ns: 10,
+                    end_ns: 15,
+                    links: 1,
+                }),
             }),
             extra_pre_images: Vec::new(),
             failure: None,
@@ -429,6 +437,7 @@ mod tests {
                 size: 0,
                 mtime_unix_nanos: 1_700_000_000_000_000_000,
                 flags: 0,
+                observed: None,
                 bytes: Vec::new(),
                 xattr: Some(XattrPreImage {
                     name: "user.shit.test".into(),
@@ -468,6 +477,7 @@ mod tests {
                 size: 0,
                 mtime_unix_nanos: 1_700_000_000_000_000_000,
                 flags: 0,
+                observed: None,
                 bytes: Vec::new(),
                 xattr: Some(XattrPreImage {
                     name: "user.shit.fresh".into(),
@@ -514,6 +524,7 @@ mod tests {
                 bytes: bytes.to_vec(),
                 xattr: None,
                 flags: 0,
+                observed: None,
             }
         }
         let n = ShimNotification {
@@ -580,9 +591,7 @@ mod tests {
             decode_shim_frame::<ShimNotification>(&old),
             Err(DecodeError::UnsupportedVersion(1))
         ));
-        // Version-2, -3 and -4 frames (#223's, #232's and #224's shims)
-        // are refused by name too by the strict decoder.
-        for v in [2u8, 3, 4, 5] {
+        for v in 2..SHIM_WIRE_VERSION {
             let mut old = frame.clone();
             old[4] = v;
             assert!(matches!(
@@ -590,6 +599,6 @@ mod tests {
                 Err(DecodeError::UnsupportedVersion(got)) if got == v
             ));
         }
-        assert_eq!(SHIM_WIRE_VERSION, 6);
+        assert_eq!(SHIM_WIRE_VERSION, 7);
     }
 }

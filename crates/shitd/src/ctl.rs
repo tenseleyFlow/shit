@@ -1405,6 +1405,7 @@ fn capture_event_kind_label(kind: &shit_planner::events::CaptureEventKind) -> &'
         K::RenameCall { .. } => "RenameCall",
         K::RenameOutcome { .. } => "RenameOutcome",
         K::EntryEvidence(_) => "EntryEvidence",
+        K::FilePreImageObservation { .. } => "FilePreImageObservation",
     }
 }
 

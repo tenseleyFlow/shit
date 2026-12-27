@@ -5,7 +5,8 @@ use crate::events::EvidencePath;
 use crate::orchestrator::{UndoOptions, run_undo_request};
 use shit_proto::FileKindWire;
 use shit_proto::entry_evidence::{
-    BoundaryPhase, Clock, Endpoint, Fact, Id, Identity, Observation, Operation, Phase, State, Tier,
+    BoundaryPhase, Clock, Endpoint, Fact, Id, Identity, ImageObservation, Observation, Operation,
+    Phase, State, Tier,
 };
 
 type EntryFact = Fact<EvidencePath>;
@@ -402,6 +403,26 @@ fn recorded_state(path: &Path) -> State {
 }
 
 impl Sim {
+    fn recorded_image(&mut self, path: &Path, clock: Clock) -> usize {
+        let index = self.events.len();
+        self.pre_image(path, FilePreImageSource::ShimPreMutation);
+        self.observe_image(index, clock);
+        index
+    }
+
+    fn observe_image(&mut self, index: usize, clock: Clock) {
+        let begin_ns = self.events[index].id.0 * 10;
+        self.emit(CaptureEventKind::FilePreImageObservation {
+            image: self.events[index].id,
+            observed: ImageObservation {
+                clock,
+                begin_ns,
+                end_ns: begin_ns + 1,
+                links: 1,
+            },
+        });
+    }
+
     pub(super) fn recorded_mkdir(&mut self, rel: &str) {
         let path = self.p(rel);
         assert_eq!(recorded_state(&path), State::Absent);
@@ -442,10 +463,13 @@ impl Sim {
         let incoming = recorded_state(&src);
         let displaced = recorded_state(&dst);
         let object = Sim::inode_of(&src);
-        let mut obs = shim_observation(self, Operation::Rename);
         let split = self.events.len();
-        if matches!(image, RenameImage::Shim) && dst.is_file() {
-            self.pre_image(&dst, FilePreImageSource::ShimPreMutation);
+        let snapshot = matches!(image, RenameImage::Shim) && dst.is_file();
+        if snapshot {
+            self.recorded_image(&dst, Clock::KernelMonotonic);
+        }
+        let mut obs = shim_observation(self, Operation::Rename);
+        if snapshot {
             std::fs::rename(&src, &dst).unwrap();
             self.emit(CaptureEventKind::TreeOp(TreeOp::Rename {
                 from: src.clone(),
@@ -454,6 +478,11 @@ impl Sim {
             }));
         } else {
             self.mv(from, to);
+            if matches!(image, RenameImage::Helper) && matches!(displaced, State::Present(_)) {
+                self.observe_image(split, Clock::KernelMonotonic);
+                obs.begin_ns = Some(self.next * 10);
+                obs.end_ns = Some(self.next * 10 + 1);
+            }
         }
         obs.from = Some(endpoint_at(&src, incoming, recorded_state(&src)));
         obs.to = Some(endpoint_at(&dst, displaced, recorded_state(&dst)));
@@ -541,12 +570,44 @@ fn check_birth_request(
 }
 
 #[test]
+fn reused_inode_restores_the_image_before_direct_birth_or_move() {
+    for moved in [false, true] {
+        for observed in [false, true] {
+            let mut sim = Sim::new();
+            sim.seed_file("f", b"original", 0o640);
+            let before = sim.snapshot();
+            let image = sim.recorded_image(&sim.p("f"), Clock::KernelMonotonic);
+            if !observed {
+                sim.events.pop();
+            }
+            std::fs::write(sim.p("f"), b"overwritten").unwrap();
+            std::fs::remove_file(sim.p("f")).unwrap();
+            if moved {
+                sim.recorded_write("tmp", b"new generation");
+                sim.recorded_move("tmp", "f", RenameImage::Shim);
+            } else {
+                sim.recorded_write("f", b"new generation");
+            }
+            // Simulate immediate inode reuse even on filesystems that do not do it here.
+            let new = Sim::inode_of(&sim.p("f"));
+            let CaptureEventKind::FilePreImage { inode, .. } = &mut sim.events[image].kind else {
+                unreachable!();
+            };
+            *inode = new;
+            check_birth_request(&sim, None, &before, observed);
+        }
+    }
+}
+
+#[test]
 fn dyld_replacement_chain_preserves_the_first_image() {
-    for exact in [true, false] {
+    for (wrong_binding, earlier_image) in [(false, false), (true, false), (false, true)] {
         let mut sim = Sim::new();
         sim.seed_dir("d", 0o755);
         sim.seed_file("d/main", b"original", 0o640);
         let before = sim.snapshot();
+        let earlier =
+            earlier_image.then(|| sim.recorded_image(&sim.p("d/main"), Clock::HostMonotonic));
         // Keep each generation alive so the fixture exercises distinct
         // inodes even on a filesystem that immediately reuses the number.
         let mut held = vec![std::fs::File::open(sim.p("d/main")).unwrap()];
@@ -554,8 +615,18 @@ fn dyld_replacement_chain_preserves_the_first_image() {
             let first = sim.events.len();
             sim.recorded_write(name, name.as_bytes());
             held.push(std::fs::File::open(sim.p(name)).unwrap());
-            sim.pre_image(&sim.p(name), FilePreImageSource::ShimPreMutation);
+            sim.recorded_image(&sim.p(name), Clock::HostMonotonic);
             sim.recorded_move(name, "d/main", RenameImage::Shim);
+            if index == 0
+                && let Some(earlier) = earlier
+            {
+                let new = Sim::inode_of(&sim.p("d/main"));
+                let CaptureEventKind::FilePreImage { inode, .. } = &mut sim.events[earlier].kind
+                else {
+                    unreachable!();
+                };
+                *inode = new;
+            }
             for row in &mut sim.events[first..] {
                 if let CaptureEventKind::EntryEvidence(
                     Fact::Birth { obs } | Fact::Transfer { obs },
@@ -564,9 +635,12 @@ fn dyld_replacement_chain_preserves_the_first_image() {
                     obs.tier = Tier::Dyld;
                     obs.clock = Clock::HostMonotonic;
                     obs.instance = index as u64 + 1;
-                    if !exact && index == 1 && obs.op == Operation::Rename {
+                    if wrong_binding && index == 1 && obs.op == Operation::Rename {
                         obs.to.as_mut().unwrap().before = regular(InodeRef::new(2, 1));
                     }
+                }
+                if let CaptureEventKind::FilePreImageObservation { observed, .. } = &mut row.kind {
+                    observed.clock = Clock::HostMonotonic;
                 }
             }
             if index == 0 {
@@ -590,8 +664,8 @@ fn dyld_replacement_chain_preserves_the_first_image() {
         }
         journal_diff(&mut sim, "d", FileKind::Directory);
         sim.recorded_write("d/output", b"created");
-        sim.pre_image(&sim.p("d/output"), FilePreImageSource::ShimPreMutation);
-        check_birth_request(&sim, None, &before, exact);
+        sim.recorded_image(&sim.p("d/output"), Clock::KernelMonotonic);
+        check_birth_request(&sim, None, &before, !wrong_binding && !earlier_image);
     }
 }
 

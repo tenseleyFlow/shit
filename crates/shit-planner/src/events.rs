@@ -469,6 +469,11 @@ pub enum CaptureEventKind {
         source: InodeRef,
     },
     EntryEvidence(shit_proto::entry_evidence::Fact<EvidencePath>),
+    /// Producer observation tied to the exact pre-image row it describes.
+    FilePreImageObservation {
+        image: EventId,
+        observed: shit_proto::entry_evidence::ImageObservation,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -14,9 +14,10 @@ pub const WIRE_VERSION: u8 = 1;
 /// 4 added `call_id` and `outcome` (L5 PR B, rename calls);
 /// 5 added `command_key` (R8, #210), which attributes a note without a
 /// live pid walk;
-/// 6 adds entry observations. The daemon reports a capture gap when a
+/// 6 added entry observations;
+/// 7 adds pre-image observations. The daemon reports a capture gap when a
 /// frame has a different shim wire version.
-pub const SHIM_WIRE_VERSION: u8 = 6;
+pub const SHIM_WIRE_VERSION: u8 = 7;
 
 /// Maximum frame size (including length prefix). Frames over this are
 /// rejected on the decode side and never produced on the encode side.

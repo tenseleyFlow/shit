@@ -878,6 +878,14 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             blob_hash: None,
             post_content_hash: None,
         },
+        K::FilePreImageObservation { .. } => Denormalized {
+            discriminant: "FilePreImageObservation",
+            dev: None,
+            inode: None,
+            path: None,
+            blob_hash: None,
+            post_content_hash: None,
+        },
         K::EntryEvidence(fact) => {
             let (path, id) = fact.principal().unzip();
             let id = id.flatten();

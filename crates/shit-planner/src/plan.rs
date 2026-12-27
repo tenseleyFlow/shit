@@ -232,6 +232,26 @@ fn plan_inner(
     let shim_births = crate::birth::LiveBirths::resolve(&live, probe);
     let recovery_images: BTreeMap<_, _> = live.iter().map(|event| (event.id, *event)).collect();
     let mut entry_guards = BTreeMap::new();
+    for &(image, parent, object) in &shim_births.replaced_births {
+        let event = recovery_images[&image];
+        let CaptureEventKind::FilePreImage { path, .. } = &event.kind else {
+            unreachable!("entry resolver selected a non-image event");
+        };
+        emit_displaced_image(
+            &mut nodes,
+            &mut entry_guards,
+            vec![EntryGuard {
+                path: path.clone(),
+                parent,
+                expected: EntryBinding::Present {
+                    inode: object,
+                    kind: crate::FileKind::Regular,
+                },
+            }],
+            parent,
+            event,
+        );
+    }
     for transfer in &shim_births.transfers {
         let mut guards = vec![
             EntryGuard {
@@ -2282,7 +2302,8 @@ fn emit_for_event(
         // L5 (PR B): read by `rename_calls`; no inverse of their own.
         CaptureEventKind::RenameCall { .. }
         | CaptureEventKind::RenameOutcome { .. }
-        | CaptureEventKind::EntryEvidence(_) => {}
+        | CaptureEventKind::EntryEvidence(_)
+        | CaptureEventKind::FilePreImageObservation { .. } => {}
         CaptureEventKind::CaptureRefused {
             class,
             path,
