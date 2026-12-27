@@ -272,7 +272,6 @@ fn removed_after_move(
 
     let mut source_create = None;
     let mut old_image = None;
-    let mut incoming_image = None;
     let mut old_unlink = None;
     let mut removed_unlink = None;
     let mut consumed = vec![rename_id];
@@ -334,9 +333,7 @@ fn removed_after_move(
                         return None;
                     }
                 } else if *inode == object && *source == crate::FilePreImageSource::Other {
-                    if incoming_image.replace(event.id).is_some() {
-                        return None;
-                    }
+                    consumed.push(event.id);
                 } else {
                     return None;
                 }
@@ -352,7 +349,6 @@ fn removed_after_move(
         }
     }
     consumed.extend([source_create?, old_unlink?, removed_unlink?]);
-    consumed.extend(incoming_image);
     Some((
         old_image?,
         DisplacedRestore {

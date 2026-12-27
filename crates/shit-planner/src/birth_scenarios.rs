@@ -60,6 +60,8 @@ fn lock_drop(capture_incoming_image: bool) -> LockDrop {
     let split = sim.events.len();
     sim.mv("logs/stash.lock", "logs/stash");
     if capture_incoming_image {
+        sim.pre_image(&dst, FilePreImageSource::Other);
+        std::fs::write(&dst, b"intermediate reflog bytes").unwrap();
         sim.rm_rf("logs/stash");
     } else {
         sim.rm_uncaptured("logs/stash");
@@ -545,9 +547,13 @@ fn dyld_replacement_chain_preserves_the_first_image() {
         sim.seed_dir("d", 0o755);
         sim.seed_file("d/main", b"original", 0o640);
         let before = sim.snapshot();
+        // Keep each generation alive so the fixture exercises distinct
+        // inodes even on a filesystem that immediately reuses the number.
+        let mut held = vec![std::fs::File::open(sim.p("d/main")).unwrap()];
         for (index, name) in ["d/temp1", "d/temp2"].into_iter().enumerate() {
             let first = sim.events.len();
             sim.recorded_write(name, name.as_bytes());
+            held.push(std::fs::File::open(sim.p(name)).unwrap());
             sim.pre_image(&sim.p(name), FilePreImageSource::ShimPreMutation);
             sim.recorded_move(name, "d/main", RenameImage::Shim);
             for row in &mut sim.events[first..] {
