@@ -156,6 +156,8 @@ struct WatchState {
     /// B6 - the ZFS snapshot the daemon took before the command ran.
     /// A file it holds gets its pre-image from there.
     snapshot: Option<shit_proto::ZfsSnapshotRef>,
+    /// Attach-time names for each regular file on the snapshotted device.
+    snapshot_paths: HashMap<(u64, u64), Vec<PathBuf>>,
     /// Held vnode fds whose snapshot writes need a final drift hash.
     snapshot_writes: HashMap<(u64, u64), RawFd>,
 }
@@ -299,6 +301,7 @@ impl PumpState {
         // `register_subtree` (past the depth limit, or its open failed),
         // so nothing under it is in the baseline.
         let mut tracked_ids: HashSet<(u64, u64)> = HashSet::new();
+        let mut snapshot_paths: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
         let mut listed_subdirs: Vec<(u64, u64)> = Vec::new();
         for raw in tracked_fds(&subtree) {
             let Some((dev, inode, ft)) = fstat_dev_inode_kind(raw) else {
@@ -306,6 +309,15 @@ impl PumpState {
             };
             acct.note_baseline_id((dev, inode));
             tracked_ids.insert((dev, inode));
+            if ft == FileType::Regular
+                && snapshot.as_ref().is_some_and(|snap| snap.dev == dev)
+                && let Some(path) = subtree.path_for_fd(raw)
+            {
+                snapshot_paths
+                    .entry((dev, inode))
+                    .or_default()
+                    .push(path.to_path_buf());
+            }
             if ft != FileType::Directory {
                 continue;
             }
@@ -410,6 +422,7 @@ impl PumpState {
                 send_failures: 0,
                 attached_at_ns,
                 snapshot,
+                snapshot_paths,
                 snapshot_writes: HashMap::new(),
             },
         );
@@ -541,14 +554,31 @@ impl PumpState {
         if let Some(snap) = &ws.snapshot
             && snap.dev == dev
             && ws.acct.is_baseline((dev, inode))
-            && let Some(p) = path.as_deref()
         {
+            let original_paths = ws.snapshot_paths.get(&(dev, inode));
+            let original = original_paths.and_then(|paths| {
+                // A delete still names the removed entry. Writes through
+                // in-command links restore the original entry.
+                let exact = path.as_ref().filter(|p| paths.contains(p));
+                if is_delete {
+                    exact
+                } else {
+                    exact.or_else(|| paths.first())
+                }
+            });
+            let Some(original) = original else {
+                ws.acct.note_unkeyed(format!(
+                    "cannot prove a snapshot name for inode {inode} at {:?}",
+                    path.as_deref()
+                ));
+                return;
+            };
             let resp = HelperResponse::SnapshotPreImage {
                 session: command.session,
                 seq: command.seq,
                 dev,
                 inode,
-                path: path_to_string(p),
+                path: path_to_string(original),
                 is_delete,
             };
             if is_write {
@@ -2135,6 +2165,53 @@ mod tests {
                 assert_eq!(fd_pre, 1);
             }
         }
+    }
+
+    #[test]
+    fn snapshot_write_through_a_new_alias_uses_its_original_name() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::write(&a, b"before").unwrap();
+        let dev = a.metadata().unwrap().dev();
+
+        let (mut state, kq, daemon) = hand_driven_state(dir.path());
+        let cmd = command(91);
+        state
+            .attach(
+                &kq,
+                cmd,
+                &root,
+                Some(shit_proto::ZfsSnapshotRef {
+                    dataset: "pool/w".into(),
+                    name: "fixture".into(),
+                    mountpoint: path_to_string(dir.path()),
+                    dev,
+                }),
+            )
+            .unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
+        std::fs::write(&b, b"edited").unwrap();
+        state.handle_vnode(tracked_fd(&state, cmd, &b), VnodeEventKind::Write);
+        assert!(state.detach(cmd));
+        drop(state);
+
+        let mut paths = Vec::new();
+        while let Ok((response, _)) = daemon.recv_response_with_fd() {
+            if let HelperResponse::SnapshotPreImage {
+                path,
+                is_delete: false,
+                ..
+            } = response
+            {
+                paths.push(path);
+            }
+        }
+        assert_eq!(paths, vec![path_to_string(&a)]);
     }
 
     /// With a birth time, a file created after the attach is born even
