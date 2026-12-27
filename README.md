@@ -191,6 +191,29 @@ then give the test copy of `shit-helper` the capabilities in
 each operation of a wrong mixed run in isolation. A replay retains the
 original fixture and seed.
 
+The set also has sequences whose steps depend on each other: 22 named ones from
+reviews of the planner, and seeded variations on moved and recreated
+directories, steps that capture does not see, repeated changes to one path,
+access removed by the command, and names that differ by case or normalization.
+Some run as several captured commands. Their labels end in `.3` for three
+commands, and in `.last` when only the last command is undone. Part of them is
+in the CI set. Run all of them with `--suite sequences --repeat 10`. The name
+cases need a case-insensitive directory and count as unsupported without one;
+`tests/diff/casefold.sh WORK_DIR COMMAND...` provides it. Snapshots of the
+access cases use `shit-tree-dac`, which needs `cap_dac_read_search`.
+
+A case whose outcome varies on one build lists its allowed outcomes in
+`known-failures.json`. To compare two builds, run
+
+```sh
+tests/diff/compare.py --run --tier ebpf-lsm --output OUT \
+  --allow tests/diff/accepted-changes.json BASE_BIN_DIR HEAD_BIN_DIR
+```
+
+or pass two finished result directories without `--run`. It fails when the head
+loses an exact restore, has more wrong results, or leaves a tree further from
+the original. `accepted-changes.json` lists accepted changes by issue number.
+
 <details>
 <summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
 
