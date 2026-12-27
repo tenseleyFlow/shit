@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import itertools
 import json
@@ -51,16 +52,39 @@ def digest(value):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-# Fingerprints retain mtime differences and anonymous tmpfile names as
-# classes. Wall-clock values and allocated inode numbers vary across runs.
-# Name normalization also applies to paths inside hard-link groups.
+# Fingerprints use pre-command fixture identities for ownership and device
+# roles. They retain mtime differences and anonymous tmpfile names as classes
+# because clock values and allocated inode numbers vary across runs. The same
+# name normalization applies inside hard-link groups. Other observed values
+# remain comparable, including mode, content, and xattr and ACL digests.
+@dataclass(frozen=True)
+class FixtureIdentities:
+    owner: int
+    primary_group: int
+    second_group: int | None
+    devices: frozenset[int]
+
+    @classmethod
+    def from_case(cls, case_dir):
+        before = json.loads((case_dir / "before.json").read_text())
+        root = before["2e"]
+        lines = (case_dir / "mutations.jsonl").read_text().splitlines()
+        second_group = next((
+            int(arg.removeprefix("gid="))
+            for entry in map(json.loads, lines) if entry["operation"] == "chown"
+            for arg in entry["args"] if arg.startswith("gid=")
+        ), None)
+        devices = frozenset(node["rdev"] for node in before.values() if node.get("rdev") is not None)
+        return cls(root["uid"], root["gid"], second_group, devices)
+
+
 def normalized_path(path):
     if re.fullmatch(rb"#[0-9]+ \(deleted\)", bytes.fromhex(path)):
         return "tmpfile-inode-name"
     return path
 
 
-def observed_values(node, fields):
+def observed_values(node, fields, fixture):
     if node is None:
         return None
     values = {}
@@ -71,6 +95,17 @@ def observed_values(node, fields):
             continue
         if key in ("xattrs", "acl"):
             value = digest(value)
+        elif key == "uid":
+            value = "fixture-owner" if value == fixture.owner else "other-user"
+        elif key == "gid":
+            if value == fixture.primary_group:
+                value = "fixture-group"
+            elif fixture.second_group is not None and value == fixture.second_group:
+                value = "fixture-second-group"
+            else:
+                value = "other-group"
+        elif key == "rdev" and value is not None:
+            value = "fixture-device" if value in fixture.devices else "other-device"
         elif key == "links":
             value = sorted(map(normalized_path, value))
         elif key == "unreadable":
@@ -79,7 +114,7 @@ def observed_values(node, fields):
     return values
 
 
-def observation(report, after):
+def observation(report, after, fixture):
     # Both comparisons matter: identical remaining damage can hide a
     # different partial undo. Retain observed values when a node exists.
     result = {"undo_status": report["undo_status"]}
@@ -92,7 +127,7 @@ def observation(report, after):
             changes.append({
                 "path": normalized_path(path),
                 "fields": fields,
-                "values": observed_values(node, keys),
+                "values": observed_values(node, keys, fixture),
             })
         result[comparison] = sorted(changes, key=lambda change: (
             change["path"], json.dumps(change, sort_keys=True),
@@ -132,7 +167,7 @@ def load_known(path):
     return known
 
 
-def gate_result(case, report, after, known):
+def gate_result(case, report, after, known, fixture):
     outcome = report["outcome"]
     issue, rule = known.get(case, (None, None))
     if outcome != "wrong":
@@ -140,7 +175,7 @@ def gate_result(case, report, after, known):
             return {"issue": issue}, f"expected wrong for #{issue}, observed {outcome}"
         return {}, None
 
-    observed = observation(report, after)
+    observed = observation(report, after, fixture)
     fingerprint = digest(observed)
     entry = {"signature": fingerprint, "observed": observed, "issue": issue}
     if isinstance(rule, dict):
@@ -200,8 +235,11 @@ def main():
                     outcome = report["outcome"]
                     outcomes[outcome] += 1
                     entry = {"case": case_id, "outcome": outcome, "artifacts": case_dir.name}
-                    after = json.loads((case_dir / "after.json").read_text()) if outcome == "wrong" else {}
-                    metadata, problem = gate_result(case_id, report, after, known)
+                    after, fixture = {}, None
+                    if outcome == "wrong":
+                        after = json.loads((case_dir / "after.json").read_text())
+                        fixture = FixtureIdentities.from_case(case_dir)
+                    metadata, problem = gate_result(case_id, report, after, known, fixture)
                     entry.update(metadata)
                     if problem:
                         if outcome == "wrong":
