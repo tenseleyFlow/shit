@@ -939,3 +939,107 @@ fn real_nested_birth_releases_the_intermediate_bytes() {
         check_birth_request(&sim, None, &before, exact);
     }
 }
+
+// The review's original journals predate creation records. Preserve the
+// archived inputs so a resolver change cannot turn refusal into deletion.
+#[test]
+fn archived_nested_directory_refuses_without_creation_facts() {
+    for split in [false, true] {
+        let mut sim = Sim::new();
+        sim.seed_file("f", b"bytes", 0o644);
+        let before = sim.snapshot();
+        sim.mkdir("a");
+        sim.mkdir("a/b");
+        sim.mv("f", "a/b/f");
+        sim.rm_rf("a/b");
+        let cut = sim.events.len();
+        if split {
+            sim.write("newer", b"unrelated");
+        }
+        check_birth_request(&sim, split.then_some(cut), &before, false);
+    }
+}
+
+#[test]
+fn archived_pip_reinstall_refuses_without_creation_facts() {
+    let mut sim = Sim::new();
+    sim.seed_dir("site/__pycache__", 0o755);
+    sim.seed_file("site/__pycache__/module.pyc", b"old cache", 0o644);
+    sim.seed_dir("site/v1.dist-info", 0o755);
+    sim.seed_file("site/v1.dist-info/INSTALLER", b"old installer", 0o644);
+    let before = sim.snapshot();
+    sim.mv("site", "old-site");
+    sim.mkdir("site");
+    sim.mkdir("site/__pycache__");
+    sim.write("site/__pycache__/module.pyc.tmp", b"new cache");
+    sim.mv(
+        "site/__pycache__/module.pyc.tmp",
+        "site/__pycache__/module.pyc",
+    );
+    sim.mkdir("site/v2.dist-info");
+    sim.write("site/v2.dist-info/INSTALLER.tmp", b"new installer");
+    sim.mv(
+        "site/v2.dist-info/INSTALLER.tmp",
+        "site/v2.dist-info/INSTALLER",
+    );
+    sim.write("site/v2.dist-info/RECORD", b"wheel record");
+    sim.write("site/v2.dist-info/RECORD.tmp", b"final record");
+    let from = sim.p("site/v2.dist-info/RECORD.tmp");
+    let to = sim.p("site/v2.dist-info/RECORD");
+    let inode = Sim::inode_of(&from);
+    sim.pre_image(&to, FilePreImageSource::ShimPreMutation);
+    let stamp = sim.events.last().unwrap().ts;
+    std::fs::rename(&from, &to).unwrap();
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
+    sim.events.last_mut().unwrap().ts = stamp;
+    sim.rm_rf("old-site");
+    check_birth_request(&sim, None, &before, false);
+}
+
+#[test]
+fn archived_directory_name_reuse_refuses_without_creation_facts() {
+    for split in [false, true] {
+        let mut sim = Sim::new();
+        sim.seed_dir("d", 0o755);
+        sim.seed_file("d/f", b"precious", 0o644);
+        let before = sim.snapshot();
+        sim.mv_walk_skipping("d", "e", Some("d/f"));
+        let cut = sim.events.len();
+        sim.mkdir("d");
+        sim.write("d/f", b"new");
+        sim.mv("d/f", "out");
+        check_birth_request(&sim, split.then_some(cut), &before, false);
+    }
+}
+
+#[test]
+fn surviving_birth_in_reused_directory_keeps_the_old_parent_walk() {
+    let mut sim = Sim::new();
+    sim.seed_dir("d", 0o755);
+    sim.seed_file("d/f", b"precious", 0o640);
+    let before = sim.snapshot();
+    sim.recorded_move("d", "e", RenameImage::Shim);
+    sim.recorded_mkdir("d");
+    sim.recorded_write("d/f", b"new");
+    sim.recorded_move("d/f", "out", RenameImage::Shim);
+    check_birth_request(&sim, None, &before, true);
+}
+
+#[test]
+fn unobserved_departure_from_a_reused_directory_refuses() {
+    let mut sim = Sim::new();
+    sim.seed_dir("d", 0o755);
+    sim.seed_file("d/f", b"precious", 0o640);
+    let before = sim.snapshot();
+    sim.mv_walk_skipping("d", "e", Some("d/f"));
+    sim.mkdir("d");
+    sim.seed_file("d/f", b"new", 0o644);
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Create {
+        path: sim.p("d/f"),
+        inode: InodeRef::new(0, 0),
+        kind: FileKind::Regular,
+        mode: 0o100644,
+    }));
+    std::fs::rename(sim.p("d/f"), sim.p("out")).unwrap();
+    check_birth_request(&sim, None, &before, false);
+}

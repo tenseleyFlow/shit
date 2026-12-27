@@ -639,6 +639,9 @@ impl LiveBirths {
                     if consumed.contains(&row.id) {
                         continue;
                     }
+                    if earlier_parent_walk(row, &moves, &calls, birth, src) {
+                        continue;
+                    }
                     if birth_intermediate(row, *object, &images, birth, Some(obs))
                         || (obs.tier == Tier::Dyld
                             && obs.call_id.is_some()
@@ -795,6 +798,30 @@ impl LiveBirths {
             }
         }
         out.refused.retain(|event, _| !out.consumed.contains(event));
+        for (&path, entries) in &rows {
+            let [event] = entries.as_slice() else {
+                continue;
+            };
+            if matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Create { inode, kind: FileKind::Regular, .. }) if inode.inode == 0)
+                && !out.consumed.contains(&event.id)
+                && let Some(parent) = path.parent()
+                && let Some(at_parent) = rows.get(parent)
+                && at_parent.iter().any(|event| {
+                    matches!(&event.kind, CaptureEventKind::TreeOp(TreeOp::Create { inode, path, kind: FileKind::Directory, .. })
+                        if path == parent && inode.inode != 0 && probe.stat(parent).is_some_and(|stat| stat.inode == *inode))
+                })
+                && at_parent.iter().any(|event| {
+                    matches!(&event.kind, CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode })
+                        if from == parent && inode.inode != 0 && probe.stat(to).is_some_and(|stat| stat.inode == *inode))
+                })
+                && probe.stat(path).is_none()
+            {
+                out.refused.insert(event.id, format!(
+                    "{} disappeared from a reused directory name. Capture did not identify the created entry or record where it went.",
+                    path.display(),
+                ));
+            }
+        }
         for path in ambiguous {
             for event in rows.get(path).into_iter().flatten() {
                 if matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Create { .. })) {
@@ -808,6 +835,34 @@ impl LiveBirths {
         }
         out
     }
+}
+
+// A directory moved away from this spelling before the file was born
+// in a new directory. Keep its walk for the directory's own inverse.
+fn earlier_parent_walk(
+    row: &CaptureEvent,
+    moves: &MoveIndex<'_>,
+    calls: &HashMap<EventId, (u32, u64)>,
+    birth: &Obs,
+    source: &Endpoint,
+) -> bool {
+    let CaptureEventKind::FilePreImage {
+        source: crate::FilePreImageSource::ShimRenameSubtree,
+        ..
+    } = row.kind
+    else {
+        return false;
+    };
+    let Some(&call) = calls.get(&row.id) else {
+        return false;
+    };
+    unique(moves.values().flatten().filter(|(obs, from, _)| {
+        obs.pid.zip(obs.call_id) == Some(call)
+            && Some(from.path.0.as_path()) == source.path.0.parent()
+            && earlier(obs, birth)
+            && matches!(from.before, State::Present(Identity { id: Some(old), kind: Some(FileKindWire::Directory), .. })
+                if Some(old) != source.parent)
+    })).is_some()
 }
 
 fn ancestor_diff_creates(
