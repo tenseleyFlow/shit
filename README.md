@@ -158,6 +158,24 @@ Smokes marked platform "any" branch on the runtime OS inside the script, but eac
 
 <!-- coverage:end -->
 
+### Differential undo harness
+
+The fixed seeds in `tests/diff/` exercise filesystem mutations as one hooked
+command, then compare its tree before the command, after the command and after
+`shit undo`. The scoreboard counts exact restores, refusals that leave the
+post-command tree intact, and wrong results. Snapshots include file content,
+metadata, nanosecond mtimes and hard-link groups. Paths and other arbitrary
+bytes are hex-encoded in the artifacts.
+
+On Linux, run `tests/diff/build.sh` with a Rust musl target and linker installed,
+then give the test copy of `shit-helper` the capabilities in
+[Linux setup](tools/linux/README.md). Run
+`tests/diff/scoreboard.sh --tier ebpf-lsm --output diff-results` or choose
+`fanotify-perm`. Use `--profile` to narrow the scoreboard, and use
+`tests/diff/run.sh --bisect TIER LINK STRICT SEED PROFILE OPS OUTPUT` to replay
+each operation of a wrong mixed run in isolation. A replay retains the
+original fixture and seed.
+
 ### Known limits
 
 Some items below are limits of pinned classes; the ones marked unpinned have no smoke at all.
