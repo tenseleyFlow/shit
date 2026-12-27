@@ -9,6 +9,12 @@ on:
 # Each job builds the release binaries and runs one smoke script
 # against them. Independent jobs so a failure isolates to its tier.
 
+# A push to a branch or PR supersedes its earlier runs. Trunk runs are
+# never cancelled: each trunk commit keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/trunk' }}
+
 env:
   CARGO_TERM_COLOR: always
 
