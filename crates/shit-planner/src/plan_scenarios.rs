@@ -2067,7 +2067,7 @@ fn file_moved_into_new_dir_then_rm_rf_with_a_marker_rmdir_leaves_no_stray_dir() 
     sim.seed_dir("existing", 0o755);
     sim.seed_file("existing/f", b"f\n", 0o644);
     let before = sim.snapshot();
-    sim.mkdir("d");
+    sim.recorded_mkdir("d");
     sim.mv("existing/f", "d/");
     let d = sim.p("d");
     let f = sim.p("d/f");
@@ -2099,7 +2099,7 @@ fn file_moved_into_new_dir_then_rm_rf_leaves_no_stray_dir() {
     sim.seed_dir("existing", 0o755);
     sim.seed_file("existing/f", b"f\n", 0o644);
     let before = sim.snapshot();
-    sim.mkdir("d");
+    sim.recorded_mkdir("d");
     sim.mv("existing/f", "d/");
     sim.rm_rf("d");
     assert_restored(&sim, &before);
@@ -2292,8 +2292,8 @@ fn a_newer_mode_restore_does_not_invalidate_an_empty_directory_check() {
 }
 
 fn nested_scratch_directory(s: &mut Sim) {
-    s.mkdir("a");
-    s.mkdir("a/b");
+    s.recorded_mkdir("a");
+    s.recorded_mkdir("a/b");
     s.mv("f", "a/b/f");
     s.rm_rf("a/b");
 }
@@ -2355,7 +2355,7 @@ fn parallel_reverse_rename_of_parent_precedes_child_rename() {
 #[test]
 fn retained_scratch_directory_is_reported_as_skipped() {
     let mut s = Sim::new();
-    s.mkdir("d");
+    s.recorded_mkdir("d");
     s.write_unseen("d/f", b"captured bytes");
     s.rm_rf("d");
     let probe = LiveStateProbe::new();
@@ -2395,38 +2395,40 @@ fn missing_blob_for_a_transient_file_does_not_block_unrelated_undo() {
 
 #[test]
 fn pip_style_reinstall_removes_temporary_names_reintroduced_by_reverse_renames() {
-    let mut s = Sim::new();
-    s.seed_dir("site/__pycache__", 0o755);
-    s.seed_file("site/__pycache__/module.pyc", b"old cache", 0o644);
-    s.seed_dir("site/v1.dist-info", 0o755);
-    s.seed_file("site/v1.dist-info/INSTALLER", b"old installer", 0o644);
-    let before = s.snapshot();
-    s.mv("site", "old-site");
-    s.mkdir("site");
-    s.mkdir("site/__pycache__");
-    s.write("site/__pycache__/module.pyc.tmp", b"new cache");
-    s.mv(
-        "site/__pycache__/module.pyc.tmp",
-        "site/__pycache__/module.pyc",
-    );
-    s.mkdir("site/v2.dist-info");
-    s.write("site/v2.dist-info/INSTALLER.tmp", b"new installer");
-    s.mv(
-        "site/v2.dist-info/INSTALLER.tmp",
-        "site/v2.dist-info/INSTALLER",
-    );
-    s.write("site/v2.dist-info/RECORD", b"wheel record");
-    s.write("site/v2.dist-info/RECORD.tmp", b"final record");
-    let from = s.p("site/v2.dist-info/RECORD.tmp");
-    let to = s.p("site/v2.dist-info/RECORD");
-    let inode = Sim::inode_of(&from);
-    s.pre_image(&to, FilePreImageSource::ShimPreMutation);
-    let stamp = s.events.last().unwrap().ts;
-    std::fs::rename(&from, &to).unwrap();
-    s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
-    s.events.last_mut().unwrap().ts = stamp;
-    s.rm_rf("old-site");
-    assert_restored(&s, &before);
+    use birth_scenarios::RenameImage;
+    for capture in [RenameImage::Shim, RenameImage::Helper] {
+        let mut s = Sim::new();
+        s.seed_dir("site/__pycache__", 0o755);
+        s.seed_file("site/__pycache__/module.pyc", b"old cache", 0o644);
+        s.seed_dir("site/v1.dist-info", 0o755);
+        s.seed_file("site/v1.dist-info/INSTALLER", b"old installer", 0o644);
+        let before = s.snapshot();
+        s.mv("site", "old-site");
+        s.recorded_mkdir("site");
+        s.recorded_mkdir("site/__pycache__");
+        s.recorded_write("site/__pycache__/module.pyc.tmp", b"new cache");
+        s.recorded_move(
+            "site/__pycache__/module.pyc.tmp",
+            "site/__pycache__/module.pyc",
+            capture,
+        );
+        s.recorded_mkdir("site/v2.dist-info");
+        s.recorded_write("site/v2.dist-info/INSTALLER.tmp", b"new installer");
+        s.recorded_move(
+            "site/v2.dist-info/INSTALLER.tmp",
+            "site/v2.dist-info/INSTALLER",
+            capture,
+        );
+        s.recorded_write("site/v2.dist-info/RECORD", b"wheel record");
+        s.recorded_write("site/v2.dist-info/RECORD.tmp", b"final record");
+        s.recorded_move(
+            "site/v2.dist-info/RECORD.tmp",
+            "site/v2.dist-info/RECORD",
+            capture,
+        );
+        s.rm_rf("old-site");
+        assert_restored(&s, &before);
+    }
 }
 
 #[test]
@@ -2485,11 +2487,16 @@ fn directory_diff_create_does_not_delete_a_carried_child() {
     let mut s = Sim::new();
     s.seed_dir("d", 0o755);
     s.seed_file("d/f", b"precious", 0o644);
-    let before = s.snapshot();
     s.mv_walk_skipping("d", "e", Some("d/f"));
     report_existing_path_as_create(&mut s, "e/f", FileKind::Regular);
     s.mv("e/f", "out");
-    assert_restored(&s, &before);
+    let post = s.snapshot();
+    let log = s.undo();
+    assert!(
+        log.iter()
+            .any(|entry| entry.contains("ambiguous-generation"))
+    );
+    assert_eq!(s.snapshot(), post);
 }
 
 #[test]
@@ -2507,15 +2514,12 @@ fn directory_diff_birth_keeps_an_original_destination_image() {
         s.mv_walk_skipping("d", "e", Some(&format!("{parent}/f")));
         report_existing_path_as_create(&mut s, moved, FileKind::Directory);
         report_existing_path_as_create(&mut s, &format!("{moved}/f"), FileKind::Regular);
-        s.write(&format!("{moved}/t"), b"temp");
-        let from = s.p(&format!("{moved}/t"));
-        let to = s.p(&format!("{moved}/f"));
-        let inode = Sim::inode_of(&from);
-        s.pre_image(&to, FilePreImageSource::ShimPreMutation);
-        let stamp = s.events.last().unwrap().ts;
-        std::fs::rename(&from, &to).unwrap();
-        s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
-        s.events.last_mut().unwrap().ts = stamp;
+        s.recorded_write(&format!("{moved}/t"), b"temp");
+        s.recorded_move(
+            &format!("{moved}/t"),
+            &format!("{moved}/f"),
+            birth_scenarios::RenameImage::Shim,
+        );
         assert_restored(&s, &before);
     }
 }

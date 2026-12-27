@@ -62,7 +62,7 @@ pub(crate) fn live_events(events: &[CaptureEvent]) -> Vec<CaptureEvent> {
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct Adjustment {
     pub dropped: HashSet<EventId>,
-    /// A surviving shim Rename and the real identity its kernel twin had.
+    /// Source identity reported by a successful shim outcome or its matching kernel record.
     pub inode_for: HashMap<EventId, InodeRef>,
 }
 
@@ -377,7 +377,7 @@ mod tests {
         ];
         let adj = run(&events);
         assert!(adj.dropped.is_empty(), "{adj:?}");
-        assert!(adj.inode_for.is_empty(), "{adj:?}");
+        assert_eq!(adj.inode_for, HashMap::from([(EventId(1), FILE)]));
         let other_dir = vec![
             rename(1, "/w/a", "/w/b", SHIM),
             call(2, 10, 1, &[1]),

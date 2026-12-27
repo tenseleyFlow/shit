@@ -336,3 +336,412 @@ fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let only = values.next()?;
     values.next().is_none().then_some(only)
 }
+
+type Obs = shit_proto::entry_evidence::Observation<EvidencePath>;
+type Endpoint = shit_proto::entry_evidence::Endpoint<EvidencePath>;
+
+pub(crate) struct LiveTransfer {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub from_parent: InodeRef,
+    pub to_parent: InodeRef,
+    pub object: InodeRef,
+    pub restore: Option<EventId>,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveBirths {
+    pub creates: HashMap<EventId, InodeRef>,
+    pub consumed: HashSet<EventId>,
+    pub transfers: Vec<LiveTransfer>,
+    pub refused: HashMap<EventId, String>,
+}
+
+impl LiveBirths {
+    pub(crate) fn resolve(events: &[&CaptureEvent], probe: &dyn crate::StateProbe) -> Self {
+        let mut births: HashMap<InodeRef, Vec<(&Obs, &Endpoint)>> = HashMap::new();
+        let mut moves: HashMap<(&Path, &Path, InodeRef), Vec<_>> = HashMap::new();
+        let mut boundaries: HashMap<&Path, Vec<_>> = HashMap::new();
+        let mut calls: HashMap<EventId, (u32, u64)> = HashMap::new();
+        let mut rows: HashMap<&Path, Vec<&CaptureEvent>> = HashMap::new();
+        let mut create_names: HashMap<&std::ffi::OsStr, Vec<&CaptureEvent>> = HashMap::new();
+
+        for &event in events {
+            match &event.kind {
+                CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => {
+                    if valid_observation(obs)
+                        && let Some(to) = &obs.to
+                        && let Some(object) = present(to.after)
+                        && to.before == State::Absent
+                        && to.parent.is_some()
+                        && obs.from.is_none()
+                        && matches!(
+                            (obs.op, object.1),
+                            (Operation::Create, FileKindWire::Regular)
+                                | (Operation::Mkdir, FileKindWire::Directory)
+                        )
+                    {
+                        births.entry(object.0).or_default().push((obs, to));
+                    }
+                }
+                CaptureEventKind::EntryEvidence(Fact::Transfer { obs }) => {
+                    if valid_observation(obs)
+                        && obs.op == Operation::Rename
+                        && let (Some(from), Some(to)) = (&obs.from, &obs.to)
+                        && let Some(object) = present(from.before)
+                        && present(to.after) == Some(object)
+                        && from.after == State::Absent
+                    {
+                        moves
+                            .entry((&from.path.0, &to.path.0, object.0))
+                            .or_default()
+                            .push((obs.as_ref(), from, to));
+                    }
+                }
+                CaptureEventKind::EntryEvidence(fact @ Fact::Boundary { path, .. }) => {
+                    boundaries.entry(&path.0).or_default().push(fact);
+                }
+                CaptureEventKind::RenameCall {
+                    pid,
+                    call_id,
+                    events,
+                } => {
+                    for id in events {
+                        calls.insert(*id, (*pid, *call_id));
+                    }
+                }
+                CaptureEventKind::TreeOp(TreeOp::Create { path, .. }) => {
+                    rows.entry(path).or_default().push(event);
+                    if let Some(name) = path.file_name() {
+                        create_names.entry(name).or_default().push(event);
+                    }
+                }
+                CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) => {
+                    rows.entry(from).or_default().push(event);
+                    rows.entry(to).or_default().push(event);
+                }
+                CaptureEventKind::FilePreImage { path, .. }
+                | CaptureEventKind::FileAppendPreStash { path, .. }
+                | CaptureEventKind::MetadataChange { path, .. }
+                | CaptureEventKind::TreeOp(
+                    TreeOp::Unlink { path, .. }
+                    | TreeOp::Symlink { path, .. }
+                    | TreeOp::SymlinkRemoved { path, .. }
+                    | TreeOp::Link { target: path, .. },
+                ) => {
+                    rows.entry(path).or_default().push(event);
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Self::default();
+        for (&object, evidence) in &births {
+            for &(obs, to) in evidence {
+                let Some(parent) = to.parent.map(inode) else {
+                    continue;
+                };
+                if birth_at_slot(evidence, to).is_some()
+                    && let Some(create) =
+                        creation_row(&rows, &to.path.0, object, obs.op, obs.tier == Tier::Lsm)
+                {
+                    out.creates.insert(create, parent);
+                }
+            }
+        }
+
+        for &event in events {
+            let CaptureEventKind::TreeOp(TreeOp::Rename {
+                from,
+                to,
+                inode: object,
+            }) = &event.kind
+            else {
+                continue;
+            };
+            let has_local_create = from.file_name().and_then(|name| create_names.get(name))
+                .is_some_and(|names| names.iter().any(|create| {
+                    matches!(&create.kind, CaptureEventKind::TreeOp(TreeOp::Create { path, kind: FileKind::Regular, inode, .. })
+                        if (inode.inode == 0 || inode == object || object.inode == 0)
+                            && (path == from || same_parent(path, from, probe)))
+                }));
+            if !has_local_create && !births.contains_key(object) {
+                continue;
+            }
+            let move_result = (|| {
+                let [(obs, src, dst)] = moves
+                    .get(&(from.as_path(), to.as_path(), *object))?
+                    .as_slice()
+                else {
+                    return None;
+                };
+                if let Some(call_id) = obs.call_id
+                    && calls.get(&event.id) != Some(&(obs.pid?, call_id))
+                {
+                    return None;
+                }
+                if calls.contains_key(&event.id) && obs.call_id.is_none() {
+                    return None;
+                }
+                let (birth, born) = birth_at_slot(births.get(object)?, src)?;
+                if !earlier(birth, obs)
+                    || src.before != born.after
+                    || present(src.before)?.1 != FileKindWire::Regular
+                {
+                    return None;
+                }
+                let source_create = creation_row(
+                    &rows,
+                    &born.path.0,
+                    *object,
+                    Operation::Create,
+                    obs.tier == Tier::Lsm,
+                )?;
+                let mut consumed = vec![event.id, source_create];
+                if rows
+                    .get(from.as_path())?
+                    .iter()
+                    .any(|row| !consumed.contains(&row.id))
+                {
+                    return None;
+                }
+
+                let mut restore = None;
+                let from_parent = inode(src.parent?);
+                let to_parent = inode(dst.parent?);
+                if obs.tier == Tier::Lsm
+                    && !(closed_slot(&boundaries, src, State::Absent)
+                        && closed_slot(&boundaries, dst, dst.after)
+                        && births.get(&to_parent).is_some_and(|directory| {
+                            unique(directory.iter().filter(|(mkdir, ep)| {
+                                mkdir.op == Operation::Mkdir
+                                    && earlier(mkdir, birth)
+                                    && Some(ep.path.0.as_path()) == to.parent()
+                                    && closed_slot(&boundaries, ep, ep.after)
+                            }))
+                            .is_some()
+                        }))
+                {
+                    return None;
+                }
+
+                let mut victim = None;
+                // A live file may have been modified after the transfer.
+                // Such a mutation needs its own inverse before we consume it.
+                if let State::Present(captured) = dst.before {
+                    let (old, kind) = present(dst.before)?;
+                    if old == *object || kind != FileKindWire::Regular || captured.links != Some(1)
+                    {
+                        return None;
+                    }
+                    victim = Some(old);
+                    let prior_birth = births
+                        .get(&old)
+                        .and_then(|matches| birth_at_slot(matches, dst))
+                        .filter(|(previous, _)| earlier(previous, obs));
+                    let earlier_victim = prior_birth.is_some();
+                    let parent_born = births.get(&to_parent).is_some_and(|matches| {
+                        matches
+                            .iter()
+                            .filter(|(mkdir, ep)| {
+                                mkdir.op == Operation::Mkdir
+                                    && earlier(mkdir, birth)
+                                    && ep.path.0 == to.parent().unwrap_or_else(|| Path::new(""))
+                            })
+                            .count()
+                            == 1
+                    });
+                    if let Some((_, victim_birth)) = prior_birth.filter(|_| parent_born) {
+                        consumed.push(creation_row(
+                            &rows,
+                            &victim_birth.path.0,
+                            old,
+                            Operation::Create,
+                            obs.tier == Tier::Lsm,
+                        )?);
+                    } else if earlier_victim {
+                        return None;
+                    } else {
+                        let image = unique(rows.get(to.as_path())?.iter().filter(|row| {
+                            matches!(&row.kind, CaptureEventKind::FilePreImage { source, inode, .. }
+                                if source.has_content() && *source != crate::FilePreImageSource::ShimRenameSubtree
+                                    && *inode == old)
+                        }))?;
+                        restore = Some(image.id);
+                        consumed.push(image.id);
+                        // A raw Create of a directory carrying the owed entry
+                        // supplies no authority to remove that directory.
+                        for ancestor in to.ancestors().skip(1) {
+                            let Some(stat) = probe.stat(ancestor) else {
+                                break;
+                            };
+                            for dir in rows.get(ancestor).into_iter().flatten() {
+                                if matches!(&dir.kind, CaptureEventKind::TreeOp(TreeOp::Create {
+                                    inode, kind: FileKind::Directory, ..
+                                }) if *inode == stat.inode)
+                                    && !out.creates.contains_key(&dir.id)
+                                {
+                                    consumed.push(dir.id);
+                                }
+                            }
+                        }
+                    }
+                } else if dst.before != State::Absent {
+                    return None;
+                }
+                for &row in rows.get(to.as_path())? {
+                    if consumed.contains(&row.id) {
+                        continue;
+                    }
+                    match &row.kind {
+                        // An earlier walk belongs to the directory moved away.
+                        CaptureEventKind::FilePreImage {
+                            source: crate::FilePreImageSource::ShimRenameSubtree,
+                            ..
+                        } => {}
+                        CaptureEventKind::FilePreImage { source, inode, .. }
+                            if restore.is_none()
+                                && source.has_content()
+                                && Some(*inode) == victim =>
+                        {
+                            consumed.push(row.id);
+                        }
+                        CaptureEventKind::TreeOp(TreeOp::Unlink {
+                            inode,
+                            kind: FileKind::Regular,
+                            ..
+                        }) if Some(*inode) == victim => consumed.push(row.id),
+                        CaptureEventKind::TreeOp(TreeOp::Create {
+                            inode,
+                            kind: FileKind::Regular,
+                            ..
+                        }) if restore.is_some() && Some(*inode) == victim => consumed.push(row.id),
+                        _ => return None,
+                    }
+                }
+                Some((
+                    LiveTransfer {
+                        from: from.clone(),
+                        to: to.clone(),
+                        from_parent,
+                        to_parent,
+                        object: *object,
+                        restore,
+                    },
+                    consumed,
+                ))
+            })();
+
+            if let Some((transfer, consumed)) = move_result {
+                out.transfers.push(transfer);
+                out.consumed.extend(consumed);
+            } else if probe.stat(from).is_none()
+                && probe.stat(to).is_some()
+                && !known_original_source(events, from, *object)
+            {
+                out.refused.insert(event.id, format!(
+                    "Cannot undo the move from {} to {}. Capture did not establish whether the source was created by the command.",
+                    from.display(), to.display(),
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn closed_slot(
+    boundaries: &HashMap<&Path, Vec<&EntryFact>>,
+    endpoint: &Endpoint,
+    end: State,
+) -> bool {
+    let Some(rows) = boundaries.get(endpoint.path.0.as_path()) else {
+        return false;
+    };
+    let at = |phase, expected| {
+        unique(rows.iter().filter(
+            |fact| matches!(fact, Fact::Boundary { phase: observed, .. } if *observed == phase),
+        ))
+        .is_some_and(|fact| {
+            matches!(fact, Fact::Boundary { parent, state, complete: true, .. }
+            if *parent == endpoint.parent && *state == expected)
+        })
+    };
+    at(BoundaryPhase::Start, State::Absent) && at(BoundaryPhase::End, end)
+}
+
+fn birth_at_slot<'a>(
+    matches: &[(&'a Obs, &'a Endpoint)],
+    slot: &Endpoint,
+) -> Option<(&'a Obs, &'a Endpoint)> {
+    unique(matches.iter().copied().filter(|(_, candidate)| {
+        candidate.parent == slot.parent && candidate.path.0.file_name() == slot.path.0.file_name()
+    }))
+}
+
+fn present(state: State) -> Option<(InodeRef, FileKindWire)> {
+    let State::Present(identity) = state else {
+        return None;
+    };
+    let object = inode(identity.id?);
+    (object.inode != 0).then_some((object, identity.kind?))
+}
+
+fn valid_observation(obs: &Obs) -> bool {
+    obs.phase == Phase::Success
+        && obs.errno.unwrap_or(0) == 0
+        && obs.serial != 0
+        && obs.pid.unwrap_or(0) != 0
+        && obs.tid.unwrap_or(0) != 0
+        && obs
+            .begin_ns
+            .zip(obs.end_ns)
+            .is_some_and(|(begin, end)| begin != 0 && begin <= end)
+}
+
+fn earlier(before: &Obs, after: &Obs) -> bool {
+    before.tier == after.tier
+        && before.clock == after.clock
+        && before.clock != Clock::Unknown
+        && (before.instance == after.instance || before.clock == Clock::KernelMonotonic)
+        && (before.tier != Tier::Lsm
+            || (before.instance == after.instance
+                && before.pid == after.pid
+                && before.tid == after.tid))
+        && before.end_ns < after.begin_ns
+}
+
+fn creation_row(
+    rows: &HashMap<&Path, Vec<&CaptureEvent>>,
+    path: &Path,
+    object: InodeRef,
+    op: Operation,
+    allow_marker: bool,
+) -> Option<EventId> {
+    let kind = if op == Operation::Mkdir {
+        FileKind::Directory
+    } else {
+        FileKind::Regular
+    };
+    unique(rows.get(path)?.iter().filter(|row| {
+        matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Create { inode, kind: observed, .. })
+            if observed == kind && (inode == object || (allow_marker && inode == InodeRef::new(0, 0))))
+    }))
+    .map(|row| row.id)
+}
+
+fn same_parent(a: &Path, b: &Path, probe: &dyn crate::StateProbe) -> bool {
+    a.parent() == b.parent()
+        || probe
+            .checked_parent_identity(a)
+            .ok()
+            .flatten()
+            .zip(probe.checked_parent_identity(b).ok().flatten())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn known_original_source(events: &[&CaptureEvent], path: &Path, object: InodeRef) -> bool {
+    events.iter().any(|event| {
+        matches!(&event.kind, CaptureEventKind::FilePreImage { path: saved, inode, source, .. }
+            if saved == path && *inode == object && source.is_trusted_pre_mutation())
+    })
+}

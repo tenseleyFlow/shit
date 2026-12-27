@@ -122,6 +122,10 @@ impl StateProbe for PlanningProbe<'_> {
         })
     }
 
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        self.probe.checked_parent_identity(path)
+    }
+
     fn content_hash(&self, path: &Path) -> Option<crate::BlobHash> {
         self.probe.content_hash(path)
     }
@@ -201,7 +205,12 @@ fn plan_inner(
     // inode), the same set redo plans from (see `rename_calls`).
     let mut adjusted = crate::rename_calls::live_events(events);
     adjusted.iter_mut().for_each(upgrade_legacy_xattr_record);
-    let mut live: Vec<&CaptureEvent> = adjusted.iter().collect();
+    let mut live: Vec<&CaptureEvent> = adjusted
+        .iter()
+        .filter(|event| {
+            command.ended_at.is_some() || !matches!(event.kind, CaptureEventKind::EntryEvidence(_))
+        })
+        .collect();
     // Reverse-chronological: latest events first.
     live.sort_by_key(|e| std::cmp::Reverse((e.ts, e.id)));
 
@@ -219,6 +228,47 @@ fn plan_inner(
     live.retain(|ev| {
         !kernel_births.consumed.contains(&ev.id) && !kernel_births.displaced.contains_key(&ev.id)
     });
+
+    let shim_births = crate::birth::LiveBirths::resolve(&live, probe);
+    let recovery_images: BTreeMap<_, _> = live.iter().map(|event| (event.id, *event)).collect();
+    let mut entry_guards = BTreeMap::new();
+    for transfer in &shim_births.transfers {
+        let guards = vec![
+            EntryGuard {
+                path: transfer.from.clone(),
+                parent: transfer.from_parent,
+                expected: EntryBinding::Absent,
+            },
+            EntryGuard {
+                path: transfer.to.clone(),
+                parent: transfer.to_parent,
+                expected: EntryBinding::Present {
+                    inode: transfer.object,
+                    kind: crate::FileKind::Regular,
+                },
+            },
+        ];
+        if let Some(image) = transfer.restore {
+            emit_displaced_image(
+                &mut nodes,
+                &mut entry_guards,
+                guards,
+                transfer.to_parent,
+                recovery_images[&image],
+            );
+        } else {
+            entry_guards.insert(nodes.len(), guards);
+            nodes.push(PlanNode {
+                op: InverseOp::Unlink {
+                    path: transfer.to.clone(),
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        }
+    }
+    live.retain(|event| !shim_births.consumed.contains(&event.id));
+    let transfer_nodes = nodes.len();
 
     // W01.B.fix-rename-coalescing — recognize atomic-rename / replace
     // patterns (git commit, vim :wq, sed -i, etc.) where a single
@@ -254,90 +304,74 @@ fn plan_inner(
         class.refused_unlinks.entry(unlink).or_insert(reason);
     }
 
-    let mut restored_scratch_creates = HashSet::new();
+    class
+        .proved_creates
+        .extend(shim_births.creates.keys().copied());
     for ev in &live {
-        if restored_scratch_creates.remove(&ev.id)
-            && let CaptureEventKind::TreeOp(TreeOp::Create {
-                path,
-                kind: crate::FileKind::Regular,
-                ..
-            }) = &ev.kind
-            && class.absent_pure_creates.contains(path)
-        {
+        if let Some(reason) = shim_births.refused.get(&ev.id) {
             nodes.push(PlanNode {
-                op: InverseOp::Unlink { path: path.clone() },
+                op: InverseOp::Refuse {
+                    class: "ambiguous-generation".into(),
+                    reason: reason.clone(),
+                    remediation: None,
+                },
                 cohort: 0,
                 conflict: None,
             });
-            continue;
-        }
-        let before = nodes.len();
-        emit_unless_skipped(ev, probe, store, &class, &mut nodes, &mut warnings);
-        // A pure Create normally has no inverse when its name is already
-        // gone. An emitted reverse rename puts that entry back. Remove it
-        // at the Create's original position in the reverse traversal.
-        if let Some(create) = class.scratch_rename_sources.get(&ev.id)
-            && nodes[before..]
-                .iter()
-                .any(|n| matches!(n.op, InverseOp::Rename { .. }))
-        {
-            restored_scratch_creates.insert(*create);
+        } else {
+            emit_unless_skipped(ev, probe, store, &class, &mut nodes, &mut warnings);
         }
     }
-    bracket_born_dirs(&live, probe, &mut nodes);
-    let mut entry_guards = BTreeMap::new();
+    // Independently proved live transfers operate on the post-command
+    // bindings. The remaining nodes may stage directories for older effects.
+    let mut remaining = nodes.split_off(transfer_nodes);
+    bracket_born_dirs(&live, &shim_births.creates, probe, &mut remaining);
+    nodes.append(&mut remaining);
+    for ev in &live {
+        if let CaptureEventKind::TreeOp(TreeOp::Create {
+            path, inode, kind, ..
+        }) = &ev.kind
+            && let Some(&parent) = shim_births.creates.get(&ev.id)
+        {
+            let mut unlinks = nodes.iter().enumerate().skip(transfer_nodes).filter(|(_, node)| {
+                matches!(&node.op, InverseOp::Unlink { path: removed } if removed == path)
+            });
+            if let Some((index, _)) = unlinks.next()
+                && unlinks.next().is_none()
+            {
+                entry_guards.entry(index).or_insert_with(|| {
+                    vec![EntryGuard {
+                        path: path.clone(),
+                        parent,
+                        expected: EntryBinding::Present {
+                            inode: *inode,
+                            kind: *kind,
+                        },
+                    }]
+                });
+            }
+        }
+    }
     for (event, binding) in displaced {
-        let CaptureEventKind::FilePreImage {
-            inode,
-            path,
-            blob,
-            meta,
-            ..
-        } = &event.kind
-        else {
-            continue;
-        };
-        entry_guards.insert(
-            nodes.len(),
-            vec![
-                EntryGuard {
-                    path: binding.from.clone(),
-                    parent: binding.source_parent,
-                    expected: EntryBinding::Absent,
-                },
-                EntryGuard {
-                    path: binding.to.clone(),
-                    parent: binding.dest_parent,
-                    expected: EntryBinding::Absent,
-                },
-            ],
-        );
-        nodes.push(PlanNode {
-            op: InverseOp::RestoreContent {
-                inode: *inode,
-                path: path.clone(),
-                blob: *blob,
+        let guards = vec![
+            EntryGuard {
+                path: binding.from.clone(),
+                parent: binding.source_parent,
+                expected: EntryBinding::Absent,
             },
-            cohort: 0,
-            conflict: None,
-        });
-        entry_guards.insert(
-            nodes.len(),
-            vec![EntryGuard {
+            EntryGuard {
                 path: binding.to.clone(),
                 parent: binding.dest_parent,
-                expected: EntryBinding::Restored { blob: *blob },
-            }],
-        );
-        nodes.push(PlanNode {
-            op: InverseOp::RestoreMetadata {
-                inode: *inode,
-                path: path.clone(),
-                target: meta.clone(),
+                expected: EntryBinding::Absent,
             },
-            cohort: 0,
-            conflict: None,
-        });
+        ];
+        emit_displaced_image(
+            &mut nodes,
+            &mut entry_guards,
+            guards,
+            binding.dest_parent,
+            event,
+        );
     }
 
     // DR-14: partition nodes into cohorts so the orchestrator's
@@ -352,6 +386,52 @@ fn plan_inner(
         warnings,
         entry_guards,
     }
+}
+
+fn emit_displaced_image(
+    nodes: &mut Vec<PlanNode>,
+    entry_guards: &mut BTreeMap<usize, Vec<EntryGuard>>,
+    guards: Vec<EntryGuard>,
+    parent: InodeRef,
+    event: &CaptureEvent,
+) {
+    let CaptureEventKind::FilePreImage {
+        inode,
+        path,
+        blob,
+        meta,
+        ..
+    } = &event.kind
+    else {
+        unreachable!("entry resolver selected a non-image event");
+    };
+    entry_guards.insert(nodes.len(), guards);
+    nodes.push(PlanNode {
+        op: InverseOp::RestoreContent {
+            inode: *inode,
+            path: path.to_owned(),
+            blob: *blob,
+        },
+        cohort: 0,
+        conflict: None,
+    });
+    entry_guards.insert(
+        nodes.len(),
+        vec![EntryGuard {
+            path: path.to_owned(),
+            parent,
+            expected: EntryBinding::Restored { blob: *blob },
+        }],
+    );
+    nodes.push(PlanNode {
+        op: InverseOp::RestoreMetadata {
+            inode: *inode,
+            path: path.to_owned(),
+            target: meta.clone(),
+        },
+        cohort: 0,
+        conflict: None,
+    });
 }
 
 /// #214, #215: directories undo has to pass through but no op recreates.
@@ -373,26 +453,22 @@ fn plan_inner(
 /// and ahead of any later ancestor removal. A removal is looked up at the path it was journaled
 /// at and at that path mapped back through earlier renames of its
 /// ancestors, since ops can land at either.
-fn bracket_born_dirs(live: &[&CaptureEvent], probe: &dyn StateProbe, nodes: &mut Vec<PlanNode>) {
+fn bracket_born_dirs(
+    live: &[&CaptureEvent],
+    proved_creates: &std::collections::HashMap<crate::EventId, InodeRef>,
+    probe: &dyn StateProbe,
+    nodes: &mut Vec<PlanNode>,
+) {
     use crate::metadata::FileKind;
 
     // Chronological.
     let events: Vec<&CaptureEvent> = live.iter().rev().copied().collect();
     let mut removed: Vec<(PathBuf, u32)> = Vec::new();
     let mut born: Vec<PathBuf> = Vec::new();
-    let mut walked_dirs = HashSet::new();
     let mut created_mode: std::collections::BTreeMap<PathBuf, u32> =
         std::collections::BTreeMap::new();
     for (i, e) in events.iter().enumerate() {
         let (path, mode, is_create) = match &e.kind {
-            CaptureEventKind::FilePreImage {
-                path,
-                source: FilePreImageSource::ShimRenameSubtree,
-                ..
-            } => {
-                walked_dirs.extend(path.ancestors().skip(1).map(Path::to_path_buf));
-                continue;
-            }
             CaptureEventKind::TreeOp(TreeOp::Unlink {
                 path,
                 kind: FileKind::Directory,
@@ -404,7 +480,7 @@ fn bracket_born_dirs(live: &[&CaptureEvent], probe: &dyn StateProbe, nodes: &mut
                 kind: FileKind::Directory,
                 mode,
                 ..
-            }) => (path, *mode, true),
+            }) if proved_creates.contains_key(&e.id) => (path, *mode, true),
             _ => continue,
         };
         let mut names = vec![path.clone()];
@@ -423,9 +499,7 @@ fn bracket_born_dirs(live: &[&CaptureEvent], probe: &dyn StateProbe, nodes: &mut
         }
         for n in names {
             if is_create {
-                // A dir-diff Create under a rename destination can describe
-                // a directory already present in the source's earlier walk.
-                if !born.contains(&n) && (&n == path || !walked_dirs.contains(&n)) {
+                if !born.contains(&n) {
                     born.push(n.clone());
                 }
                 created_mode.insert(n, mode);
@@ -685,9 +759,7 @@ fn is_flags_only_event(ev: &CaptureEvent) -> bool {
 struct EventClassification {
     atomic_replace_paths: HashSet<PathBuf>,
     transient_paths: HashSet<PathBuf>,
-    absent_pure_creates: HashSet<PathBuf>,
-    scratch_rename_sources: std::collections::HashMap<crate::EventId, crate::EventId>,
-    scratch_renames_to_reverse: HashSet<crate::EventId>,
+    proved_creates: HashSet<crate::EventId>,
     rename_subsumed_creates: HashSet<PathBuf>,
     /// M03.x.OPEN-UNDO — paths that have BOTH a `FilePreImage` AND a
     /// `TreeOp::Create` in the same command, but NO matching
@@ -911,16 +983,12 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     // example: git renames .git/index.lock → .git/index; the pump
     // captures only Create(index.lock), missing its Unlink. The user's
     // expectation is the lock path stays gone — same as transient.
-    let mut absent_pure_creates = HashSet::new();
     for p in &creates {
         if unlinks.contains(p) {
             continue;
         }
         if probe.stat(p).is_none() {
             transient.insert(p.clone());
-            if !pre_images.contains(p) {
-                absent_pure_creates.insert(p.clone());
-            }
         }
     }
     // M03.x.OPEN-UNDO — Create + PreImage with NO Unlink, path EXISTS
@@ -1142,31 +1210,10 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     dropped_events.extend(disproved);
     dropped_events.extend(duplicate_device_unlinks);
     dropped_events.extend(symlink_removal_markers(&chrono));
-    let independent_creates = independent_creates(&chrono);
-    let mut scratch_rename_sources = provenance.scratch_rename_sources;
-    scratch_rename_sources.retain(|_, create| independent_creates.contains(create));
-    let mut scratch_renames_to_reverse = renames_over_earlier_walks(
-        &chrono,
-        &atomic,
-        &scratch_rename_sources,
-        &independent_creates,
-    );
-    for (rename, image) in scratch_replacements_in_born_dirs(
-        &chrono,
-        &atomic,
-        &scratch_rename_sources,
-        &independent_creates,
-        probe,
-    ) {
-        scratch_renames_to_reverse.insert(rename);
-        dropped_events.insert(image);
-    }
     EventClassification {
         atomic_replace_paths: atomic,
         transient_paths: transient,
-        absent_pure_creates,
-        scratch_rename_sources,
-        scratch_renames_to_reverse,
+        proved_creates: HashSet::new(),
         rename_subsumed_creates,
         spurious_creates_with_preimage,
         hardlink_live_paths,
@@ -1175,187 +1222,6 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
         paired_flags_shims: HashSet::new(),
         dropped_events,
         refused_unlinks: provenance.refused_unlinks,
-    }
-}
-
-/// A Create reported at or below an earlier rename destination may be
-/// the directory watcher discovering an entry the rename carried there.
-/// Its inode cannot distinguish discovery from birth. Leave it out of
-/// the scratch rules unless its birth is independent of those reports.
-fn independent_creates(events: &[&CaptureEvent]) -> HashSet<crate::EventId> {
-    let mut rename_destinations = HashSet::new();
-    let mut creates = HashSet::new();
-    for event in events {
-        match &event.kind {
-            CaptureEventKind::TreeOp(TreeOp::Rename { to, .. }) => {
-                rename_destinations.insert(to.as_path());
-            }
-            CaptureEventKind::TreeOp(TreeOp::Create { path, .. })
-                if !path.ancestors().any(|p| rename_destinations.contains(p)) =>
-            {
-                creates.insert(event.id);
-            }
-            _ => {}
-        }
-    }
-    creates
-}
-
-/// A walk at the old location of a directory is a backup of that tree.
-/// It cannot stand in for a reverse rename into a different directory
-/// later created at the same name (pip's temporary bytecode files).
-fn renames_over_earlier_walks(
-    events: &[&CaptureEvent],
-    atomic_paths: &HashSet<PathBuf>,
-    scratch_sources: &std::collections::HashMap<crate::EventId, crate::EventId>,
-    independent_creates: &HashSet<crate::EventId>,
-) -> HashSet<crate::EventId> {
-    let mut renames = HashSet::new();
-    for (i, event) in events.iter().enumerate() {
-        let CaptureEventKind::TreeOp(TreeOp::Rename { to, .. }) = &event.kind else {
-            continue;
-        };
-        if !scratch_sources.contains_key(&event.id) || !atomic_paths.contains(to) {
-            continue;
-        }
-        let Some((birth, parent)) =
-            events[..i]
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(i, event)| match &event.kind {
-                    CaptureEventKind::TreeOp(TreeOp::Create {
-                        path,
-                        kind: crate::FileKind::Directory,
-                        ..
-                    }) if to != path && to.starts_with(path) => Some((i, path)),
-                    _ => None,
-                })
-        else {
-            continue;
-        };
-        if !independent_creates.contains(&events[birth].id) {
-            continue;
-        }
-        let Some(moved) = events[..birth].iter().rposition(|event| {
-            matches!(
-                &event.kind,
-                CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. })
-                    if parent.starts_with(from) && !parent.starts_with(to)
-            )
-        }) else {
-            continue;
-        };
-        let is_destination_image = |event: &&CaptureEvent| {
-            matches!(
-                &event.kind,
-                CaptureEventKind::FilePreImage { path, source, .. } if path == to && source.has_content()
-            )
-        };
-        if events[birth + 1..i]
-            .iter()
-            .any(|event| event_touches_name(event, to))
-        {
-            continue;
-        }
-        if events[..moved].iter().any(|event| {
-            matches!(
-                &event.kind,
-                CaptureEventKind::FilePreImage {
-                    path, source: FilePreImageSource::ShimRenameSubtree, ..
-                } if path == to
-            )
-        }) && !events[moved + 1..].iter().any(is_destination_image)
-        {
-            renames.insert(event.id);
-        }
-    }
-    renames
-}
-
-/// An atomic write can overwrite a file installed earlier in the same
-/// command, as pip does with RECORD. When both files were created in the
-/// same verified new directory, the overwrite's destination snapshot
-/// holds intermediate bytes. The rename and the temp's Create can be
-/// reversed without restoring that intermediate destination.
-fn scratch_replacements_in_born_dirs(
-    events: &[&CaptureEvent],
-    atomic_paths: &HashSet<PathBuf>,
-    scratch_sources: &std::collections::HashMap<crate::EventId, crate::EventId>,
-    independent_creates: &HashSet<crate::EventId>,
-    probe: &dyn StateProbe,
-) -> Vec<(crate::EventId, crate::EventId)> {
-    let mut replacements = Vec::new();
-    for (i, rename) in events.iter().enumerate() {
-        let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) = &rename.kind else {
-            continue;
-        };
-        let Some(source_birth) = scratch_sources.get(&rename.id) else {
-            continue;
-        };
-        let Some(parent) = to.parent() else {
-            continue;
-        };
-        if Some(parent) != from.parent() || !atomic_paths.contains(to) {
-            continue;
-        }
-        let Some(dir_birth) = events[..i].iter().rposition(|event| matches!(
-            &event.kind,
-            CaptureEventKind::TreeOp(TreeOp::Create { inode, path, kind: crate::FileKind::Directory, .. })
-                if path == parent && *inode != InodeRef::new(0, 0)
-                    && probe.stat(parent).is_some_and(|stat| stat.inode == *inode)
-        )) else {
-            continue;
-        };
-        if !independent_creates.contains(&events[dir_birth].id) {
-            continue;
-        }
-        let mut images = events.iter().enumerate().filter(|(_, event)| matches!(
-            &event.kind,
-            CaptureEventKind::FilePreImage { path, source, .. } if path == to && source.has_content()
-        ));
-        let Some((image_index, image)) = images.next() else {
-            continue;
-        };
-        if images.next().is_some()
-            || !(dir_birth < image_index && image_index < i)
-            || image.ts != rename.ts
-        {
-            continue;
-        }
-        let CaptureEventKind::FilePreImage {
-            inode,
-            source: FilePreImageSource::ShimPreMutation,
-            ..
-        } = &image.kind
-        else {
-            continue;
-        };
-        let born = &events[dir_birth + 1..image_index];
-        let dest_created = born
-            .iter()
-            .rev()
-            .find(|event| event_touches_name(event, to));
-        if born.iter().any(|event| event.id == *source_birth)
-            && dest_created.is_some_and(|event| independent_creates.contains(&event.id) && matches!(
-                &event.kind,
-                CaptureEventKind::TreeOp(TreeOp::Create { inode: created, kind: crate::FileKind::Regular, .. })
-                    if created == inode || *created == InodeRef::new(0, 0)
-            ))
-        {
-            replacements.push((rename.id, image.id));
-        }
-    }
-    replacements
-}
-
-fn event_touches_name(event: &CaptureEvent, name: &Path) -> bool {
-    match &event.kind {
-        CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) => {
-            name.starts_with(from) || name.starts_with(to)
-        }
-        CaptureEventKind::TreeOp(TreeOp::Link { target, .. }) => name == target,
-        _ => event_path(event).is_some_and(|path| path == name),
     }
 }
 
@@ -1541,7 +1407,6 @@ struct Provenance {
     /// Paths unlinked while they held an entry a rename had moved there
     /// from a path with no Create earlier in the command.
     unlinked_moved_data: HashSet<PathBuf>,
-    scratch_rename_sources: std::collections::HashMap<crate::EventId, crate::EventId>,
     /// See [`EventClassification::dropped_events`].
     dropped_events: HashSet<crate::events::EventId>,
     /// See [`EventClassification::refused_unlinks`].
@@ -1636,14 +1501,6 @@ impl Provenance {
                         None => None,
                     };
                     let mut h = moved.unwrap_or_default();
-                    if h.born
-                        && !h.carried
-                        && h.renames.is_empty()
-                        && h.pre_images.is_empty()
-                        && let Some(create) = h.creates.first()
-                    {
-                        out.scratch_rename_sources.insert(ev.id, *create);
-                    }
                     h.renames.push(ev.id);
                     h.moved_from = Some(from.clone());
                     if let Some(old) = live.insert(to.clone(), h) {
@@ -2731,7 +2588,7 @@ fn emit_for_tree_op(
             // file back to its origin; an Unlink inverse here would
             // either race and delete the moved-back file or beat the
             // rename to it and leave the original location empty.
-            if rename_subsumed_creates.contains(path) {
+            if rename_subsumed_creates.contains(path) && !class.proved_creates.contains(&id) {
                 return;
             }
             // M03.x.OPEN-UNDO: FSEvents-on-macOS race — Create observed
@@ -2829,8 +2686,7 @@ fn emit_for_tree_op(
             // classify as transient (no inverse) and whose path is
             // gone at undo time anyway. Same suppression principle as
             // TreeOp::Create above.
-            if atomic_replace_paths.contains(to) && !class.scratch_renames_to_reverse.contains(&id)
-            {
+            if atomic_replace_paths.contains(to) {
                 return;
             }
             // Inverse of `from -> to` is `to -> from`.

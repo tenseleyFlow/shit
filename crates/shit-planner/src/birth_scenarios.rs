@@ -306,3 +306,336 @@ fn ambiguous_lock_birth_refuses_before_dispatch() {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum RenameImage {
+    Shim,
+    Helper,
+}
+
+fn shim_observation(sim: &Sim, op: Operation) -> Observation<EvidencePath> {
+    Observation {
+        tier: Tier::Preload,
+        instance: 1,
+        stream: 0,
+        serial: sim.next,
+        pid: Some(1),
+        tid: Some(1),
+        call_id: None,
+        clock: Clock::KernelMonotonic,
+        begin_ns: Some(sim.next * 10),
+        end_ns: Some(sim.next * 10 + 1),
+        native_id: None,
+        op,
+        phase: Phase::Success,
+        errno: Some(0),
+        flags: 0,
+        from: None,
+        to: None,
+        fields: 0,
+    }
+}
+
+fn endpoint_at(path: &Path, before: State, after: State) -> Endpoint<EvidencePath> {
+    let parent = std::fs::metadata(path.parent().unwrap()).unwrap();
+    Endpoint {
+        path: EvidencePath(path.to_owned()),
+        parent: Some(Id {
+            dev: parent.dev(),
+            inode: parent.ino(),
+        }),
+        before,
+        after,
+    }
+}
+
+fn recorded_state(path: &Path) -> State {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => State::Present(Identity {
+            id: Some(Id {
+                dev: meta.dev(),
+                inode: meta.ino(),
+            }),
+            kind: Some(if meta.is_dir() {
+                FileKindWire::Directory
+            } else {
+                FileKindWire::Regular
+            }),
+            links: Some(meta.nlink()),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Absent,
+        Err(e) => panic!("Cannot observe {}: {e}", path.display()),
+    }
+}
+
+impl Sim {
+    pub(super) fn recorded_mkdir(&mut self, rel: &str) {
+        let path = self.p(rel);
+        assert_eq!(recorded_state(&path), State::Absent);
+        let mut obs = shim_observation(self, Operation::Mkdir);
+        self.mkdir(rel);
+        obs.to = Some(endpoint_at(&path, State::Absent, recorded_state(&path)));
+        self.emit(CaptureEventKind::EntryEvidence(Fact::Birth {
+            obs: Box::new(obs),
+        }));
+    }
+
+    pub(super) fn recorded_write(&mut self, rel: &str, bytes: &[u8]) {
+        use std::io::Write;
+        let path = self.p(rel);
+        let mut obs = shim_observation(self, Operation::Create);
+        let mut fd = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        fd.write_all(bytes).unwrap();
+        let meta = fd.metadata().unwrap();
+        self.emit(CaptureEventKind::TreeOp(TreeOp::Create {
+            inode: InodeRef::new(meta.dev(), meta.ino()),
+            path: path.clone(),
+            kind: FileKind::Regular,
+            mode: meta.mode(),
+        }));
+        obs.to = Some(endpoint_at(&path, State::Absent, recorded_state(&path)));
+        self.emit(CaptureEventKind::EntryEvidence(Fact::Birth {
+            obs: Box::new(obs),
+        }));
+    }
+
+    pub(super) fn recorded_move(&mut self, from: &str, to: &str, image: RenameImage) {
+        let src = self.p(from);
+        let dst = self.p(to);
+        let incoming = recorded_state(&src);
+        let displaced = recorded_state(&dst);
+        let object = Sim::inode_of(&src);
+        let mut obs = shim_observation(self, Operation::Rename);
+        let split = self.events.len();
+        if matches!(image, RenameImage::Shim) && dst.is_file() {
+            self.pre_image(&dst, FilePreImageSource::ShimPreMutation);
+            std::fs::rename(&src, &dst).unwrap();
+            self.emit(CaptureEventKind::TreeOp(TreeOp::Rename {
+                from: src.clone(),
+                to: dst.clone(),
+                inode: object,
+            }));
+        } else {
+            self.mv(from, to);
+        }
+        obs.from = Some(endpoint_at(&src, incoming, recorded_state(&src)));
+        obs.to = Some(endpoint_at(&dst, displaced, recorded_state(&dst)));
+        assert_eq!(recorded_state(&dst), incoming);
+        if matches!(image, RenameImage::Shim) {
+            let call_id = obs.serial;
+            obs.call_id = Some(call_id);
+            let events = self.events[split..].iter().map(|ev| ev.id).collect();
+            self.emit(CaptureEventKind::RenameCall {
+                pid: 1,
+                call_id,
+                events,
+            });
+            self.emit(CaptureEventKind::RenameOutcome {
+                pid: 1,
+                call_id,
+                errno: 0,
+                source: object,
+            });
+        }
+        self.emit(CaptureEventKind::EntryEvidence(Fact::Transfer {
+            obs: Box::new(obs),
+        }));
+    }
+}
+
+fn journal_diff(sim: &mut Sim, name: &str, kind: FileKind) {
+    let path = sim.p(name);
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Create {
+        inode: Sim::inode_of(&path),
+        mode: std::fs::symlink_metadata(&path).unwrap().mode(),
+        path,
+        kind,
+    }));
+}
+
+fn check_birth_request(
+    sim: &Sim,
+    split: Option<usize>,
+    expected: &BTreeMap<PathBuf, Entry>,
+    exact: bool,
+) {
+    let post = sim.snapshot();
+    let mut record = command_record();
+    let commands = if let Some(split) = split {
+        let old = record.clone();
+        record.command.seq += 1;
+        let mut newer = sim.events[split..].to_vec();
+        for row in &mut newer {
+            row.command = record.command;
+        }
+        vec![(record, newer), (old, sim.events[..split].to_vec())]
+    } else {
+        vec![(record, sim.events.clone())]
+    };
+    for dry_run in [true, false] {
+        let reports = run_undo_request(
+            commands.clone(),
+            &sim.store,
+            &sim.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&sim.blobs),
+            &UndoOptions {
+                dry_run,
+                ..UndoOptions::default()
+            },
+        );
+        assert!(
+            if exact {
+                reports.iter().all(crate::ExecutionReport::fully_applied)
+            } else {
+                reports.iter().any(|r| !r.records.is_empty())
+                    && reports
+                        .iter()
+                        .flat_map(|r| &r.records)
+                        .all(|r| matches!(r.op, crate::InverseOp::Refuse { .. }))
+            },
+            "{reports:#?}"
+        );
+        assert_eq!(
+            &sim.snapshot(),
+            if dry_run || !exact { &post } else { expected }
+        );
+    }
+}
+
+#[test]
+fn r2_diff_child_and_aliases_refuse_without_a_birth() {
+    for spelling in ["parent", "alias", "PARENT"] {
+        for split in [false, true] {
+            let mut sim = Sim::new();
+            sim.seed_dir("parent/d", 0o755);
+            sim.seed_file("parent/d/f", b"precious", 0o644);
+            std::os::unix::fs::symlink("parent", sim.p("alias")).unwrap();
+            if spelling == "PARENT" && !sim.p(spelling).exists() {
+                continue;
+            }
+            let before = sim.snapshot();
+            sim.mv_walk_skipping(
+                &format!("{spelling}/d"),
+                &format!("{spelling}/e"),
+                Some(&format!("{spelling}/d/f")),
+            );
+            let cut = sim.events.len();
+            journal_diff(&mut sim, "parent/e/f", FileKind::Regular);
+            sim.mv(&format!("{spelling}/e/f"), "out");
+            check_birth_request(&sim, split.then_some(cut), &before, false);
+        }
+    }
+}
+
+#[test]
+fn r2_birth_keeps_the_original_image() {
+    for exact in [false, true] {
+        for split in [false, true] {
+            let mut sim = Sim::new();
+            sim.seed_dir("d/one", 0o755);
+            sim.seed_file("d/one/f", b"original", 0o640);
+            let before = sim.snapshot();
+            sim.mv_walk_skipping("d", "e", Some("d/one/f"));
+            let cut = sim.events.len();
+            journal_diff(&mut sim, "e/one", FileKind::Directory);
+            journal_diff(&mut sim, "e/one/f", FileKind::Regular);
+            sim.recorded_write("e/one/t", b"scratch");
+            sim.recorded_move("e/one/t", "e/one/f", RenameImage::Shim);
+            if !exact {
+                sim.events
+                    .retain(|event| !matches!(event.kind, CaptureEventKind::EntryEvidence(_)));
+            }
+            check_birth_request(&sim, split.then_some(cut), &before, exact);
+        }
+    }
+}
+
+#[test]
+fn r2_atomic_releases_only_the_proved_intermediate_image() {
+    for capture in [RenameImage::Shim, RenameImage::Helper] {
+        for exact in [false, true] {
+            let mut sim = Sim::new();
+            let before = sim.snapshot();
+            sim.recorded_mkdir("d");
+            sim.recorded_write("d/f", b"first");
+            sim.recorded_write("d/t", b"second");
+            sim.recorded_move("d/t", "d/f", capture);
+            let cut = sim.events.len();
+            sim.write("unrelated", b"x");
+            if !exact {
+                sim.events
+                    .retain(|event| !matches!(event.kind, CaptureEventKind::EntryEvidence(_)));
+            }
+            let cut = if exact { cut } else { sim.events.len() - 1 };
+            check_birth_request(&sim, Some(cut), &before, exact);
+        }
+    }
+}
+
+#[test]
+fn real_child_birth_survives_ancestor_rename_in_either_command() {
+    for exact in [false, true] {
+        for split in [false, true] {
+            let mut sim = Sim::new();
+            sim.seed_dir("d", 0o755);
+            let before = sim.snapshot();
+            sim.mv("d", "e");
+            let cut = sim.events.len();
+            sim.recorded_write("e/f", b"scratch");
+            sim.recorded_move("e/f", "out", RenameImage::Shim);
+            if !exact {
+                sim.events
+                    .retain(|event| !matches!(event.kind, CaptureEventKind::EntryEvidence(_)));
+            }
+            check_birth_request(&sim, split.then_some(cut), &before, exact);
+        }
+    }
+}
+
+#[test]
+fn birth_follows_the_parent_through_an_alternate_spelling() {
+    for spelling in ["alias", "PARENT"] {
+        for exact in [true, false] {
+            let mut sim = Sim::new();
+            sim.seed_dir("parent/d", 0o755);
+            std::os::unix::fs::symlink("parent", sim.p("alias")).unwrap();
+            if spelling == "PARENT" && !sim.p(spelling).exists() {
+                continue;
+            }
+            let before = sim.snapshot();
+            sim.mv(&format!("{spelling}/d"), &format!("{spelling}/e"));
+            let split = sim.events.len();
+            sim.recorded_write("parent/e/f", b"scratch");
+            sim.recorded_move(&format!("{spelling}/e/f"), "out", RenameImage::Shim);
+            if !exact {
+                sim.events
+                    .retain(|event| !matches!(event.kind, CaptureEventKind::EntryEvidence(_)));
+            }
+            check_birth_request(&sim, Some(split), &before, exact);
+        }
+    }
+}
+
+#[test]
+fn real_nested_birth_releases_the_intermediate_bytes() {
+    for exact in [true, false] {
+        let mut sim = Sim::new();
+        sim.seed_dir("d", 0o755);
+        let before = sim.snapshot();
+        sim.mv("d", "e");
+        sim.recorded_mkdir("e/sub");
+        sim.recorded_write("e/sub/f", b"first");
+        sim.recorded_write("e/sub/temp", b"second");
+        sim.recorded_move("e/sub/temp", "e/sub/f", RenameImage::Shim);
+        if !exact {
+            sim.events
+                .retain(|event| !matches!(event.kind, CaptureEventKind::EntryEvidence(_)));
+        }
+        check_birth_request(&sim, None, &before, exact);
+    }
+}

@@ -590,6 +590,17 @@ impl StateProbe for ProjectedState<'_> {
         Ok(Some(stat))
     }
 
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        let path = self.resolve_key(path, false, true)?;
+        match path.parent() {
+            Some(parent) => Ok(self
+                .entry_at_key(parent)?
+                .filter(|entry| is_dir(&entry.stat))
+                .map(|entry| entry.stat.inode)),
+            None => Ok(None),
+        }
+    }
+
     fn content_hash(&self, path: &Path) -> Option<BlobHash> {
         self.checked_content_hash(path).ok().flatten()
     }

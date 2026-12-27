@@ -75,6 +75,18 @@ impl StateProbe for LiveStateProbe {
         Ok(Some(ProbeStat { inode, meta: fm }))
     }
 
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        match std::fs::metadata(parent) {
+            Ok(meta) => Ok(meta.is_dir().then(|| InodeRef::new(meta.dev(), meta.ino()))),
+            Err(err) if absent(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn content_hash(&self, path: &Path) -> Option<BlobHash> {
         self.checked_content_hash(path).ok().flatten()
     }

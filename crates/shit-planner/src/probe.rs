@@ -22,6 +22,19 @@ pub trait StateProbe {
         Ok(self.stat(path))
     }
 
+    /// Identity of the directory through which the final component resolves.
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        match path.parent() {
+            Some(parent) => Ok(self
+                .checked_stat(parent)?
+                .filter(|stat| {
+                    crate::FileKind::from_mode(stat.meta.mode) == Some(crate::FileKind::Directory)
+                })
+                .map(|stat| stat.inode)),
+            None => Ok(None),
+        }
+    }
+
     /// Hash the current content of the path (blake3). Returns `None` when
     /// the path doesn't exist or isn't a regular file.
     fn content_hash(&self, path: &Path) -> Option<BlobHash>;

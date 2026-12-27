@@ -377,12 +377,27 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 });
                 continue;
             }
+            if let Some(guards) = plan.entry_guards.get(&op_index)
+                && guards
+                    .iter()
+                    .any(|guard| matches!(guard.expected, EntryBinding::Restored { .. }))
+                && !content_dependency(&plan.nodes, op_index)
+                    .is_some_and(|index| preflight.file_effects.contains(&index))
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "entry-binding-mismatch",
+                    "the selected metadata restore requires its content restore".into(),
+                    None,
+                ));
+                continue;
+            }
             if let Some(reason) = plan
                 .entry_guards
                 .get(&op_index)
                 .into_iter()
                 .flatten()
-                .find_map(|guard| verify_entry_guard(state, guard).err())
+                .find_map(|guard| verify_entry_guard(state, guard, None).err())
             {
                 preflight.records[op_index] = Some(refusal_record(
                     op_index,
@@ -583,6 +598,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<Option<ExecutionRecord>> = vec![None; plan.nodes.len()];
         let mut aborted = false;
+        let restored = Mutex::new(std::collections::HashMap::new());
 
         // Group node indices by cohort. We rely on the planner's
         // topological order: cohorts appear in non-decreasing order
@@ -603,8 +619,8 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 let cap = max_parallel.max(1);
 
                 let preflight = &preflight;
+                let restored = &restored;
                 for op_index in cohort_indices.iter().copied() {
-                    let node = &plan.nodes[op_index];
                     let sem = std::sync::Arc::clone(&semaphore);
                     let records_slot = &records_slot;
                     let abort_flag = &abort_flag;
@@ -622,14 +638,8 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                             drop(g);
                             std::thread::yield_now();
                         }
-                        let record = self.execute_one(
-                            op_index,
-                            node,
-                            plan.entry_guards.get(&op_index).map_or(&[], Vec::as_slice),
-                            preflight,
-                            dry_run,
-                            policy,
-                        );
+                        let record =
+                            self.execute_one(plan, op_index, preflight, restored, dry_run, policy);
                         // Track whether this record triggers abort.
                         if matches!(policy, ConflictPolicy::Abort)
                             && matches!(
@@ -682,16 +692,22 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
     /// 2. `precondition_conflict(op)` (existence/inode checks).
     fn execute_one(
         &self,
+        plan: &UndoPlan,
         op_index: usize,
-        node: &PlanNode,
-        entry_guards: &[EntryGuard],
         preflight: &Preflight,
+        restored: &Mutex<std::collections::HashMap<std::path::PathBuf, crate::InodeRef>>,
         dry_run: bool,
         policy: ConflictPolicy,
     ) -> ExecutionRecord {
         if let Some(record) = &preflight.records[op_index] {
             return record.clone();
         }
+        let node = &plan.nodes[op_index];
+        let entry_guards = plan
+            .entry_guards
+            .get(&op_index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let op = &node.op;
         if self.filtered_out(op) {
             return ExecutionRecord {
@@ -708,9 +724,17 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             };
         }
         if !dry_run
-            && let Some(reason) = entry_guards
-                .iter()
-                .find_map(|guard| verify_entry_guard(self.probe, guard).err())
+            && let Some(reason) = entry_guards.iter().find_map(|guard| {
+                let actual = restored.lock().unwrap().get(&guard.path).copied();
+                if matches!(guard.expected, EntryBinding::Restored { .. }) && actual.is_none() {
+                    Some(format!(
+                        "{}: corresponding content restore did not create an entry",
+                        guard.path.display()
+                    ))
+                } else {
+                    verify_entry_guard(self.probe, guard, actual).err()
+                }
+            })
         {
             return ExecutionRecord {
                 op_index,
@@ -734,6 +758,13 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             (Some(c), ConflictPolicy::Abort) => ExecutionOutcome::Conflict { kind: c.clone() },
         };
         let outcome_kind = OutcomeKind::from_outcome(&outcome);
+        if outcome_kind == OutcomeKind::Applied
+            && !entry_guards.is_empty()
+            && let InverseOp::RestoreContent { path, .. } = op
+            && let Ok(Some(stat)) = self.probe.checked_stat(path)
+        {
+            restored.lock().unwrap().insert(path.clone(), stat.inode);
+        }
         let detail = match &outcome {
             ExecutionOutcome::AppliedWithNote { note }
             | ExecutionOutcome::WouldApplyWithNote { note } => Some(note.clone()),
@@ -775,20 +806,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<ExecutionRecord> = Vec::with_capacity(plan.nodes.len());
 
-        for (op_index, node) in plan.nodes.iter().enumerate() {
+        let restored = Mutex::new(std::collections::HashMap::new());
+        for op_index in 0..plan.nodes.len() {
             // DR-64 fault-injection: crash between serial ops. On
             // restart, the exec log is the source of truth for what
             // was already applied; the recovery path re-runs the
             // plan starting after the last recorded record.
             shit_proto::fault_inject::maybe_inject("orchestrator.run.before_op");
-            let record = self.execute_one(
-                op_index,
-                node,
-                plan.entry_guards.get(&op_index).map_or(&[], Vec::as_slice),
-                preflight,
-                dry_run,
-                policy,
-            );
+            let record = self.execute_one(plan, op_index, preflight, &restored, dry_run, policy);
             shit_proto::fault_inject::maybe_inject("orchestrator.run.after_op");
             let outcome_kind = record.outcome_kind;
             records.push(record);
@@ -823,16 +848,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
     }
 }
 
-fn verify_entry_guard(probe: &dyn StateProbe, guard: &EntryGuard) -> Result<(), String> {
+fn verify_entry_guard(
+    probe: &dyn StateProbe,
+    guard: &EntryGuard,
+    restored: Option<crate::InodeRef>,
+) -> Result<(), String> {
     let path = &guard.path;
     let check = || -> std::io::Result<bool> {
-        let Some(parent) = path.parent() else {
-            return Ok(false);
-        };
-        if !probe
-            .checked_stat(parent)?
-            .is_some_and(|stat| stat.inode == guard.parent && is_dir(&stat))
-        {
+        if probe.checked_parent_identity(path)? != Some(guard.parent) {
             return Ok(false);
         }
         let entry = probe.checked_stat(path)?;
@@ -844,6 +867,7 @@ fn verify_entry_guard(probe: &dyn StateProbe, guard: &EntryGuard) -> Result<(), 
             EntryBinding::Restored { blob } => {
                 entry.is_some_and(|stat| {
                     crate::FileKind::from_mode(stat.meta.mode) == Some(crate::FileKind::Regular)
+                        && restored.is_none_or(|inode| inode == stat.inode)
                 }) && probe.checked_content_hash(path)? == Some(blob)
             }
         })
