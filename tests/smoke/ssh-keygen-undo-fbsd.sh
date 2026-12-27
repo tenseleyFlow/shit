@@ -86,15 +86,16 @@ sleep 0.5
     --session "${SESSION}" --seq 1 --exit-code 0 --sock "${SHIT_HOOK_SOCK}"
 sleep 1.0
 
-for key in "${KEY_PRIV}" "${KEY_PUB}"; do
-    key_sql="${key//\'/\'\'}"
+key_priv_sql="${KEY_PRIV//\'/\'\'}"
+key_pub_sql="${KEY_PUB//\'/\'\'}"
+for key_sql in "${key_priv_sql}" "${key_pub_sql}"; do
     creates="$(smoke_journal_count "discriminant = 'TreeOpCreate' AND path = '${key_sql}'")"
-    [ "${creates}" -eq 1 ] || smoke_fail "expected one Create event for ${key}; got ${creates}"
+    [ "${creates}" -eq 1 ] || smoke_fail "expected one Create event for ${key_sql}; got ${creates}"
 done
 # The shim can publish a birth receipt alongside each Create. Check the
-# mutation rows directly for the /dev/null regression.
-dev_creates="$(smoke_journal_count "discriminant = 'TreeOpCreate' AND path GLOB '/dev/*'")"
-[ "${dev_creates}" -eq 0 ] || smoke_fail "unexpected ${dev_creates} Create events under /dev"
+# recorded paths and kinds directly for the /dev/null regression.
+unexpected="$(smoke_journal_count "path IS NULL OR path NOT IN ('${key_priv_sql}', '${key_pub_sql}') OR discriminant NOT IN ('TreeOpCreate', 'EntryEvidence')")"
+[ "${unexpected}" -eq 0 ] || smoke_fail "unexpected ${unexpected} journal rows outside the two key creates and birth receipts"
 
 smoke_log "running: shit undo --yes"
 set +e
