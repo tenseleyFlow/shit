@@ -519,6 +519,65 @@ fn journal_diff(sim: &mut Sim, name: &str, kind: FileKind) {
     }));
 }
 
+fn record_kernel_mkdir(sim: &mut Sim, name: &str) {
+    sim.mkdir(name);
+    let CaptureEventKind::TreeOp(TreeOp::Create { mode, .. }) =
+        &mut sim.events.last_mut().unwrap().kind
+    else {
+        unreachable!("mkdir did not journal a directory creation");
+    };
+    *mode &= 0o7777;
+}
+
+#[test]
+fn image_below_mkdir_without_a_birth_or_arrival_refuses() {
+    let mut sim = Sim::new();
+    sim.seed_dir("d", 0o755);
+    sim.seed_file("f", b"original", 0o644);
+    record_kernel_mkdir(&mut sim, "d/sub");
+    let directory = sim.p("d/sub");
+    let inode = Sim::inode_of(&directory);
+    std::fs::rename(sim.p("f"), sim.p("d/sub/f")).unwrap();
+    sim.rm_rf("d/sub/f");
+    std::fs::remove_dir(&directory).unwrap();
+    // The same journal shape as the hook-only replay: no rename
+    // and a mode-zero removal at the temporary directory inode.
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Unlink {
+        path: directory,
+        inode,
+        kind: FileKind::Regular,
+        mode: 0,
+    }));
+
+    let post = sim.snapshot();
+    let reports = run_request(&sim, false, ConflictPolicy::Abort);
+    assert_request_refused(&reports, "ambiguous-generation");
+    assert_eq!(sim.snapshot(), post);
+}
+
+#[test]
+fn images_below_a_directory_that_arrived_by_rename_restore() {
+    let mut sim = Sim::new();
+    sim.seed_dir("source", 0o755);
+    sim.seed_file("source/f", b"original", 0o644);
+    let before = sim.snapshot();
+    sim.mv("source", "arrived");
+    sim.write("arrived/f", b"new bytes");
+    assert_restored(&sim, &before);
+}
+
+#[test]
+fn an_image_of_a_proved_new_file_below_mkdir_does_not_prevent_removal() {
+    let mut sim = Sim::new();
+    let before = sim.snapshot();
+    sim.recorded_mkdir("d");
+    sim.recorded_write("d/f", b"created");
+    let path = sim.p("d/f");
+    sim.recorded_image(&path, Clock::KernelMonotonic);
+    std::fs::write(path, b"new bytes").unwrap();
+    assert_restored(&sim, &before);
+}
+
 fn check_birth_request(
     sim: &Sim,
     split: Option<usize>,

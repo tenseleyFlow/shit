@@ -1263,8 +1263,82 @@ impl LiveBirths {
                 }
             }
         }
+        for &event in events {
+            if !event.partial
+                && !out.consumed.contains(&event.id)
+                && let CaptureEventKind::FilePreImage {
+                    path,
+                    inode,
+                    source,
+                    meta,
+                    ..
+                } = &event.kind
+                && source.has_content()
+                && !matches!(
+                    source,
+                    crate::FilePreImageSource::BaselineCachePromote
+                        | crate::FilePreImageSource::KqueueDeleteBaseline { .. }
+                )
+                && FileKind::from_mode(meta.mode) == Some(FileKind::Regular)
+                && !births.get(inode).is_some_and(|observations| {
+                    observations.iter().any(|(_, entry)| &entry.path.0 == path)
+                })
+                && let Some(parent) = path.parent()
+                && rows.get(parent).is_some_and(|entries| {
+                    entries.iter().any(|create| mkdir_before_image(create, event, &births))
+                })
+                && !path.ancestors().any(|slot| {
+                    rows.get(slot).into_iter().flatten().any(|row| {
+                        row.command == event.command
+                            && (row.ts, row.id) < (event.ts, event.id)
+                            && matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. })
+                                if to == slot && !from.starts_with(parent))
+                    })
+                })
+            {
+                out.refused.entry(event.id).or_insert_with(|| {
+                    format!(
+                        "{} was imaged under {} after this command created that directory. Capture did not establish where the file existed before the command.",
+                        path.display(),
+                        parent.display(),
+                    )
+                });
+            }
+        }
         out
     }
+}
+
+fn mkdir_before_image(
+    create: &CaptureEvent,
+    image: &CaptureEvent,
+    births: &BirthIndex<'_>,
+) -> bool {
+    let CaptureEventKind::TreeOp(TreeOp::Create {
+        path,
+        inode,
+        kind: FileKind::Directory,
+        mode,
+    }) = &create.kind
+    else {
+        return false;
+    };
+    if create.partial
+        || create.command != image.command
+        || (create.ts, create.id) >= (image.ts, image.id)
+    {
+        return false;
+    }
+    // The legacy LSM mkdir row carries the syscall's permission bits
+    // and a post-mkdir inode. A directory scan carries its stat mode
+    // or zero if the mode was unavailable. A typed mkdir receipt can
+    // establish creation even when there are no permission bits.
+    (inode.inode != 0 && *mode != 0 && mode & !0o7777 == 0)
+        || births.get(inode).is_some_and(|observations| {
+            observations
+                .iter()
+                .any(|(obs, entry)| obs.op == Operation::Mkdir && &entry.path.0 == path)
+        })
 }
 
 fn is_directory_removal(event: &CaptureEvent) -> bool {
