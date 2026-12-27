@@ -12,8 +12,8 @@ import unittest
 from unittest import mock
 
 import compare
-from compare import CaseResult, add_stage, damaged_entries, fisher, judge_stage, load_allowed, report
-from scoreboard import digest
+from compare import CaseResult, Record, blob_id, damaged_entries, fisher, load_allowed, load_read, report
+from scoreboard import HERE, VaryingResult, digest
 
 
 CASE = "ebpf-lsm/implicit/hook/off/0"
@@ -48,8 +48,18 @@ def rows(outcome, count, case=CASE):
     return [{"case": case, "outcome": outcome}] * count
 
 
-def judge(base, head, allowed=None, case=CASE):
-    return CaseResult(case, [judge_stage(case, base, head, allowed or {})])
+def judge(base, head, allowed=None, case=CASE, runs=100, **record):
+    """A case with this many saved runs on trunk, all with the same result."""
+    counts = {case: {"runs": runs, "once": 0}} if runs else {}
+    return CaseResult(case, Record(allowed=allowed or {}, runs=counts, **record), base, head)
+
+
+def varying(*found, case=CASE):
+    """A catalog that lists these results for a case that also gets restored."""
+    return {case: VaryingResult(
+        318, frozenset({"exact", *(row["kind"] for row in found)}),
+        frozenset(row["signature"] for row in found), "Varies.",
+    )}
 
 
 def mix(row, count, runs=10):
@@ -77,7 +87,7 @@ class CompareTest(unittest.TestCase):
 
     def test_losing_an_always_exact_case_needs_the_allow_file(self):
         base, head = rows("dir-mtime", 10), rows("exact", 9) + rows("refused", 1)
-        self.assertIn("not in 1 head run", judge(base, head).verdict)
+        self.assertIn("refused in 1 head run", judge(base, head).verdict)
         accepted = judge(base, head, {CASE: 320})
         self.assertEqual(accepted.problems, [])
         self.assertIn("#320", accepted.verdict)
@@ -85,8 +95,9 @@ class CompareTest(unittest.TestCase):
     def test_the_allow_file_does_not_cover_a_wrong_result(self):
         head = rows("refused", 9) + [wrong({"f": ["missing"]})]
         result = judge(rows("exact", 10), head, {CASE: 320})
-        self.assertIn("not in 10 head run", result.verdict)
-        self.assertIn("in 1 head run(s) and no base run", result.verdict)
+        self.assertIn("new class: silent result", result.verdict)
+        listed = judge(rows("exact", 10), head, {CASE: 320}, rules=varying(SILENT))
+        self.assertIn("new result", listed.verdict)
 
     def test_a_kind_that_no_base_run_shows_fails_at_once(self):
         for base, head in (
@@ -100,7 +111,7 @@ class CompareTest(unittest.TestCase):
         ):
             with self.subTest(base=base[0], head=head[-1]):
                 result = judge(base, head)
-                self.assertIn("and no base run", result.verdict)
+                self.assertIn("known for the base", result.verdict)
                 self.assertFalse(result.undecided)
 
     def test_a_higher_count_of_a_known_kind_is_flagged_not_failed(self):
@@ -109,14 +120,14 @@ class CompareTest(unittest.TestCase):
                 result = judge(mix(row, 1), [row] * 10)
                 self.assertEqual(result.problems, [])
                 self.assertTrue(result.undecided)
-                self.assertEqual(result.decided, "open")
+                self.assertEqual(result.decided, "not yet")
                 self.assertIn("needs 30 runs", result.verdict)
                 self.assertFalse(judge([row] * 10, mix(row, 1)).undecided)
 
     def test_a_loss_spread_over_many_fingerprints_is_flagged_as_a_class(self):
         many = [wrong({f"f{index}": ["content"]}) for index in range(6)]
         result = judge(many + rows("exact", 24), many * 5)
-        result.stages.append(judge_stage(CASE, many + rows("exact", 24), many * 4 + rows("exact", 6), {}))
+        result.add(many + rows("exact", 24), many * 4 + rows("exact", 6))
         self.assertEqual([rate.name for rate in result.significant], ["silent, all"])
 
     def test_unknown_outcomes_and_kinds_are_errors(self):
@@ -158,7 +169,7 @@ class InsideWrongTest(unittest.TestCase):
 
             status, output = run("base", "head")
             self.assertEqual(status, 1)
-            self.assertIn("in 1 head run(s) and no base run", output)
+            self.assertIn("in 1 head run(s), and no partial result is known for the base", output)
             self.assertIn(
                 "| head | `other-19` (missing) | none | 1 at 0/1/1 | 1 at 1/2/2 |", output,
             )
@@ -167,9 +178,9 @@ class InsideWrongTest(unittest.TestCase):
     def test_a_new_kind_fails_even_when_it_is_closer(self):
         head = wrong({"node-19": ["content"]}, status=1, post=["x"], case=RENAME_OVER)
         result = judge([self.HEAD], [head], case=RENAME_OVER)
-        self.assertIn("and no base run", result.verdict)
+        self.assertIn("new result: partial", result.verdict)
         self.assertEqual(result.stages[0].wrong.further, "base")
-        self.assertIn(f"| `{RENAME_OVER}` | base | none | `other-19` (missing)", "\n".join(report([result], {})))
+        self.assertIn(f"| `{RENAME_OVER}` | base | none | `other-19` (missing)", "\n".join(report([result], Record())))
 
     def test_a_missing_entry_outweighs_wrong_fields(self):
         base, head = wrong({"a": ["content", "mode"], "b": ["mode"]}), wrong({"a": ["missing"]})
@@ -179,7 +190,7 @@ class InsideWrongTest(unittest.TestCase):
         near, far = wrong({"a": ["content"]}), wrong({"a": ["missing"]})
         result = judge([near] * 9 + [far], [far] * 10)
         self.assertTrue(result.undecided)
-        self.assertEqual([(rate.base, rate.head) for rate in result.stages[0].higher], [(1, 10)])
+        self.assertEqual([(rate.base, rate.head) for rate in result.higher(result.stages[0])], [(1, 10)])
         self.assertEqual(result.stages[0].wrong.further, "head")
         self.assertEqual(judge([near] * 9 + [far], [near] * 9 + [far]).verdict, "")
 
@@ -194,10 +205,10 @@ class InsideWrongTest(unittest.TestCase):
     def test_an_unsupported_run_does_not_hide_the_others(self):
         near, far = wrong({"a": ["content"]}), wrong({"a": ["missing"]})
         skip = rows("unsupported", 1)
-        self.assertIn("no base run", judge(skip + [near] * 9, skip + [far] * 9).verdict)
+        self.assertIn("not known for the base", judge(skip + [near] * 9, skip + [far] * 9).verdict)
         self.assertEqual(judge(skip + [near] * 9, skip + [near] * 9).verdict, "")
         flagged = judge(skip + mix(near, 1, 9), skip + mix(near, 2, 9))
-        self.assertEqual({rate.runs for rate in flagged.stages[0].higher}, {9})
+        self.assertEqual({rate.runs for rate in flagged.higher(flagged.stages[0])}, {9})
 
     def test_older_results_without_damage_ignore_mtime_only_changes(self):
         row = wrong({"d": ["mtime"], "f": ["content", "mtime"]})
@@ -254,8 +265,11 @@ class StagesTest(unittest.TestCase):
                 lines = "".join(json.dumps(row) + "\n" for row in self.rows)
                 (self.output / "results.jsonl").write_text(lines)
 
+        closed = self.tmp / "trunk-runs.json"
+        closed.write_text(json.dumps({CASE: {"runs": 100, "once": 0}}))
         argv = ["compare.py", "--run", "--tier", "ebpf-lsm", "--output", str(self.tmp / "out"), "--config", "hook",
-                "--profile", "implicit", "--profile", "nested", *map(str, options), str(self.tmp), str(self.tmp)]
+                "--base-runs", str(closed), "--profile", "implicit", "--profile", "nested",
+                *map(str, options), str(self.tmp), str(self.tmp)]
         output = io.StringIO()
         with mock.patch.object(sys, "argv", argv), mock.patch.object(compare, "Batch", FakeBatch), \
                 contextlib.redirect_stdout(output):
@@ -293,13 +307,15 @@ class StagesTest(unittest.TestCase):
         status, output = self.compare([[SILENT], [SILENT] * 5], [[SILENT] * 2, [SILENT] * 3 + [OTHER]])
         self.assertEqual(status, 1)
         self.assertEqual(self.count(3, "head"), 0)
-        self.assertRegex(output, r"stage 2 \| WORSE: silent result \w+ in 1 head run\(s\) and no base run")
-        # Shown by the base in an earlier stage only: still new on the head.
-        status, _ = self.compare([[SILENT, OTHER], [SILENT] * 5], [[SILENT] * 2, [SILENT] * 3 + [OTHER]])
-        self.assertEqual(status, 1)
-        # Flagged on the head in stage 1, so it is not new; its count decides.
-        status, _ = self.compare([[SILENT], []], [[SILENT] * 2, [SILENT] * 4])
+        self.assertRegex(output, r"stage 2 \| WORSE: new result: silent result \w+ in 1 head run\(s\), not known")
+
+    def test_what_the_base_showed_in_an_earlier_stage_stays_known(self):
+        status, output = self.compare([[SILENT, OTHER], [SILENT] * 5], [[SILENT] * 2, [SILENT] * 3 + [OTHER]])
         self.assertEqual(status, 0)
+        self.assertRegex(output, r"1 and 0 of 10, p 1 \| 0 and 1 of 30, p 0.5 \|")
+        # The base shows nothing at all in stage 2; the counts of stage 2 decide.
+        self.assertEqual(self.compare([[SILENT], []], [[SILENT] * 2, [SILENT] * 4])[0], 0)
+        self.assertEqual(self.compare([[SILENT], [], []], [[SILENT] * 2, [SILENT] * 5, [SILENT] * 5])[0], 1)
 
     def test_a_new_kind_in_the_first_stage_needs_no_repeats(self):
         status, _ = self.compare([[SILENT]], [[SILENT] * 2 + [OTHER]])
@@ -309,7 +325,7 @@ class StagesTest(unittest.TestCase):
         self.compare([[SILENT], [SILENT] * 5], [[SILENT] * 2, [SILENT] * 5])
         first = self.tmp / "out/stage-1"
         result = subprocess.run(
-            [sys.executable, compare.HERE / "compare.py", first / "base", first / "head"],
+            [sys.executable, HERE / "compare.py", first / "base", first / "head"],
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 3)
@@ -332,6 +348,105 @@ class StagesTest(unittest.TestCase):
         with mock.patch.object(compare, "build_identity", side_effect=builds[::-1]), \
                 self.assertRaisesRegex(compare.GateError, "does not hold results of"):
             self.compare([], [], *options)
+
+
+class BaseRecordTest(unittest.TestCase):
+    """What is known about the base beyond its runs in the comparison."""
+
+    def test_what_makes_a_case_closed(self):
+        for runs, once, closed in (
+            (100, 0, True), (99, 0, False), (20, 0, False), (500, 1, True), (499, 1, False), (391, 5, False),
+            (1000, 2, True), (1000, 3, False),
+        ):
+            with self.subTest(runs=runs, once=once):
+                self.assertEqual(Record(runs={CASE: {"runs": runs, "once": once}}).closed(CASE), closed)
+        self.assertFalse(Record().closed(CASE))  # No runs on file.
+
+    def test_a_listed_result_is_known_and_its_count_decides(self):
+        for base in (rows("exact", 10), mix(PARTIAL, 5)):
+            with self.subTest(base=base[0]["outcome"]):
+                result = judge(base, mix(SILENT, 2), rules=varying(SILENT))
+                self.assertEqual(result.problems, [])
+                self.assertTrue(result.undecided)
+        # A plain list of fingerprints does as well as a rule with outcomes.
+        self.assertEqual(judge(rows("exact", 10), mix(SILENT, 2), rules={CASE: {SILENT["signature"]: {}}}).problems, [])
+        # The entry of another case does not count.
+        self.assertTrue(judge(rows("exact", 10), mix(SILENT, 2), rules=varying(SILENT, case=RENAME_OVER)).problems)
+
+    def test_a_new_class_fails_at_once_in_open_and_closed_cases(self):
+        for known, new in ((PARTIAL, SILENT), (SILENT, PARTIAL), (SILENT, UNCHANGED)):
+            for rules, runs in (({}, 0), (varying(known), 20), (varying(known), 100)):
+                with self.subTest(new=new["kind"], runs=runs):
+                    result = judge(mix(known, 5), mix(new, 1), rules=rules, runs=runs)
+                    self.assertIn(f"new class: {new['kind']} result", result.verdict)
+                    self.assertFalse(result.undecided)
+                    self.assertEqual(result.unlisted, [])
+
+    def test_an_unknown_result_in_a_closed_case_fails_at_once(self):
+        result = judge(mix(SILENT, 5), mix(OTHER, 1), rules=varying(SILENT))
+        self.assertIn("new result: silent", result.verdict)
+        self.assertIn("the case is closed", result.verdict)
+        self.assertFalse(result.undecided)
+
+    def test_an_unknown_result_in_an_open_case_goes_to_repeats_and_a_reader(self):
+        record = {"rules": varying(SILENT), "runs": 20}
+        # Flagged even when the class is not more frequent on the head.
+        result = judge(mix(SILENT, 5), mix(OTHER, 1), **record)
+        self.assertEqual((result.problems, result.undecided), ([], True))
+        result.add(mix(SILENT, 5, 30), mix(OTHER, 1, 30))
+        self.assertEqual((result.problems, result.undecided, result.decided), ([], False, "not yet"))
+        self.assertEqual(result.unread, [("silent", OTHER["signature"])])
+        self.assertIn("1 unlisted result(s) to read", result.verdict)
+        text = "\n".join(report([result], result.record))
+        self.assertIn("Unlisted results in open cases", text)
+        self.assertIn(f"| 20, 0 | silent `{OTHER['signature']}` | 2 | from {SILENT['signature'][:12]}: ", text)
+        self.assertIn("`f` content: no, not yes; `g` missing: yes, not no | no |", text)
+
+    def test_the_class_rate_decides_on_unlisted_results(self):
+        many = [wrong({f"f{index}": ["content"]}) for index in range(20)]
+        record = {"rules": varying(SILENT), "runs": 20}
+        result = judge(mix(SILENT, 5), many[:10], **record)
+        result.add(mix(SILENT, 5, 30), many + rows("exact", 10))
+        self.assertTrue(result.undecided)
+        result.add(mix(SILENT, 20, 100), many * 3 + rows("exact", 40))
+        self.assertEqual([rate.name for rate in result.significant], ["silent, all"])
+        self.assertIn("more often on the head: silent, all 20 and 60 of 100", result.verdict)
+
+    def test_a_read_result_no_longer_holds_the_comparison(self):
+        read = {(CASE, OTHER["signature"]): "D-57"}
+        record = {"rules": varying(SILENT), "read": read}
+        result = judge(mix(SILENT, 5), mix(OTHER, 1), **record, runs=20)
+        self.assertTrue(result.undecided)  # The repeats are still needed.
+        result.add(mix(SILENT, 5, 30), mix(OTHER, 1, 30))
+        self.assertEqual((result.undecided, result.unread), (False, []))
+        self.assertIn("| D-57 |", "\n".join(report([result], result.record)))
+        # It clears neither a closed case nor a new class.
+        self.assertTrue(judge(mix(SILENT, 5), mix(OTHER, 1), **record).problems)
+        self.assertTrue(judge(mix(PARTIAL, 5), mix(OTHER, 1), read=read, runs=20).problems)
+
+    def test_the_difference_names_paths_and_modes(self):
+        def left(mode):
+            row = wrong({"d": ["added"]})
+            row["observed"]["before_to_after"][0]["values"] = {"mode": mode, "kind": "directory"}
+            return {**row, "signature": digest(row["observed"])}
+        result = judge([left(0o777)] * 10, [left(0o700)] * 10)
+        self.assertIn("`d` mode: 0700, not 0777 | fails |", "\n".join(report([result], result.record)))
+
+    def test_loads_read_results(self):
+        def load(content):
+            with tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / "read.json"
+                file.write_text(json.dumps(content))
+                return load_read(file)
+        entry = {"note": "Read.", "fingerprints": {CASE: ["a" * 64]}}
+        self.assertEqual(load({"D-57": entry}), {(CASE, "a" * 64): "D-57"})
+        self.assertEqual(load({"331": entry}), {(CASE, "a" * 64): "331"})
+        for content in (
+            {"later": entry}, {"331": {**entry, "note": ""}}, {"331": {"note": "Read."}}, {"331": entry, "D-1": entry},
+            {"331": {**entry, "fingerprints": {CASE: ["a"]}}}, {"331": {**entry, "fingerprints": {"x": ["a" * 64]}}},
+        ):
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                load(content)
 
 
 class AllowFileTest(unittest.TestCase):
@@ -365,14 +480,14 @@ class AllowFileTest(unittest.TestCase):
                 self.load(content)
 
     def test_the_repository_file_only_accepts_refusals_without_the_preload_library(self):
-        allowed = load_allowed(compare.HERE / "accepted-changes.json")
+        allowed = load_allowed(HERE / "accepted-changes.json")
         self.assertIn("ebpf-lsm/carried-replace/hook/off/0", allowed)
         for case in allowed:
             self.assertEqual((case.split("/")[0], case.split("/")[2]), ("ebpf-lsm", "hook"))
 
     def test_reports_entries_that_were_not_needed(self):
         result = judge(rows("exact", 1), rows("exact", 1))
-        self.assertIn("Allowed but not seen", "\n".join(report([result], {CASE: 320})))
+        self.assertIn("Allowed but not seen", "\n".join(report([result], Record(allowed={CASE: 320}))))
 
 
 BASE_COMMIT, HEAD_COMMIT = "a" * 40, "b" * 40
@@ -386,10 +501,22 @@ class GateTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         (self.tmp / "allow.json").write_text(json.dumps({"320": {"note": "No creation facts.", "refused": [CASE]}}))
-        # Stands in for gh; the state of the issue comes from the environment.
+        # Stands in for gh: git blobs of the base from files, issue states from the environment.
         gh = self.tmp / "gh"
-        gh.write_text('#!/bin/sh\necho "$2" >> "$0.log"\n[ -n "$STATE" ] && echo "$STATE"\n')
+        gh.write_text(
+            '#!/bin/sh\necho "$2" >> "$0.log"\n'
+            'case "$2" in\n'
+            f'*contents/tests/diff/*ref={BASE_COMMIT}) n=${{2##*/}}; cat "$(dirname "$0")/base-blobs/${{n%%\\?*}}";;\n'
+            '*contents*) exit 1;;\n'
+            '*) [ -n "$STATE" ] && echo "$STATE";;\nesac\n'
+        )
         gh.chmod(0o755)
+        (self.tmp / "base-blobs").mkdir()
+        self.files = {}
+        for name in ("known-failures.json", "trunk-runs.json"):
+            self.files[name] = self.tmp / f"base-{name}"
+            self.files[name].write_text("{}\n")
+            (self.tmp / "base-blobs" / name).write_text(blob_id(self.files[name]) + "\n")
 
     def batch(self, name, data, commit, binary=None, tier="ebpf-lsm", **info):
         directory = self.tmp / name
@@ -402,10 +529,13 @@ class GateTest(unittest.TestCase):
         return directory
 
     def run_gate(self, base, head, *options, state="open", gate=True):
-        gate = ["--gate", "--base-commit", BASE_COMMIT, "--head-commit", HEAD_COMMIT] if gate else []
+        gate = [
+            "--gate", "--base-commit", BASE_COMMIT, "--head-commit", HEAD_COMMIT,
+            "--base-catalog", self.files["known-failures.json"], "--base-runs", self.files["trunk-runs.json"],
+        ] if gate else []
         env = {**os.environ, "PATH": f"{self.tmp}:{os.environ['PATH']}", "STATE": state}
         return subprocess.run(
-            [sys.executable, compare.HERE / "compare.py", base, head, *gate, *options],
+            [sys.executable, HERE / "compare.py", base, head, *gate, *options],
             env=env, capture_output=True, text=True,
         )
 
@@ -417,6 +547,40 @@ class GateTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertIn("issues/320", (self.tmp / "gh.log").read_text())
         self.assertNotIn("Warning", result.stdout)
+
+    def test_reads_the_catalog_of_the_base_only(self):
+        base = self.batch("base", rows("exact", 10), BASE_COMMIT)
+        head = self.batch("head", mix(SILENT, 1), HEAD_COMMIT)
+        blob = subprocess.run(
+            ["git", "hash-object", self.files["known-failures.json"]], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        result = self.run_gate(base, head)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"git blob {blob}", result.stdout)
+        # The head's own catalog lists its result.
+        own = self.tmp / "own.json"
+        own.write_text(json.dumps({"318": {CASE: [SILENT["signature"]]}}))
+        marked = self.tmp / "marked.json"
+        marked.write_text(json.dumps({CASE: {"runs": 100, "once": 0}}))
+        for option, file in (("--base-catalog", own), ("--base-runs", marked)):
+            with self.subTest(option=option):
+                result = self.run_gate(base, head, option, file)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(f"{file} is not the", result.stderr)
+        # A file that cannot be used is no verdict either.
+        self.assertEqual(self.run_gate(base, head, "--base-runs", own).returncode, 2)
+        # A base commit from before the files exist.
+        (self.tmp / "base-blobs/trunk-runs.json").unlink()
+        self.assertIn("cannot read trunk-runs.json", self.run_gate(base, head).stderr)
+
+    def test_does_not_run_without_the_files_of_the_base(self):
+        base = self.batch("base", rows("exact", 10), BASE_COMMIT)
+        head = self.batch("head", rows("exact", 10), HEAD_COMMIT)
+        result = self.run_gate(
+            base, head, "--gate", "--base-commit", BASE_COMMIT, "--head-commit", HEAD_COMMIT, gate=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--gate needs --base-catalog and --base-runs", result.stderr)
 
     def test_requires_open_issues(self):
         base = self.batch("base", rows("exact", 10), BASE_COMMIT)

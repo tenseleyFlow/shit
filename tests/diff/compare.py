@@ -8,30 +8,39 @@
     compare.py --run --tier TIER --output DIR BASE HEAD
         two directories of binaries; runs both, alternating, then compares
 
-A new kind of result fails at once:
-  - a wrong result whose fingerprint no base run shows,
-  - any other result of a case that was exact (or differed only by directory
-    mtimes) in every base run. --allow can accept a clean refusal here.
+What the base does is known from its runs in this comparison, of any stage, and
+from two files of the base commit: --base-catalog, its known-failures.json, and
+--base-runs, its trunk-runs.json. Never pass those of the head: a change
+could then list its own results. The head fails at once with
+  - a class of wrong result (silent, partly applied, or failed without a change)
+    that neither shows for the case,
+  - a wrong result with an unknown fingerprint in a closed case: one with 100
+    saved trunk runs or more, and a chance of a result not seen in them of 0.2%
+    per run or less,
+  - a refusal of a case that every base run restored. --allow can accept it.
 
 Some cases go wrong in a share of the runs of any build. When the head has more
-silent, more partly applied or more unchanged runs of a kind the base also
-shows, the case is flagged and decided by repeats: 30 runs of each build, and
-100 more if the head's count is still higher with p < 0.05 in Fisher's one-sided
-exact test. It fails if that holds for the 100 runs too. Every stage stands on
-its own runs. Only --run can repeat cases; --first continues from two finished
-result directories.
+runs of a known result, or of a class, the case is flagged and decided by
+repeats: 30 runs of each build, and 100 more if the head's count is still higher
+with p < 0.05 in Fisher's one-sided exact test. It fails if that holds for the
+100 runs too. Counts of different stages are not added up. Only --run can repeat
+cases; --first continues from two finished result directories.
 
-Status: 0 not worse, 1 worse, 2 --gate or --first refuses the results,
-3 not decided, as flagged cases need repeats.
+Any other case is open. An unknown fingerprint in it is flagged too, decided on
+the count of its class, and listed until --read names it.
+
+Status: 0 not worse, 1 worse, 2 the input is refused,
+3 not decided, as flagged cases need repeats or results need to be read.
 
 --gate is for a decision about a change. It also requires two different builds
-of the commits named, complete result sets of one tier, and open issues in the
-allow file.
+of the commits named, complete result sets of one tier, both files of the base
+commit, and open issues in the allow and read files.
 """
 
 import argparse
 from collections import Counter
 from dataclasses import dataclass, field
+import hashlib
 import json
 from math import comb
 import os
@@ -41,8 +50,8 @@ import subprocess
 import sys
 
 from scoreboard import (
-    CASE_IDS, HERE, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, build_identity, load_known, one_line,
-    wrong_kind,
+    CASE_IDS, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, VaryingResult, are_fingerprints, build_identity,
+    load_known, load_runs, one_line, unstable_cases, wrong_kind,
 )
 
 
@@ -50,6 +59,9 @@ RIGHT = ("exact", "dir-mtime")
 SPECIAL = ("error", "unsupported")
 STAGES = (10, 30, 100)
 LEVEL = 0.05
+# What the saved runs of trunk have to show before an unlisted result can fail:
+# 0.2% per run is 2% over the ten head runs of stage 1.
+CLOSED_RUNS, CLOSED_CHANCE = 100, 0.002
 WORSE, REFUSED, UNDECIDED = 1, 2, 3
 COUNTS = ("exact", "dir-mtime", "refused", "partial", "silent")
 
@@ -75,6 +87,51 @@ def load_allowed(path):
                 raise ValueError(f"duplicate entry for {case!r}")
             allowed[case] = int(issue)
     return allowed
+
+
+def load_read(path):
+    """Reads {issue or decision: {"note": ..., "fingerprints": {case: [...]}}}
+    into {(case, fingerprint): issue or decision}."""
+    read = {}
+    for reference, entry in json.loads(path.read_text()).items():
+        if not re.fullmatch(r"(D-)?[1-9][0-9]*", reference) or not isinstance(entry, dict):
+            raise ValueError(f"invalid issue or decision {reference!r}")
+        if set(entry) != {"note", "fingerprints"} or not one_line(entry["note"]):
+            raise ValueError(f"{reference} needs a one-line note and the fingerprints, and nothing else")
+        if not isinstance(entry["fingerprints"], dict) or not entry["fingerprints"]:
+            raise ValueError(f"no fingerprints for {reference}")
+        for case, fingerprints in entry["fingerprints"].items():
+            if case not in CASE_IDS or not are_fingerprints(fingerprints):
+                raise ValueError(f"invalid fingerprints of {case!r} for {reference}")
+            for fingerprint in fingerprints:
+                if (case, fingerprint) in read:
+                    raise ValueError(f"duplicate fingerprint of {case!r}")
+                read[case, fingerprint] = reference
+    return read
+
+
+@dataclass(frozen=True)
+class Record:
+    """What is on file: about the base, and about accepted or read results."""
+    rules: dict = field(default_factory=dict)
+    runs: dict = field(default_factory=dict)
+    allowed: dict = field(default_factory=dict)
+    read: dict = field(default_factory=dict)
+
+    def lists(self, case, fingerprint):
+        rule = self.rules.get(case)
+        listed = rule.fingerprints if isinstance(rule, VaryingResult) else rule if isinstance(rule, dict) else ()
+        return fingerprint in listed
+
+    def closed(self, case):
+        """Whether the saved runs are enough to say that they show every result."""
+        found = self.runs.get(case)
+        return bool(found) and found["runs"] >= CLOSED_RUNS and found["once"] / found["runs"] <= CLOSED_CHANCE
+
+    def classes(self, case):
+        """Only some rules name the class; a fingerprint implies it."""
+        rule = self.rules.get(case)
+        return rule.outcomes & set(WRONG_KINDS) if isinstance(rule, VaryingResult) else frozenset()
 
 
 def load_results(directory):
@@ -191,6 +248,44 @@ def compare_wrong(base, head):
     return WrongDifference(base, head) if all(signatures) and signatures[0] != signatures[1] else None
 
 
+def show_value(field, value):
+    if field == "mode" and isinstance(value, int):
+        return f"{value:04o}"
+    text = value if isinstance(value, str) else json.dumps(value)
+    return text if len(text) <= 24 else text[:12] + "…"
+
+
+def flatten(observed):
+    """One entry per path and field that is not as it was before the command."""
+    entries = {("", "undo status"): str(observed["undo_status"])}
+    for change in observed["before_to_after"]:
+        for name in change["fields"]:
+            entries[show_path(change["path"]), name] = "yes"
+        for name, value in (change["values"] or {}).items():
+            entries[show_path(change["path"]), name] = show_value(name, value)
+    return entries
+
+
+def differences(observed, other):
+    mine, theirs = flatten(observed), flatten(other)
+    return [
+        f"{f'`{path}` ' if path else ''}{name}: {mine.get((path, name), 'no')}, not {theirs.get((path, name), 'no')}"
+        for path, name in sorted({*mine, *theirs}) if mine.get((path, name)) != theirs.get((path, name))
+    ]
+
+
+def describe_nearest(observed, known, shown=6):
+    """How a result differs from the most similar known one. The catalog has
+    only fingerprints, so that has to be one that ran in this comparison."""
+    if not known:
+        return "no known result of this case in these runs"
+    signature, found = min(
+        ((name, differences(observed, other)) for name, other in sorted(known.items())), key=lambda pair: len(pair[1]),
+    )
+    more = f"; {len(found) - shown} more" if len(found) > shown else ""
+    return f"from {signature[:12]}: {'; '.join(found[:shown]) or 'only what the undo itself changed'}{more}"
+
+
 def fisher(base, head, runs):
     """One-sided p: the chance that at least this many of the bad runs fall on
     the head if both builds are equally likely to have them."""
@@ -200,11 +295,16 @@ def fisher(base, head, runs):
 
 @dataclass
 class Rate:
-    """A result that both builds show, more often on the head."""
-    name: str
+    """How often each build shows a result, or a class if it has no signature."""
+    kind: str
+    signature: str | None
     base: int
     head: int
     runs: int
+
+    @property
+    def name(self):
+        return f"{self.kind} {self.signature[:12]}" if self.signature else f"{self.kind}, all"
 
     @property
     def p(self):
@@ -216,57 +316,126 @@ class Rate:
 
 @dataclass
 class Stage:
-    """What one stage says about one case."""
+    """The runs of one stage for one case."""
     base: Counter
     head: Counter
-    problems: list = field(default_factory=list)
-    accepted: str = ""
-    tally: dict = field(default_factory=dict)
+    rates: dict = field(default_factory=dict)
     wrong: WrongDifference | None = None
-    kinds: frozenset = frozenset()
-
-    @property
-    def higher(self):
-        return [rate for rate in self.tally.values() if rate.head > rate.base]
 
 
-@dataclass
 class CaseResult:
-    case: str
-    stages: list
+    """Collects the stages of one case. A result is known once any stage or the
+    record shows it for the base; how often it came up is judged per stage."""
+
+    def __init__(self, case, record, base_rows, head_rows):
+        self.case, self.record = case, record
+        self.stages, self.failures, self.accepted = [], [], ""
+        self.shown = set()  # by the base runs
+        self.found = {}  # on the head: {(kind, signature): runs}
+        self.observed = {}
+        self.add(base_rows, head_rows)
+
+    def add(self, base_rows, head_rows):
+        base, head = (Counter(map(outcome_class, rows)) for rows in (base_rows, head_rows))
+        stage = Stage(base, head)
+        self.stages.append(stage)
+        if len(base_rows) != len(head_rows):
+            self.failures.append(f"{len(base_rows)} base and {len(head_rows)} head runs")
+            return
+        if base["error"] or head["error"] or base["unsupported"] != head["unsupported"]:
+            self.failures += [
+                f"{special} in {base[special]} base and {head[special]} head runs"
+                for special in SPECIAL if base[special] or head[special]
+            ]
+            return
+        runs = len(base_rows) - base["unsupported"]
+        wrong = [[row for row in rows if row["outcome"] == "wrong"] for rows in (base_rows, head_rows)]
+        before, after = (Counter((outcome_class(row), row["signature"]) for row in rows) for rows in wrong)
+        self.shown |= set(before)
+        for key, count in after.items():
+            self.found[key] = self.found.get(key, 0) + count
+        self.observed.update((row["signature"], row["observed"]) for rows in wrong for row in rows)
+
+        if len(self.stages) == 1 and head["refused"] and runs == sum(base[name] for name in RIGHT):
+            message = f"restored in every base run, refused in {head['refused']} head run(s)"
+            if self.case in self.record.allowed:
+                self.accepted = f"{message}, #{self.record.allowed[self.case]}"
+            else:
+                self.failures.append(message)
+        classes = self.known_classes()
+        for kind, signature in sorted(after):
+            seen = f"{kind} result {signature[:12]} in {after[kind, signature]} head run(s)"
+            if kind not in classes:
+                self.failures.append(f"new class: {seen}, and no {kind} result is known for the base")
+            elif not self.known(kind, signature) and self.record.closed(self.case):
+                self.failures.append(f"new result: {seen}, not known for the base, and the case is closed")
+        stage.rates = rates(before, after, runs)
+        stage.wrong = compare_wrong(*wrong)
+
+    def known(self, kind, signature):
+        return (kind, signature) in self.shown or self.record.lists(self.case, signature)
+
+    def known_classes(self):
+        return self.record.classes(self.case) | {kind for kind, _ in self.shown} | {
+            kind for kind, signature in self.found if self.record.lists(self.case, signature)
+        }
 
     @property
-    def problems(self):
-        """Why the case fails, in the words of the stage that decided it."""
-        last = self.stages[-1]
-        if last.problems or len(self.stages) < len(STAGES):
-            return last.problems
-        return [f"more often on the head: {rate}" for rate in self.significant]
+    def unlisted(self):
+        """Unknown results that repeats and a reader decide on."""
+        if self.record.closed(self.case):
+            return []
+        return [key for key in sorted(self.found) if not self.known(*key) and key[0] in self.known_classes()]
+
+    @property
+    def unread(self):
+        return [key for key in self.unlisted if (self.case, key[1]) not in self.record.read]
+
+    def nearest(self, signature):
+        shown = {other for _, other in self.shown}
+        return describe_nearest(self.observed[signature], {
+            other: observed for other, observed in self.observed.items()
+            if other != signature and (other in shown or self.record.lists(self.case, other))
+        })
+
+    def higher(self, stage):
+        """An unlisted result counts with its class only."""
+        unlisted = self.unlisted
+        return [
+            rate for rate in stage.rates.values()
+            if rate.head > rate.base and (rate.kind, rate.signature) not in unlisted
+        ]
 
     @property
     def significant(self):
-        return [rate for rate in self.stages[-1].higher if rate.p < LEVEL]
+        return [rate for rate in self.higher(self.stages[-1]) if rate.p < LEVEL]
+
+    @property
+    def problems(self):
+        if self.failures or len(self.stages) < len(STAGES):
+            return self.failures
+        return [f"more often on the head: {rate}" for rate in self.significant]
 
     @property
     def undecided(self):
         """The first stage flags any higher count, a later one needs p."""
-        if self.stages[-1].problems or len(self.stages) == len(STAGES):
+        if self.failures or len(self.stages) == len(STAGES):
             return False
-        return bool(self.stages[-1].higher if len(self.stages) == 1 else self.significant)
+        return bool(self.significant if len(self.stages) > 1 else self.higher(self.stages[0]) or self.unlisted)
 
     @property
     def decided(self):
-        return "open" if self.undecided else f"stage {len(self.stages)}"
+        return "not yet" if self.undecided or (self.unread and not self.problems) else f"stage {len(self.stages)}"
 
     def flagged_rates(self):
         """Every count that was higher on the head in some stage, in all stages."""
-        names = dict.fromkeys(rate.name for stage in self.stages for rate in stage.higher)
-        for name in names:
+        for key in dict.fromkeys(key for stage in self.stages for key, rate in stage.rates.items()
+                                 if rate.head > rate.base):
             cells = []
             for stage in self.stages:
-                rate = stage.tally.get(name)
+                rate = stage.rates.get(key)
                 cells.append(f"{rate.base} and {rate.head} of {rate.runs}, p {rate.p:.2g}" if rate else "not seen")
-            yield [name, *cells, *["not run"] * (len(STAGES) - len(cells))]
+            yield [Rate(*key, 0, 0, 0).name, *cells, *["not run"] * (len(STAGES) - len(cells))]
 
     @property
     def verdict(self):
@@ -274,83 +443,42 @@ class CaseResult:
             return "WORSE: " + "; ".join(self.problems)
         if self.undecided:
             return f"flagged: needs {STAGES[len(self.stages)]} runs of each build"
-        if self.stages[0].accepted:
-            return "accepted: " + self.stages[0].accepted
+        if self.unread:
+            return f"{len(self.unread)} unlisted result(s) to read"
+        if self.accepted:
+            return "accepted: " + self.accepted
         return "not worse in repeats" if len(self.stages) > 1 else ""
 
 
-def fingerprint_counts(rows):
-    return Counter((outcome_class(row), row["signature"]) for row in rows if row["outcome"] == "wrong")
-
-
-def tally(base, head, runs):
-    """Counts by fingerprint, and by class over all fingerprints, as a loss can
-    be spread over many of them."""
+def rates(base, head, runs):
+    """By fingerprint, and by class over all fingerprints, as a loss can be
+    spread over many of them."""
     pairs = {}
     for side, counts in enumerate((base, head)):
         for (kind, signature), count in counts.items():
-            for name in (f"{kind} {signature[:12]}", f"{kind}, all"):
-                pairs.setdefault(name, [0, 0])[side] += count
-    return {name: Rate(name, *pair, runs) for name, pair in sorted(pairs.items())}
+            for key in ((kind, signature), (kind, None)):
+                pairs.setdefault(key, [0, 0])[side] += count
+    return {key: Rate(*key, *pairs[key], runs) for key in sorted(pairs, key=lambda key: (key[0], key[1] or "~"))}
 
 
-def judge_stage(case, base_rows, head_rows, allowed, earlier=()):
-    base, head = (Counter(map(outcome_class, rows)) for rows in (base_rows, head_rows))
-    stage = Stage(base, head)
-    if len(base_rows) != len(head_rows):
-        stage.problems.append(f"{len(base_rows)} base and {len(head_rows)} head runs")
-        return stage
-    if base["error"] or head["error"] or base["unsupported"] != head["unsupported"]:
-        stage.problems += [
-            f"{special} in {base[special]} base and {head[special]} head runs"
-            for special in SPECIAL if base[special] or head[special]
-        ]
-        return stage
-    base_rows, head_rows = (
-        [row for row in rows if row["outcome"] != "unsupported"] for rows in (base_rows, head_rows)
-    )
-    runs = len(base_rows)
-    before, after = map(fingerprint_counts, (base_rows, head_rows))
-    stage.kinds = frozenset(after)
-
-    # A flagged case had a wrong base run, so later stages cannot find that the
-    # base always restores it.
-    lost = runs - sum(head[name] for name in RIGHT)
-    if not earlier and runs and sum(base[name] for name in RIGHT) == runs and lost:
-        message = f"exact in every base run, not in {lost} head run(s)"
-        if after:
-            stage.problems.append(message)
-        elif case in allowed:
-            stage.accepted = f"{message}, refused, #{allowed[case]}"
-        else:
-            stage.problems.append(message + ", refused")
-    seen = frozenset(before).union(*(result.kinds for result in earlier))
-    stage.problems += [
-        f"{kind} result {signature[:12]} in {after[kind, signature]} head run(s) and no base run"
-        for kind, signature in sorted(stage.kinds - seen)
-    ]
-    stage.tally = tally(before, after, runs)
-    stage.wrong = compare_wrong(*(
-        [row for row in rows if row["outcome"] == "wrong"] for rows in (base_rows, head_rows)
-    ))
-    return stage
-
-
-def compare(base, head, allowed):
+def compare(base, head, record):
     if not base and not head:
         raise ValueError("no results to compare")
     return [
-        CaseResult(case, [judge_stage(case, base.get(case, []), head.get(case, []), allowed)])
+        CaseResult(case, record, base.get(case, []), head.get(case, []))
         for case in dict.fromkeys([*base, *head])
     ]
 
 
 def add_stage(results, base, head):
-    """Judges the repeats of the cases that were not decided."""
+    """Adds the repeats of the cases that were not decided."""
     for result in results:
         if result.undecided:
-            rows = [side.get(result.case, []) for side in (base, head)]
-            result.stages.append(judge_stage(result.case, *rows, {}, result.stages))
+            result.add(base.get(result.case, []), head.get(result.case, []))
+
+
+def show_runs(found):
+    return f"{found['runs']}, {found['once']}" if found else "none"
 
 
 def show_counts(counts):
@@ -359,7 +487,7 @@ def show_counts(counts):
     return " + ".join([shown, *other])
 
 
-def report(results, allowed):
+def report(results, record):
     first = [r.stages[0] for r in results]
     changed = [r for r in results if r.stages[0].base != r.stages[0].head or r.verdict]
     base_total, head_total = (sum((getattr(stage, side) for stage in first), Counter()) for side in ("base", "head"))
@@ -391,15 +519,35 @@ def report(results, allowed):
             "| --- | --- | --- | --- | --- | --- |",
             *(f"| `{r.case}` | {' | '.join(r.stages[0].wrong.describe())} |" for r in inside),
         ]
-    unused = sorted(r.case for r in results if r.case in allowed and not r.stages[0].accepted)
+    for title, found in (
+        ("New results of the head, which fail.", [
+            (r, key) for r in results for key in sorted(r.found) if not r.known(*key) and key not in r.unlisted
+        ]),
+        ("Unlisted results in open cases. Each needs a reader, who names it in the --read file.", [
+            (r, key) for r in results for key in r.unlisted
+        ]),
+    ):
+        if found:
+            lines += [
+                "", title, "", "| Case | Trunk runs, seen once | Fingerprint | Head runs "
+                "| Difference from the nearest known result | Read |",
+                "| --- | ---: | --- | ---: | --- | --- |",
+                *(f"| `{r.case}` | {show_runs(record.runs.get(r.case))} | {kind} `{signature}` "
+                  f"| {r.found[kind, signature]} | {r.nearest(signature)} "
+                  f"| {record.read.get((r.case, signature), 'no') if (kind, signature) in r.unlisted else 'fails'} |"
+                  for r, (kind, signature) in found),
+            ]
+    unused = sorted(r.case for r in results if r.case in record.allowed and not r.accepted)
     if unused:
         lines += ["", "Allowed but not seen in this run: " + ", ".join(f"`{case}`" for case in unused)]
     undecided = [r.case for r in results if r.undecided]
     if undecided:
         lines += ["", "Flagged, needs repeats: " + ", ".join(f"`{case}`" for case in undecided)]
     worse = sum(bool(r.problems) for r in results)
-    accepted = sum(bool(r.stages[0].accepted) for r in results)
-    return [*lines, "", f"{worse} case(s) worse, {len(undecided)} not decided, {accepted} accepted."]
+    accepted = sum(bool(r.accepted) for r in results)
+    unread = sum(len(r.unread) for r in results)
+    return [*lines, "", f"{worse} case(s) worse, {len(undecided)} not decided, {unread} result(s) to read, "
+            f"{accepted} accepted."]
 
 
 class GateError(Exception):
@@ -441,25 +589,56 @@ def check_batches(directories, results, expected):
     check_builds([info["build"] for info in infos], expected)
 
 
-def check_issues(allowed):
-    """An accepted refusal needs an issue that is still open."""
+def github(path, query):
+    """None when it cannot be read."""
     repository = os.environ.get("GITHUB_REPOSITORY", "tenseleyFlow/shit")
-    for issue in sorted(set(allowed.values())):
-        result = subprocess.run(
-            ["gh", "api", f"repos/{repository}/issues/{issue}", "--jq", "select(.pull_request == null) | .state"],
-            stdout=subprocess.PIPE, text=True,
-        )
-        if result.returncode:
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repository}/{path}", "--jq", query], stdout=subprocess.PIPE, text=True,
+    )
+    return None if result.returncode else result.stdout.strip()
+
+
+def check_issues(record):
+    """An accepted or read result needs an issue that is still open."""
+    issues = {*record.allowed.values(), *(int(name) for name in record.read.values() if name.isdecimal())}
+    for issue in sorted(issues):
+        state = github(f"issues/{issue}", "select(.pull_request == null) | .state")
+        if state is None:
             raise GateError(f"cannot read issue #{issue}")
-        if result.stdout.strip() != "open":
-            raise GateError(f"#{issue} in the allow file is not an open issue")
+        if state != "open":
+            raise GateError(f"#{issue} in the allow or read file is not an open issue")
+
+
+def blob_id(path):
+    """The name git gives this content, as `git rev-parse COMMIT:PATH` prints it."""
+    data = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def check_base_files(files, build):
+    """A change must not bring its own record of what the base does."""
+    for name, path in files.items():
+        expected = github(f"contents/tests/diff/{name}?ref={commit(build)}", ".sha")
+        if not expected:
+            raise GateError(f"cannot read {name} of {commit(build)}")
+        if expected != blob_id(path):
+            raise GateError(f"{path} is not the {name} of the base, {commit(build)}")
+
+
+def describe_files(files):
+    lines = [f"Base {name}: {path}, git blob {blob_id(path)}." for name, path in files.items() if path]
+    if not files["known-failures.json"]:
+        lines.append("No catalog of the base: only its runs here show what it does.")
+    if not files["trunk-runs.json"]:
+        lines.append("No run counts of the base: every case is open, so unlisted results go to a reader.")
+    return [*lines, ""]
 
 
 def describe_builds(stage, directories):
     infos = [(name, load_batch(directory)) for name, directory in zip(("base", "head"), directories)]
     lines = [
-        f"Stage {stage}, {name}: {commit(info['build'])}, {info['tier']}, Linux {info['kernel']}, {info['runs']} runs in "
-        f"{info['seconds']:.0f} s, load average {info['load'][0]} to {info['load'][-1]}."
+        f"Stage {stage}, {name}: {commit(info['build'])}, {info['tier']}, Linux {info['kernel']}, "
+        f"{info['runs']} runs in {info['seconds']:.0f} s, load average {info['load'][0]} to {info['load'][-1]}."
         for name, info in infos if info
     ]
     if len(lines) == 2 and infos[0][1]["build"]["sha256"] == infos[1][1]["build"]["sha256"]:
@@ -508,8 +687,10 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("head", type=Path)
     parser.add_argument("--allow", type=Path, help="accepted changes, keyed by issue number")
-    parser.add_argument("--known-failures", type=Path, default=HERE / "known-failures.json")
-    parser.add_argument("--gate", action="store_true", help="also check builds, result sets and issues")
+    parser.add_argument("--read", type=Path, help="unlisted results that were read, keyed by issue or decision")
+    parser.add_argument("--base-catalog", type=Path, help="known-failures.json of the base commit")
+    parser.add_argument("--base-runs", type=Path, help="trunk-runs.json of the base commit")
+    parser.add_argument("--gate", action="store_true", help="also check builds, result sets, base files and issues")
     parser.add_argument("--base-commit", default="", help="commit the base must be, for --gate")
     parser.add_argument("--head-commit", default="", help="commit the head must be, for --gate")
     running = parser.add_argument_group("running two builds")
@@ -526,20 +707,32 @@ def main():
     args = parser.parse_args()
     if bool(args.base_commit or args.head_commit) != args.gate:
         parser.error("--gate needs --base-commit and --head-commit, and they need --gate")
+    files = {"known-failures.json": args.base_catalog, "trunk-runs.json": args.base_runs}
+    if args.gate and not all(files.values()):
+        parser.error("--gate needs --base-catalog and --base-runs, from the base commit")
     if args.run != bool(args.tier and args.output):
         parser.error("--run needs --tier and --output, and they need --run")
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
     if args.first and not args.run:
         parser.error("--first needs --run")
-    known = load_known(args.known_failures)
-    allowed = load_allowed(args.allow) if args.allow else {}
+    record = Record(
+        load_known(args.base_catalog) if args.base_catalog else {},
+        load_runs(args.base_runs) if args.base_runs else {},
+        load_allowed(args.allow) if args.allow else {},
+        load_read(args.read) if args.read else {},
+    )
     expected = args.base_commit, args.head_commit
     builds = args.base, args.head
     if args.gate:
-        check_issues(allowed)
-        if args.run:
-            check_builds([build_identity(path) for path in builds], expected)
+        identities = [build_identity(path) for path in builds] if args.run else [
+            (load_batch(path) or {}).get("build") for path in builds
+        ]
+        if not all(identities):
+            raise GateError("a result directory has no batch.json")
+        check_builds(identities, expected)
+        check_base_files(files, identities[0])
+        check_issues(record)
 
     def load(directories):
         rows = [load_results(directory) for directory in directories]
@@ -551,38 +744,40 @@ def main():
         check_first(args.first, args.tier, builds)
         directories = args.first
     elif args.run:
+        chosen, unstable = set(SUITES[args.suite](args.tier)), unstable_cases(record.runs)
         cases = [
-            case for case in SUITES[args.suite](args.tier)
-            if (not args.config or case.config in args.config)
+            case for case in SUITES["all"](args.tier)
+            if (case in chosen or (args.suite == "compare" and case.id in unstable))
+            and (not args.config or case.config in args.config)
             and (not args.profile or case.profile in args.profile)
         ]
-        directories = run_stage(args, known, 1, cases, args.repeat)
+        directories = run_stage(args, record.rules, 1, cases, args.repeat)
     else:
         directories = builds
-    results = compare(*load(directories), allowed)
-    header = describe_builds(1, directories)
+    results = compare(*load(directories), record)
+    header = describe_files(files) + describe_builds(1, directories)
     if args.run:
         by_id = {case.id: case for case in SUITES["all"](args.tier)}
         for stage, repeat in enumerate(STAGES[1:], 2):
             undecided = [by_id[result.case] for result in results if result.undecided]
             if undecided:
-                directories = run_stage(args, known, stage, undecided, repeat)
+                directories = run_stage(args, record.rules, stage, undecided, repeat)
                 add_stage(results, *load(directories))
                 header += describe_builds(stage, directories)
 
-    text = "\n".join([*header, *describe_repeats(results), *report(results, allowed)])
+    text = "\n".join([*header, *describe_repeats(results), *report(results, record)])
     print(text)
     if args.run:
         args.output.mkdir(exist_ok=True)
         (args.output / "compare.md").write_text(text + "\n")
     if any(result.problems for result in results):
         return WORSE
-    return UNDECIDED if any(result.undecided for result in results) else 0
+    return UNDECIDED if any(result.undecided or result.unread for result in results) else 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except GateError as error:
-        print(f"Gate: {error}", file=sys.stderr)
+    except (GateError, ValueError) as error:
+        print(f"Refused: {error}", file=sys.stderr)
         sys.exit(REFUSED)
