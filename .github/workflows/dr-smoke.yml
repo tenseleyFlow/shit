@@ -413,6 +413,19 @@ jobs:
             /tmp/shit-smoke.*/shitd.log
             /tmp/shit-smoke.*/state/shit/log/
 
+  folder-checkpoint-macos:
+    name: APFS folder checkpoint smoke and readiness (M8a)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: build hook client and daemon
+        run: cargo build --release -p shitd -p shit
+      - name: run stock macOS cases
+        run: bash tests/smoke/folder-checkpoint-macos.sh
+
   cp-clone-overwrite-undo-macos:
     # M03.x.CLONE-COPYFILE regression guard — replicates `cp -c <src>
     # <dst>` when dst exists: stat + unlink(dst) + clonefile(src, dst).
