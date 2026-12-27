@@ -162,8 +162,11 @@ Smokes marked platform "any" branch on the runtime OS inside the script, but eac
 
 The fixed seeds in `tests/diff/` exercise filesystem mutations as one hooked
 command, then compare its tree before the command, after the command and after
-`shit undo`. The scoreboard counts exact restores, refusals that leave the
-post-command tree intact, and wrong results. Snapshots include file content,
+`shit undo`. The scoreboard counts exact restores, successful restores with
+only directory mtime differences, refusals that leave the post-command tree
+intact, and wrong results. Directory mtime differences are tracked in
+[#284](https://github.com/tenseleyFlow/shit/issues/284). The CI gate checks
+full case fingerprints for wrong results. Snapshots include file content,
 metadata, nanosecond mtimes and hard-link groups. Paths and other arbitrary
 bytes are hex-encoded in the artifacts.
 
@@ -175,6 +178,246 @@ then give the test copy of `shit-helper` the capabilities in
 `tests/diff/run.sh --bisect TIER LINK STRICT SEED PROFILE OPS OUTPUT` to replay
 each operation of a wrong mixed run in isolation. A replay retains the
 original fixture and seed.
+
+<details>
+<summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
+
+| Operation | Link mode | Strict | Exact | Dir-mtime | Refused | Wrong |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| create | dynamic | off | 0 | 2 | 0 | 0 |
+| create | dynamic | on | 0 | 2 | 0 | 0 |
+| create | static | off | 0 | 2 | 0 | 0 |
+| create | static | on | 0 | 2 | 0 | 0 |
+| write | dynamic | off | 0 | 2 | 0 | 0 |
+| write | dynamic | on | 0 | 2 | 0 | 0 |
+| write | static | off | 0 | 2 | 0 | 0 |
+| write | static | on | 0 | 2 | 0 | 0 |
+| append | dynamic | off | 0 | 2 | 0 | 0 |
+| append | dynamic | on | 0 | 2 | 0 | 0 |
+| append | static | off | 0 | 2 | 0 | 0 |
+| append | static | on | 0 | 2 | 0 | 0 |
+| truncate-fd | dynamic | off | 0 | 2 | 0 | 0 |
+| truncate-fd | dynamic | on | 0 | 2 | 0 | 0 |
+| truncate-fd | static | off | 0 | 2 | 0 | 0 |
+| truncate-fd | static | on | 0 | 2 | 0 | 0 |
+| truncate-path | dynamic | off | 0 | 2 | 0 | 0 |
+| truncate-path | dynamic | on | 0 | 2 | 0 | 0 |
+| truncate-path | static | off | 0 | 2 | 0 | 0 |
+| truncate-path | static | on | 0 | 2 | 0 | 0 |
+| unlink | dynamic | off | 0 | 2 | 0 | 0 |
+| unlink | dynamic | on | 0 | 2 | 0 | 0 |
+| unlink | static | off | 0 | 2 | 0 | 0 |
+| unlink | static | on | 0 | 2 | 0 | 0 |
+| rename | dynamic | off | 0 | 2 | 0 | 0 |
+| rename | dynamic | on | 0 | 2 | 0 | 0 |
+| rename | static | off | 0 | 2 | 0 | 0 |
+| rename | static | on | 0 | 2 | 0 | 0 |
+| rename-over | dynamic | off | 0 | 0 | 0 | 2 |
+| rename-over | dynamic | on | 0 | 0 | 0 | 2 |
+| rename-over | static | off | 0 | 0 | 0 | 2 |
+| rename-over | static | on | 0 | 0 | 0 | 2 |
+| exchange | dynamic | off | 0 | 0 | 2 | 0 |
+| exchange | dynamic | on | 0 | 0 | 2 | 0 |
+| exchange | static | off | 0 | 0 | 2 | 0 |
+| exchange | static | on | 0 | 0 | 2 | 0 |
+| mkdir | dynamic | off | 0 | 2 | 0 | 0 |
+| mkdir | dynamic | on | 0 | 2 | 0 | 0 |
+| mkdir | static | off | 0 | 2 | 0 | 0 |
+| mkdir | static | on | 0 | 2 | 0 | 0 |
+| rmdir | dynamic | off | 0 | 2 | 0 | 0 |
+| rmdir | dynamic | on | 0 | 2 | 0 | 0 |
+| rmdir | static | off | 0 | 2 | 0 | 0 |
+| rmdir | static | on | 0 | 2 | 0 | 0 |
+| hardlink | dynamic | off | 0 | 0 | 0 | 2 |
+| hardlink | dynamic | on | 0 | 0 | 0 | 2 |
+| hardlink | static | off | 0 | 2 | 0 | 0 |
+| hardlink | static | on | 0 | 2 | 0 | 0 |
+| symlink | dynamic | off | 0 | 2 | 0 | 0 |
+| symlink | dynamic | on | 0 | 2 | 0 | 0 |
+| symlink | static | off | 0 | 2 | 0 | 0 |
+| symlink | static | on | 0 | 2 | 0 | 0 |
+| symlink-bytes | dynamic | off | 0 | 2 | 0 | 0 |
+| symlink-bytes | dynamic | on | 0 | 2 | 0 | 0 |
+| symlink-bytes | static | off | 0 | 2 | 0 | 0 |
+| symlink-bytes | static | on | 0 | 2 | 0 | 0 |
+| chmod | dynamic | off | 0 | 2 | 0 | 0 |
+| chmod | dynamic | on | 0 | 2 | 0 | 0 |
+| chmod | static | off | 0 | 2 | 0 | 0 |
+| chmod | static | on | 0 | 2 | 0 | 0 |
+| chown | dynamic | off | 0 | 2 | 0 | 0 |
+| chown | dynamic | on | 0 | 2 | 0 | 0 |
+| chown | static | off | 0 | 2 | 0 | 0 |
+| chown | static | on | 0 | 2 | 0 | 0 |
+| utimes | dynamic | off | 0 | 2 | 0 | 0 |
+| utimes | dynamic | on | 0 | 2 | 0 | 0 |
+| utimes | static | off | 0 | 2 | 0 | 0 |
+| utimes | static | on | 0 | 2 | 0 | 0 |
+| xattr-set | dynamic | off | 0 | 0 | 0 | 2 |
+| xattr-set | dynamic | on | 0 | 0 | 0 | 2 |
+| xattr-set | static | off | 0 | 0 | 0 | 2 |
+| xattr-set | static | on | 0 | 0 | 0 | 2 |
+| xattr-remove | dynamic | off | 0 | 0 | 0 | 2 |
+| xattr-remove | dynamic | on | 0 | 0 | 0 | 2 |
+| xattr-remove | static | off | 0 | 0 | 0 | 2 |
+| xattr-remove | static | on | 0 | 0 | 0 | 2 |
+| acl | dynamic | off | 0 | 0 | 0 | 2 |
+| acl | dynamic | on | 0 | 0 | 0 | 2 |
+| acl | static | off | 0 | 0 | 0 | 2 |
+| acl | static | on | 0 | 0 | 0 | 2 |
+| mmap | dynamic | off | 0 | 2 | 0 | 0 |
+| mmap | dynamic | on | 0 | 2 | 0 | 0 |
+| mmap | static | off | 0 | 2 | 0 | 0 |
+| mmap | static | on | 0 | 2 | 0 | 0 |
+| mkfifo | dynamic | off | 0 | 0 | 0 | 2 |
+| mkfifo | dynamic | on | 0 | 0 | 0 | 2 |
+| mkfifo | static | off | 0 | 2 | 0 | 0 |
+| mkfifo | static | on | 0 | 2 | 0 | 0 |
+| tmpfile | dynamic | off | 0 | 0 | 0 | 2 |
+| tmpfile | dynamic | on | 0 | 0 | 0 | 2 |
+| tmpfile | static | off | 0 | 2 | 0 | 0 |
+| tmpfile | static | on | 0 | 2 | 0 | 0 |
+| copy-file-range | dynamic | off | 0 | 2 | 0 | 0 |
+| copy-file-range | dynamic | on | 0 | 2 | 0 | 0 |
+| copy-file-range | static | off | 0 | 2 | 0 | 0 |
+| copy-file-range | static | on | 0 | 2 | 0 | 0 |
+| child-write | dynamic | off | 0 | 2 | 0 | 0 |
+| child-write | dynamic | on | 0 | 2 | 0 | 0 |
+| child-write | static | off | 0 | 2 | 0 | 0 |
+| child-write | static | on | 0 | 2 | 0 | 0 |
+| removed-cwd | dynamic | off | 0 | 2 | 0 | 0 |
+| removed-cwd | dynamic | on | 0 | 2 | 0 | 0 |
+| removed-cwd | static | off | 0 | 2 | 0 | 0 |
+| removed-cwd | static | on | 0 | 2 | 0 | 0 |
+| mixed | dynamic | off | 0 | 0 | 0 | 2 |
+| mixed | dynamic | on | 0 | 0 | 0 | 2 |
+| mixed | static | off | 0 | 0 | 0 | 2 |
+| mixed | static | on | 0 | 0 | 0 | 2 |
+| large-tree | dynamic | off | 0 | 0 | 0 | 1 |
+| large-tree | dynamic | on | 0 | 0 | 0 | 1 |
+| large-tree | static | off | 0 | 0 | 0 | 1 |
+| large-tree | static | on | 0 | 0 | 0 | 1 |
+
+</details>
+
+<details>
+<summary>fanotify-perm fixed-seed results on Linux 7.2.4</summary>
+
+| Operation | Link mode | Strict | Exact | Dir-mtime | Refused | Wrong |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| create | dynamic | off | 0 | 0 | 0 | 2 |
+| create | dynamic | on | 0 | 0 | 0 | 2 |
+| create | static | off | 0 | 0 | 0 | 2 |
+| create | static | on | 0 | 0 | 0 | 2 |
+| write | dynamic | off | 0 | 2 | 0 | 0 |
+| write | dynamic | on | 0 | 2 | 0 | 0 |
+| write | static | off | 0 | 2 | 0 | 0 |
+| write | static | on | 0 | 2 | 0 | 0 |
+| append | dynamic | off | 0 | 2 | 0 | 0 |
+| append | dynamic | on | 0 | 2 | 0 | 0 |
+| append | static | off | 0 | 2 | 0 | 0 |
+| append | static | on | 0 | 2 | 0 | 0 |
+| truncate-fd | dynamic | off | 0 | 2 | 0 | 0 |
+| truncate-fd | dynamic | on | 0 | 2 | 0 | 0 |
+| truncate-fd | static | off | 0 | 2 | 0 | 0 |
+| truncate-fd | static | on | 0 | 2 | 0 | 0 |
+| truncate-path | dynamic | off | 0 | 2 | 0 | 0 |
+| truncate-path | dynamic | on | 0 | 2 | 0 | 0 |
+| truncate-path | static | off | 0 | 0 | 0 | 2 |
+| truncate-path | static | on | 0 | 0 | 0 | 2 |
+| unlink | dynamic | off | 0 | 2 | 0 | 0 |
+| unlink | dynamic | on | 0 | 2 | 0 | 0 |
+| unlink | static | off | 0 | 0 | 0 | 2 |
+| unlink | static | on | 0 | 0 | 0 | 2 |
+| rename | dynamic | off | 0 | 2 | 0 | 0 |
+| rename | dynamic | on | 0 | 2 | 0 | 0 |
+| rename | static | off | 0 | 0 | 0 | 2 |
+| rename | static | on | 0 | 0 | 0 | 2 |
+| rename-over | dynamic | off | 0 | 0 | 0 | 2 |
+| rename-over | dynamic | on | 0 | 0 | 0 | 2 |
+| rename-over | static | off | 0 | 0 | 0 | 2 |
+| rename-over | static | on | 0 | 0 | 0 | 2 |
+| exchange | dynamic | off | 0 | 0 | 0 | 2 |
+| exchange | dynamic | on | 0 | 0 | 0 | 2 |
+| exchange | static | off | 0 | 0 | 0 | 2 |
+| exchange | static | on | 0 | 0 | 0 | 2 |
+| mkdir | dynamic | off | 0 | 0 | 0 | 2 |
+| mkdir | dynamic | on | 0 | 0 | 0 | 2 |
+| mkdir | static | off | 0 | 0 | 0 | 2 |
+| mkdir | static | on | 0 | 0 | 0 | 2 |
+| rmdir | dynamic | off | 0 | 2 | 0 | 0 |
+| rmdir | dynamic | on | 0 | 2 | 0 | 0 |
+| rmdir | static | off | 0 | 0 | 0 | 2 |
+| rmdir | static | on | 0 | 0 | 2 | 0 |
+| hardlink | dynamic | off | 0 | 2 | 0 | 0 |
+| hardlink | dynamic | on | 0 | 2 | 0 | 0 |
+| hardlink | static | off | 0 | 0 | 0 | 2 |
+| hardlink | static | on | 0 | 0 | 0 | 2 |
+| symlink | dynamic | off | 0 | 0 | 0 | 2 |
+| symlink | dynamic | on | 0 | 0 | 0 | 2 |
+| symlink | static | off | 0 | 0 | 0 | 2 |
+| symlink | static | on | 0 | 0 | 0 | 2 |
+| symlink-bytes | dynamic | off | 0 | 0 | 0 | 2 |
+| symlink-bytes | dynamic | on | 0 | 0 | 0 | 2 |
+| symlink-bytes | static | off | 0 | 0 | 0 | 2 |
+| symlink-bytes | static | on | 0 | 0 | 0 | 2 |
+| chmod | dynamic | off | 0 | 0 | 0 | 2 |
+| chmod | dynamic | on | 0 | 0 | 0 | 2 |
+| chmod | static | off | 0 | 0 | 0 | 2 |
+| chmod | static | on | 0 | 0 | 0 | 2 |
+| chown | dynamic | off | 0 | 0 | 0 | 2 |
+| chown | dynamic | on | 0 | 0 | 0 | 2 |
+| chown | static | off | 0 | 0 | 0 | 2 |
+| chown | static | on | 0 | 0 | 0 | 2 |
+| utimes | dynamic | off | 0 | 0 | 0 | 2 |
+| utimes | dynamic | on | 0 | 0 | 0 | 2 |
+| utimes | static | off | 0 | 0 | 0 | 2 |
+| utimes | static | on | 0 | 0 | 0 | 2 |
+| xattr-set | dynamic | off | 0 | 0 | 0 | 2 |
+| xattr-set | dynamic | on | 0 | 0 | 0 | 2 |
+| xattr-set | static | off | 0 | 0 | 0 | 2 |
+| xattr-set | static | on | 0 | 0 | 0 | 2 |
+| xattr-remove | dynamic | off | 0 | 0 | 0 | 2 |
+| xattr-remove | dynamic | on | 0 | 0 | 0 | 2 |
+| xattr-remove | static | off | 0 | 0 | 0 | 2 |
+| xattr-remove | static | on | 0 | 0 | 0 | 2 |
+| acl | dynamic | off | 0 | 0 | 0 | 2 |
+| acl | dynamic | on | 0 | 0 | 0 | 2 |
+| acl | static | off | 0 | 0 | 0 | 2 |
+| acl | static | on | 0 | 0 | 0 | 2 |
+| mmap | dynamic | off | 0 | 2 | 0 | 0 |
+| mmap | dynamic | on | 0 | 2 | 0 | 0 |
+| mmap | static | off | 0 | 2 | 0 | 0 |
+| mmap | static | on | 0 | 2 | 0 | 0 |
+| mkfifo | dynamic | off | 0 | 2 | 0 | 0 |
+| mkfifo | dynamic | on | 0 | 2 | 0 | 0 |
+| mkfifo | static | off | 0 | 0 | 0 | 2 |
+| mkfifo | static | on | 0 | 0 | 0 | 2 |
+| tmpfile | dynamic | off | 0 | 0 | 0 | 2 |
+| tmpfile | dynamic | on | 0 | 0 | 0 | 2 |
+| tmpfile | static | off | 0 | 0 | 0 | 2 |
+| tmpfile | static | on | 0 | 0 | 0 | 2 |
+| copy-file-range | dynamic | off | 0 | 2 | 0 | 0 |
+| copy-file-range | dynamic | on | 0 | 2 | 0 | 0 |
+| copy-file-range | static | off | 0 | 2 | 0 | 0 |
+| copy-file-range | static | on | 0 | 2 | 0 | 0 |
+| child-write | dynamic | off | 0 | 2 | 0 | 0 |
+| child-write | dynamic | on | 0 | 2 | 0 | 0 |
+| child-write | static | off | 0 | 2 | 0 | 0 |
+| child-write | static | on | 0 | 2 | 0 | 0 |
+| removed-cwd | dynamic | off | 0 | 2 | 0 | 0 |
+| removed-cwd | dynamic | on | 0 | 2 | 0 | 0 |
+| removed-cwd | static | off | 0 | 0 | 0 | 2 |
+| removed-cwd | static | on | 0 | 0 | 0 | 2 |
+| mixed | dynamic | off | 0 | 0 | 0 | 2 |
+| mixed | dynamic | on | 0 | 0 | 0 | 2 |
+| mixed | static | off | 0 | 0 | 0 | 2 |
+| mixed | static | on | 0 | 0 | 0 | 2 |
+| large-tree | dynamic | off | 0 | 0 | 0 | 1 |
+| large-tree | dynamic | on | 0 | 0 | 0 | 1 |
+| large-tree | static | off | 0 | 0 | 0 | 1 |
+| large-tree | static | on | 0 | 0 | 0 | 1 |
+
+</details>
 
 ### Known limits
 
