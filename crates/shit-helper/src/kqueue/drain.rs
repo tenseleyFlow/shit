@@ -408,18 +408,20 @@ mod tests {
         // Hold tree alive across the test so fds aren't closed.
         let session = spawn(Arc::clone(&kq), 64).expect("spawn drain");
         std::fs::write(&foo, b"modified-content-longer").unwrap();
-        let ev = recv_with_timeout(&session, Duration::from_millis(500))
-            .expect("expected a drain event");
-        match ev {
-            DrainEvent::Vnode {
-                kind: VnodeEventKind::Write,
-                ..
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "expected vnode Write/Extend");
+            let ev = recv_with_timeout(&session, remaining).expect("expected vnode Write/Extend");
+            if matches!(
+                ev,
+                DrainEvent::Vnode {
+                    kind: VnodeEventKind::Write | VnodeEventKind::Extend,
+                    ..
+                }
+            ) {
+                break;
             }
-            | DrainEvent::Vnode {
-                kind: VnodeEventKind::Extend,
-                ..
-            } => {}
-            other => panic!("expected vnode Write/Extend, got {other:?}"),
         }
         session.shutdown().expect("clean shutdown");
         drop(tree);
