@@ -1645,9 +1645,8 @@ fn now_unix_nanos() -> i128 {
 /// `Regular`, and caused S29.2 to treat new dirs as files (missing
 /// every `cp -r` event under dst).
 ///
-/// Errors fall through to `Regular` — the planner only acts on
-/// `Directory`/`Regular`/`Symlink` distinctly, and `Regular` is
-/// the safe default fallback for fifo/socket/block/char/etc.
+/// Recognize special files so they take the directory-diff path
+/// without opening them as content sources.
 fn file_kind_at(dir_fd: RawFd, name: &std::ffi::OsStr) -> shit_proto::FileKindWire {
     use shit_proto::FileKindWire as K;
     let name_c = match std::ffi::CString::new(name.as_bytes()) {
@@ -1664,6 +1663,10 @@ fn file_kind_at(dir_fd: RawFd, name: &std::ffi::OsStr) -> shit_proto::FileKindWi
     match (st.st_mode as libc::mode_t) & libc::S_IFMT {
         libc::S_IFDIR => K::Directory,
         libc::S_IFLNK => K::Symlink,
+        libc::S_IFIFO => K::Fifo,
+        libc::S_IFSOCK => K::Socket,
+        libc::S_IFBLK => K::BlockDevice,
+        libc::S_IFCHR => K::CharDevice,
         _ => K::Regular,
     }
 }
@@ -2026,6 +2029,18 @@ mod tests {
             session: Uuid::from_u128(n),
             seq: 1,
         }
+    }
+
+    #[test]
+    fn directory_diff_recognizes_a_fifo_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = std::ffi::CString::new(dir.path().join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let fd = std::fs::File::open(dir.path()).unwrap();
+        assert_eq!(
+            file_kind_at(fd.as_raw_fd(), std::ffi::OsStr::new("pipe")),
+            shit_proto::FileKindWire::Fifo
+        );
     }
 
     /// R3 slice B review item 3. A directory whose attach-time listing

@@ -334,7 +334,9 @@ fn walk_descendants(
         // openat with O_NOFOLLOW defends against a DT_REG ↦ symlink
         // race (entry was a file at readdir time, becomes a symlink
         // before our openat).
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // A FIFO without a writer would otherwise stall the watch
+        // and keep the daemon from ever observing readiness.
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         // SAFETY: parent_fd is a valid dir fd; name_c is a valid C
         // string for the call; openat returns -1/errno on failure.
         let child_raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags, 0) };
@@ -444,7 +446,8 @@ impl TrackedSubtree {
             .find(|e| e.path == parent_path)
             .map(|e| e.fd.as_raw_fd())?;
         let name_c = CString::new(basename.as_bytes()).ok()?;
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // The classified entry can be replaced with a FIFO before open.
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         // SAFETY: parent_fd is alive in self.entries; name_c is a
         // valid NUL-terminated C string for the call.
         let raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags, 0) };
