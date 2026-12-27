@@ -319,8 +319,10 @@ fn undo_refused(status: u8, log: &str, commands: u64) -> Result<bool> {
         "invalid undo report suffix"
     );
     let unsuccessful = failed > 0 || conflicts > 0 || (refused > 0 && applied == 0);
+    // Some commands undone and others refused: builds differ on the status.
+    let mixed = !unsuccessful && refused > 0;
     ensure!(
-        status == u8::from(unsuccessful),
+        status == u8::from(unsuccessful) || (mixed && status == 1),
         "undo exit status does not match the command report"
     );
     let has_conflict = log.lines().any(|line| {
@@ -339,7 +341,7 @@ fn undo_refused(status: u8, log: &str, commands: u64) -> Result<bool> {
         "undo conflict lacks a reason"
     );
     ensure!(refused == 0 || has_refusal, "undo refusal lacks a reason");
-    Ok(failed == 0 && (conflicts > 0 || refused > 0))
+    Ok(failed == 0 && (conflicts > 0 || (refused > 0 && !mixed)))
 }
 
 fn read_tree(path: &Path) -> Result<Tree> {
@@ -502,6 +504,30 @@ mod tests {
             .replace("conflicts=1", "conflicts=0");
         assert!(!undo_refused(0, &applied, 3)?);
         assert!(undo_refused(0, &applied, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grades_a_partly_refused_undo_against_the_tree() -> Result<()> {
+        let log = "undo report: commands=2 applied=1 skipped=0 refused=1 failed=0 conflicts=0 dry_run=false\n\n\
+            Refused (out of scope for shit undo):\n  older command refused for missing evidence\n";
+        for status in [0, 1] {
+            assert!(!undo_refused(status, log, 2)?);
+        }
+        assert!(undo_refused(2, log, 2).is_err());
+        assert!(undo_refused(0, &log.replace("applied=1", "applied=0"), 2).is_err());
+        assert!(undo_refused(1, &log.replace("applied=1", "applied=0"), 2)?);
+        assert!(undo_refused(1, &log.replace("refused=1", "refused=0"), 2).is_err());
+
+        let temp = tempfile::tempdir()?;
+        let before = snapshot(temp.path())?;
+        fs::write(temp.path().join("older"), b"kept")?;
+        let after = snapshot(temp.path())?;
+        fs::write(temp.path().join("newer"), b"undone")?;
+        let post = snapshot(temp.path())?;
+        let report = classify(&before, &post, &after, 1, undo_refused(1, log, 2)?);
+        assert_eq!(report.outcome, Outcome::Wrong);
+        assert!(!report.post_to_after.is_empty());
         Ok(())
     }
 
