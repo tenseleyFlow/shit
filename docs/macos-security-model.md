@@ -160,7 +160,7 @@ The honest framing: power-user mode is a small expansion of undo coverage in exc
 | Linux | ~100% | LD_PRELOAD shim + (optional) BPF LSM for setuid binaries. No security regression required. |
 | FreeBSD / others BSD | ~100% | LD_PRELOAD shim + kqueue. Same story. |
 | macOS (default mode) | ~90% | DYLD shim + FSEvents. Apple platform binaries excluded. |
-| macOS (power-user mode) | ~100% | Adds EndpointSecurity. Requires SIP/AMFI relaxation. |
+| macOS (EndpointSecurity opt-in) | Lab smokes demonstrate undo for flat-file removal, moves to new paths, writes, truncation, and an xattr round trip. A separate smoke verifies chmod capture. | This lab tier requires System Integrity Protection off and the AMFI test boot argument. Open cases include chflags undo ([#269](https://github.com/tenseleyFlow/shit/issues/269)), rename over an existing file ([#279](https://github.com/tenseleyFlow/shit/issues/279)), and recursive removal ([#280](https://github.com/tenseleyFlow/shit/issues/280)). |
 
 The macOS gap is structural, not a bug in our implementation. It's a direct consequence of Apple's entitlement policy.
 
