@@ -29,6 +29,9 @@ python3 - <<'PY'
 import contextlib
 import json
 import os
+import mmap
+import signal
+import stat
 from pathlib import Path
 import shlex
 import sqlite3
@@ -71,13 +74,16 @@ def wait_for(predicate, reason):
         time.sleep(0.01)
 
 
+daemon_processes = {}
+
+
 @contextlib.contextmanager
-def daemon(name, *, bounds="", state=None, helper=False):
+def daemon(name, *, bounds="", state=None, helper=False, opt_in=True):
     state = state or scratch / f"state-{name}"
     config = scratch / f"{name}.toml"
     config.write_text(
         f"state_dir = {json.dumps(str(state))}\n"
-        f"folder_checkpoint_dirs = [{json.dumps(str(watched))}]\n{bounds}\n",
+        f"folder_checkpoint_dirs = {json.dumps([str(watched)] if opt_in else [])}\n{bounds}\n",
     )
     log = scratch / f"{name}.log"
     with log.open("w") as log_file, sp.Popen(
@@ -89,6 +95,7 @@ def daemon(name, *, bounds="", state=None, helper=False):
             session = str(uuid.uuid4())
             hook_send("session-open", "--session", session, "--pid", str(os.getpid()),
                       "--shell", "bash", "--tty", "scratch")
+            daemon_processes[session] = process
             yield session, state
         except BaseException:
             print(log.read_text())
@@ -100,33 +107,47 @@ def daemon(name, *, bounds="", state=None, helper=False):
             process.wait(timeout=10)
 
 
-def bracket(instance, seq, cwd, argv, shell_cd=None):
+def pre_hook(instance, seq=1, command="shell command", wait_ms=5000):
+    return hook_send("pre-exec", "--session", instance[0], "--seq", str(seq), "--shell", "bash",
+                     "--pid", str(os.getpid()), "--cwd", Path.cwd(), "--cmdline", command,
+                     "--wait-ready-ms", str(wait_ms))
+
+
+def ended(instance, seq):
     session, state = instance
-    os.chdir(cwd)
-    try:
+    with contextlib.closing(sqlite3.connect(state / "index.sqlite")) as db:
+        row = db.execute("SELECT ended_logical FROM commands WHERE session = ? AND seq = ?",
+                         (uuid.UUID(session).bytes, seq)).fetchone()
+    return row is not None and row[0] is not None
+
+
+def post_hook(instance, seq=1):
+    hook_send("post-exec", "--session", instance[0], "--seq", str(seq), "--exit-code", "0")
+    wait_for(lambda: ended(instance, seq), "command did not close")
+
+
+def bracket(instance, seq, cwd, argv, shell_cd=None):
+    with contextlib.chdir(cwd):
         t0 = time.perf_counter_ns()
-        pre = hook_send("pre-exec", "--session", session, "--seq", str(seq), "--shell", "bash",
-                        "--pid", str(os.getpid()), "--cwd", cwd, "--cmdline", shlex.join(argv))
+        pre = pre_hook(instance, seq, shlex.join(argv))
         elapsed = (time.perf_counter_ns() - t0) / 1e6
         run(*argv)
         if shell_cd is not None:
             os.chdir(shell_cd)
-        hook_send("post-exec", "--session", session, "--seq", str(seq), "--exit-code", "0")
-        with sqlite3.connect(state / "index.sqlite") as db:
-            wait_for(lambda: db.execute(
-                "SELECT ended_logical FROM commands WHERE seq = ?", (seq,),
-            ).fetchone()[0] is not None, "command did not close")
+        post_hook(instance, seq)
         return elapsed, pre.stderr
-    finally:
-        os.chdir(scratch)
 
 
 def tree(root):
     snapshot = {}
-    for path in sorted(root.rglob("*")):
-        st = path.lstat()
+    paths = {path: path.lstat() for path in sorted(root.rglob("*"))}
+    for path, st in paths.items():
         readable = bool(st.st_mode & 0o400)
-        contents = path.read_bytes() if path.is_file() and readable else None
+        contents = path.read_bytes() if stat.S_ISREG(st.st_mode) and readable else None
+        symlink = os.readlink(path) if stat.S_ISLNK(st.st_mode) else None
+        links = tuple(other.relative_to(root) for other, other_stat in paths.items()
+                      if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (other_stat.st_dev, other_stat.st_ino))
+        acl = run("/bin/ls", "-lde", path).stdout.splitlines()[1:]
         xattrs = {}
         if readable:
             for key in run("/usr/bin/xattr", "-s", path).stdout.splitlines():
@@ -134,7 +155,7 @@ def tree(root):
                     continue
                 xattrs[key] = run("/usr/bin/xattr", "-psx", key, path).stdout
         snapshot[path.relative_to(root)] = (
-            contents, st.st_mode, st.st_uid, st.st_gid, st.st_flags, st.st_mtime_ns, xattrs,
+            contents, st.st_mode, st.st_uid, st.st_gid, st.st_flags, st.st_mtime_ns, xattrs, symlink, links, acl,
         )
     return snapshot
 
@@ -149,8 +170,8 @@ def file(directory, name, data, mode=0o641):
     return p
 
 
-def undo(check=True, dry=False):
-    return cli("undo", "--ctl-sock", ctl, *(["--dry-run"] if dry else []), check=check)
+def undo(check=True, dry=False, steps=1):
+    return cli("undo", str(steps), "--ctl-sock", ctl, *(["--dry-run"] if dry else []), check=check)
 
 
 def reset(directory):
@@ -269,6 +290,173 @@ with daemon("drift") as instance:
     assert result.returncode != 0 and "metadata changed since checkpoint close" in result.stdout, result.stdout
     assert "applied=0" in result.stdout and tree(watched) == after
 print("refusal: metadata drift leaves other entries untouched", flush=True)
+
+def assert_gap(code, root=watched, steps=1):
+    after = tree(root)
+    for dry in (True, False):
+        output = undo(check=False, dry=dry, steps=steps)
+        assert output.returncode != 0 and code in output.stdout, output.stdout
+        assert "applied=0" in output.stdout and tree(root) == after, output.stdout
+
+
+def late_ready(name, deadline, code):
+    reset(watched)
+    (watched / "a").write_bytes(b"old")
+    (watched / "b").write_bytes(b"old")
+    with daemon(name, bounds=f"[folder_checkpoint]\ndeadline_ms = {deadline}") as instance:
+        with contextlib.chdir(watched):
+            process = daemon_processes[instance[0]]
+            process.send_signal(signal.SIGSTOP)
+            try:
+                pre_hook(instance, wait_ms=5)
+                run("/bin/rm", "a")
+            finally:
+                process.send_signal(signal.SIGCONT)
+            run("/bin/rm", "b")
+            post_hook(instance)
+        assert_gap(code)
+
+
+# Leave time to finish a late capture, but no opportunity for a receipt.
+late_ready("late-no-receipt", 4000, "hook did not confirm")
+# A queued pre-exec has exhausted this budget before its handler runs.
+late_ready("late-queue-deadline", 100, "checkpoint-deadline")
+
+reset(watched)
+(watched / "a").write_bytes(b"old")
+(watched / "b").write_bytes(b"old")
+with daemon("mmap-bytes") as instance, contextlib.chdir(watched), open("a", "r+b") as handle:
+    pre_hook(instance)
+    with mmap.mmap(handle.fileno(), 3) as mapping:
+        first = Path("a").stat()
+        mapping[:] = b"new"
+        last = Path("a").stat()
+        assert (first.st_ctime_ns, first.st_mtime_ns, first.st_size) == (
+            last.st_ctime_ns, last.st_mtime_ns, last.st_size,
+        )
+        run("/bin/rm", "b")
+        post_hook(instance)
+        undo()
+        assert Path("a").read_bytes() == b"old" and Path("b").read_bytes() == b"old"
+
+
+def readonly_fork():
+    (watched / "b/..namedfork/rsrc").write_bytes(b"fork")
+    (watched / "b").chmod(0o444)
+
+
+def readonly_directory():
+    path = watched / "dir"
+    path.mkdir()
+    run("/usr/bin/xattr", "-w", "org.shit.checkpoint.smoke", "original", path)
+    path.chmod(0o555)
+
+
+refused("readonly-file", "checkpoint-entry-kind", readonly_fork, ["/bin/rm", "-f", "b"])
+refused("readonly-dir", "checkpoint-entry-kind", readonly_directory, ["/bin/rmdir", "dir"])
+
+refused("added-acl", "checkpoint-acl", lambda: file(watched, "a", b"earlier"),
+        ["/bin/sh", "-c", '/bin/chmod +a "everyone deny delete" a && /bin/rm b'])
+run("/bin/chmod", "-N", watched / "a")
+refused("added-directory-acl", "checkpoint-acl", lambda: (watched / "dir").mkdir(),
+        ["/bin/chmod", "+a", "everyone allow read", "dir"])
+run("/bin/chmod", "-N", watched / "dir")
+refused("starting-acl", "checkpoint-acl",
+        lambda: run("/bin/chmod", "+a", "everyone allow read", watched / "b"), remove)
+
+for name in ("altered-image", "replaced-image"):
+    reset(watched)
+    (watched / "a").write_bytes(b"old")
+    with daemon(name) as instance, contextlib.chdir(watched):
+        pre_hook(instance)
+        (clone,) = (instance[1] / "folder-checkpoints").glob("*/a")
+        if name == "altered-image":
+            clone.write_bytes(b"alt")
+        else:
+            clone.unlink()
+            clone.symlink_to(outside / "missing")
+        run("/bin/rm", "a")
+        post_hook(instance)
+        assert_gap("checkpoint-clone")
+
+os.environ["SHIT_STRICT_CAPTURE"] = "1"
+try:
+    (outside / "b").write_bytes(b"old")
+    with daemon("strict-unopted") as instance:
+        bracket(instance, 1, outside, remove)
+        assert_gap("no capture helper", outside)
+finally:
+    os.environ["SHIT_STRICT_CAPTURE"] = "0"
+
+
+def compressed():
+    (watched / "compressible").write_bytes(b"old" * 20000)
+    run("/usr/bin/ditto", "--hfsCompression", watched / "compressible", watched / "compressed")
+    assert (watched / "compressed").stat().st_flags & 0x20
+
+
+refused("compressed", "checkpoint-compressed", compressed, ["/bin/rm", "compressed", "b"])
+
+for flag in ("uchg", "uappnd"):
+    reset(watched)
+    locked = watched / "locked"
+    locked.write_bytes(b"old")
+    run("/usr/bin/chflags", flag, locked)
+    try:
+        with daemon(f"staging-{flag}") as instance:
+            for seq in range(1, 3):
+                bracket(instance, seq, watched, ["/usr/bin/true"])
+                assert_gap("immutable or append-only")
+                assert not list((instance[1] / "folder-checkpoints").glob("*/**"))
+    finally:
+        run("/usr/bin/chflags", "0", locked)
+
+for closure in ("post-exec", "session-close"):
+    reset(watched)
+    (watched / "a").write_bytes(b"old")
+    (watched / "b").write_bytes(b"old")
+    with contextlib.chdir(watched):
+        with daemon(f"before-{closure}") as interrupted:
+            bracket(interrupted, 1, watched, ["/bin/rm", "b"])
+            os.chdir(watched)
+            pre_hook(interrupted, seq=2)
+            run("/bin/rm", "a")
+        with daemon(f"after-{closure}", state=interrupted[1], opt_in=False):
+            if closure == "post-exec":
+                post_hook(interrupted, seq=2)
+            else:
+                hook_send("session-close", "--session", interrupted[0])
+                wait_for(lambda: ended(interrupted, 2), "interrupted session was not closed")
+            assert_gap("checkpoint-interrupted")
+
+reset(watched)
+(watched / "a").write_bytes(b"old")
+with daemon("metadata-continuity") as instance:
+    bracket(instance, 1, watched, ["/bin/sh", "-c", "printf mid > a"])
+    run("/bin/chmod", "600", watched / "a")
+    bracket(instance, 2, watched, ["/bin/sh", "-c", "printf end > a"])
+    assert_gap("metadata continuity between commands", steps=2)
+
+reset(watched)
+(watched / "a").write_bytes(b"old")
+with daemon("verified-continuity") as instance:
+    bracket(instance, 1, watched, ["/bin/sh", "-c", "printf mid > a"])
+    bracket(instance, 2, watched, ["/bin/sh", "-c", "printf end > a"])
+    undo(steps=2)
+    assert (watched / "a").read_bytes() == b"old"
+
+reset(watched)
+(watched / "a").write_bytes(b"old")
+(watched / "a/..namedfork/rsrc").write_bytes(b"g" * 131072)
+with daemon("show-resource-fork") as instance:
+    before = tree(watched)
+    bracket(instance, 1, watched, ["/bin/rm", "a"])
+    show = cli("show", f"{instance[0]}:1", "--ctl-sock", ctl).stdout
+    assert "Changes by other processes in the folder during the command are included." in show
+    for dry in (True, False):
+        assert "Changes by other processes in the folder during the command are included." in undo(dry=dry).stdout
+    assert tree(watched) == before
+print("checkpoint review regressions passed", flush=True)
 
 image = scratch / "other-volume.dmg"
 mount = scratch / "volume"
