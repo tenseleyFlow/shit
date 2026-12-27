@@ -1686,6 +1686,13 @@ fn handle_undo(
         },
     );
     for report in reports {
+        detail_lines.extend(
+            report
+                .plan_summary
+                .notes
+                .iter()
+                .map(|note| format!("note: {note}")),
+        );
         for rec in &report.records {
             match rec.outcome_kind {
                 OutcomeKind::Applied | OutcomeKind::WouldApply => {

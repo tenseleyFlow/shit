@@ -740,7 +740,6 @@ fn identical_birth_facts_fold_into_one_inverse() {
 fn cargo_transfer_uses_the_removed_source_parent_binding() {
     for (proof, reuse, split) in [
         ("complete", false, false),
-        ("missing-rmdir", false, false),
         ("wrong-rmdir", false, false),
         ("missing-mkdir", false, false),
         ("complete", true, false),
@@ -756,9 +755,6 @@ fn cargo_transfer_uses_the_removed_source_parent_binding() {
         let source_parent = Sim::inode_of(&sim.p("tmp"));
         sim.rm_rf("tmp");
         match proof {
-            "missing-rmdir" => {
-                sim.events.pop();
-            }
             "wrong-rmdir" => {
                 let CaptureEventKind::TreeOp(TreeOp::Unlink { inode, .. }) =
                     &mut sim.events.last_mut().unwrap().kind
@@ -801,6 +797,221 @@ fn cargo_transfer_uses_the_removed_source_parent_binding() {
             }
         }
         check_birth_request(&sim, split.then_some(cut), &before, proof == "complete");
+    }
+}
+
+#[test]
+fn already_absent_birth_does_not_recreate_its_directory() {
+    for (preexisting, transfer, need_source) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+    ] {
+        for allow_partial in [false, true] {
+            let mut sim = Sim::new();
+            sim.seed_file("dest", b"original binary", 0o751);
+            if preexisting {
+                sim.seed_dir("tmp", 0o2700);
+            }
+            if need_source {
+                sim.seed_file("outside", b"still owed", 0o600);
+            }
+            let mut expected = sim.snapshot();
+            expected.remove(Path::new("tmp"));
+            if !preexisting {
+                sim.recorded_mkdir("tmp");
+            }
+            sim.recorded_write("tmp/source", b"replacement binary");
+            if transfer {
+                sim.recorded_move("tmp/source", "dest", RenameImage::Shim);
+            }
+            if need_source {
+                sim.mv("outside", "tmp/outside");
+            }
+            std::fs::remove_dir_all(sim.p("tmp")).unwrap();
+            let post = sim.snapshot();
+            for dry_run in [true, false] {
+                let reports = run_undo_request(
+                    [(command_record(), sim.events.clone())],
+                    &sim.store,
+                    &sim.blobs,
+                    &LiveStateProbe::new(),
+                    |_| FileExecutor::new(&sim.blobs),
+                    &UndoOptions {
+                        dry_run,
+                        allow_partial,
+                        ..UndoOptions::default()
+                    },
+                );
+                assert_eq!(
+                    reports.iter().all(crate::ExecutionReport::fully_applied),
+                    !need_source,
+                    "{reports:#?}"
+                );
+                let records = reports.iter().flat_map(|report| &report.records);
+                assert!(
+                    records.clone().all(|record| {
+                        !matches!(
+                            record.op,
+                            crate::InverseOp::EnsureDir { .. }
+                                | crate::InverseOp::RecreatePath {
+                                    kind: FileKind::Directory,
+                                    ..
+                                }
+                        ) || record.outcome_kind == OutcomeKind::Skipped
+                    }),
+                    "{reports:#?}"
+                );
+                let notes: Vec<_> = reports
+                    .iter()
+                    .flat_map(|report| &report.plan_summary.notes)
+                    .collect();
+                assert_eq!(
+                    notes.len(),
+                    usize::from(!preexisting && !need_source),
+                    "{reports:#?}"
+                );
+                if let Some(note) = notes.first() {
+                    assert!(note.ends_with("tmp was already absent"), "{note}");
+                }
+                assert_eq!(
+                    &sim.snapshot(),
+                    if dry_run || need_source {
+                        &post
+                    } else {
+                        &expected
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn staged_replace_restores_the_earliest_timed_destination_image() {
+    let mut sim = Sim::new();
+    sim.seed_file("dest", b"original", 0o640);
+    let before = sim.snapshot();
+    let dest = sim.p("dest");
+    sim.recorded_image(&dest, Clock::KernelMonotonic);
+    std::fs::write(dest, b"intermediate").unwrap();
+    sim.recorded_write("scratch", b"final");
+    sim.recorded_move("scratch", "dest", RenameImage::Shim);
+    check_birth_request(&sim, None, &before, true);
+}
+
+#[test]
+fn staged_replace_keeps_the_image_before_proved_destination_recreations() {
+    for have_unlink_image in [true, false] {
+        let mut sim = Sim::new();
+        sim.seed_file("dest", b"original", 0o640);
+        let before = sim.snapshot();
+        let dest = sim.p("dest");
+        let mut held = Vec::new();
+        for bytes in [b"first".as_slice(), b"second"] {
+            held.push(std::fs::File::open(&dest).unwrap());
+            let image = sim.recorded_image(&dest, Clock::KernelMonotonic);
+            let stamp = sim.events[image].ts;
+            sim.rm_uncaptured("dest");
+            sim.events.last_mut().unwrap().ts = stamp;
+            sim.recorded_write("dest", bytes);
+        }
+        if !have_unlink_image {
+            sim.events.remove(1);
+        }
+        sim.recorded_image(&dest, Clock::KernelMonotonic);
+        std::fs::write(dest, b"intermediate").unwrap();
+        sim.recorded_write("scratch", b"final");
+        sim.recorded_move("scratch", "dest", RenameImage::Shim);
+        check_birth_request(&sim, None, &before, have_unlink_image);
+    }
+}
+
+#[test]
+fn staged_replacement_chain_binds_each_use_of_the_same_source_name() {
+    for complete in [true, false] {
+        let mut sim = Sim::new();
+        sim.seed_file("dest", b"original", 0o640);
+        let before = sim.snapshot();
+        let held = std::fs::File::open(sim.p("dest")).unwrap();
+        sim.recorded_write("scratch", b"first");
+        sim.recorded_move("scratch", "dest", RenameImage::Shim);
+        let second = sim.events.len();
+        sim.recorded_write("scratch", b"second");
+        sim.recorded_move("scratch", "dest", RenameImage::Shim);
+        if complete {
+            // Linux can reuse the displaced inode number after the first
+            // replacement removed its only name.
+            let fixture_meta = held.metadata().unwrap();
+            let recycled = InodeRef::new(fixture_meta.dev(), fixture_meta.ino());
+            let current = Sim::inode_of(&sim.p("dest"));
+            for row in &mut sim.events[..second] {
+                // Keep the probed final inode real while modeling reuse.
+                if let CaptureEventKind::FilePreImage { inode, .. } = &mut row.kind
+                    && *inode == recycled
+                {
+                    *inode = current;
+                }
+                if let CaptureEventKind::EntryEvidence(Fact::Transfer { obs }) = &mut row.kind
+                    && let State::Present(identity) = &mut obs.to.as_mut().unwrap().before
+                    && identity.id == Some(id(recycled))
+                {
+                    identity.id = Some(id(current));
+                }
+            }
+        } else {
+            sim.events.pop();
+        }
+        check_birth_request(&sim, None, &before, complete);
+    }
+}
+
+#[test]
+fn cargo_relinks_a_build_output_before_the_staged_install() {
+    for survivor_outside in [false, true] {
+        let mut sim = Sim::new();
+        sim.seed_dir("bin", 0o755);
+        sim.seed_dir("target", 0o755);
+        sim.seed_dir("target/deps", 0o755);
+        sim.seed_file("bin/program", b"installed v1", 0o751);
+        sim.seed_file("target/program", b"built v1", 0o751);
+        let output = sim.p("target/program");
+        let outside = tempfile::tempdir().unwrap();
+        let survivor = if survivor_outside {
+            outside.path().join("old-program")
+        } else {
+            sim.p("target/deps/old-program")
+        };
+        std::fs::hard_link(&output, &survivor).unwrap();
+        let before = sim.snapshot();
+        let old = Sim::inode_of(&survivor);
+        sim.recorded_image(&output, Clock::KernelMonotonic);
+        let Some(CaptureEventKind::FilePreImageObservation { observed, .. }) =
+            sim.events.last_mut().map(|row| &mut row.kind)
+        else {
+            unreachable!()
+        };
+        observed.links = 2;
+        sim.rm_uncaptured("target/program");
+        sim.recorded_write("target/deps/new-program", b"built v2");
+        let new = sim.p("target/deps/new-program");
+        std::fs::hard_link(&new, &output).unwrap();
+        sim.emit(CaptureEventKind::TreeOp(TreeOp::Create {
+            inode: Sim::inode_of(&new),
+            path: output.clone(),
+            kind: FileKind::Regular,
+            mode: 0o644,
+        }));
+        sim.recorded_mkdir("bin/stage");
+        sim.recorded_write("bin/stage/program", b"installed v2");
+        sim.recorded_move("bin/stage/program", "bin/program", RenameImage::Shim);
+        sim.rm_rf("bin/stage");
+        check_birth_request(&sim, None, &before, true);
+        // The unlink captured the old bytes and link count, but no name for
+        // the surviving inode. Trunk restores the output as a separate file.
+        assert_eq!(Sim::inode_of(&survivor), old);
+        assert_eq!(std::fs::read(survivor).unwrap(), b"built v1");
     }
 }
 

@@ -4,7 +4,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import itertools
 import json
@@ -29,6 +29,7 @@ class Case:
     removal: str
     remake: str
     request: int
+    preexisting_stage: bool = False
 
     @property
     def recorded(self):
@@ -62,10 +63,13 @@ def cases():
         )
     ]
     random.Random(30309).shuffle(population)
-    return list(dict.fromkeys(seeds + population))[:168]
+    sampled = list(dict.fromkeys(seeds + population))[:168]
+    omitted_removal = (8, 26, 59, 84, 132)
+    return sampled + [replace(sampled[ordinal - 1], preexisting_stage=True)
+                      for ordinal in omitted_removal]
 
 
-def snapshot(root):
+def snapshot(root, stage_metadata=False):
     linked = {}
     result = {}
     for path in sorted(root.rglob("*")):
@@ -78,6 +82,9 @@ def snapshot(root):
             linked.setdefault((meta.st_dev, meta.st_ino), []).append(name)
         elif stat.S_ISLNK(meta.st_mode):
             row["target"] = os.readlink(path)
+        elif stage_metadata and (name == "g/tmp" or name.startswith("g/tmp/")):
+            row["mtime"] = meta.st_mtime_ns
+            row["xattrs"] = {name: os.getxattr(path, name).hex() for name in os.listxattr(path)}
         result[name] = row
     for aliases in linked.values():
         if len(aliases) > 1:
@@ -101,6 +108,14 @@ def destination(case, index):
 def seed(case):
     Path("g").mkdir()
     Path("out").mkdir()
+    if case.preexisting_stage:
+        dirs = stage_paths(case)
+        for directory in dirs:
+            directory.mkdir()
+        for directory in dirs:
+            directory.chmod(0o2700)
+            os.setxattr(directory, "user.r11a_fixture", b"preexisting staging directory")
+            os.utime(directory, ns=(1_619_999_000_000_012_345,) * 2)
     for index in range(case.files):
         if case.existing == "all" or (case.existing == "mixed" and index % 2 == 0):
             path = destination(case, index)
@@ -112,8 +127,9 @@ def seed(case):
 def mutate(case, seq):
     dirs = stage_paths(case)
     if seq == 1:
-        for directory in dirs:
-            directory.mkdir()
+        if not case.preexisting_stage:
+            for directory in dirs:
+                directory.mkdir()
         for index in range(case.files):
             parent_index = max(0, case.depth - index - 1) if case.spread else case.depth - 1
             source = dirs[parent_index] / f"file-{index}"
@@ -189,6 +205,8 @@ def worker(case, mode, output, build):
     send("session-close")
 
     if case.removal == "outside":
+        if case.preexisting_stage:
+            save(output / "before-unselected-removal.json", snapshot(tree, stage_metadata=True))
         mutate(case, 0)
         removed = str(stage_paths(case)[0])
         for state in checkpoints:
