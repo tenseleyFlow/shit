@@ -893,6 +893,44 @@ impl LiveBirths {
                 {
                     return None;
                 }
+                let destination_rows = rows.get(to.as_path())?;
+                let to_parent = inode(dst.parent?);
+                let kqueue = if obs.tier == Tier::Preload
+                    && obs.clock == Clock::HostMonotonic
+                    && destination_rows.iter().any(|row| {
+                        matches!(
+                            row.kind,
+                            CaptureEventKind::FilePreImage {
+                                source: crate::FilePreImageSource::KqueueDeleteBaseline { .. },
+                                ..
+                            }
+                        )
+                    }) {
+                    // R11c can replace this FreeBSD-specific join. The shim
+                    // proves both the birth and the transfer. Kqueue rows are
+                    // supplemental only while those two slots still agree.
+                    if src.before != born.after
+                        || birth_paths[from.as_path()].len() != 1
+                        || birth_paths.contains_key(to.as_path())
+                        || departures.get(&slot(src))?.len() != 1
+                        || departures.contains_key(&slot(dst))
+                        || probe.checked_stat(from).ok()?.is_some()
+                        || probe.checked_parent_identity(from).ok()?? != inode(src.parent?)
+                        || probe.checked_captured_inode(to).ok()?? != *object
+                        || probe.checked_parent_identity(to).ok()?? != to_parent
+                    {
+                        return None;
+                    }
+                    Some(kqueue_displaced_image(
+                        destination_rows,
+                        dst,
+                        obs,
+                        &calls,
+                        &images,
+                    )?)
+                } else {
+                    None
+                };
                 let mut consumed =
                     creation_rows(&rows, &born.path.0, *object, Operation::Create, obs.tier)?;
                 let (aliases, alias_rows) = transfer_aliases(
@@ -916,6 +954,8 @@ impl LiveBirths {
                         continue;
                     }
                     if birth_intermediate(row, *object, &images, birth, Some(obs))
+                        || (kqueue.is_some()
+                            && kqueue_born_auxiliary(row, *object, inode(src.parent?)))
                         || (obs.tier == Tier::Dyld
                             && obs.call_id.is_some()
                             && !calls.contains_key(&row.id)
@@ -931,7 +971,6 @@ impl LiveBirths {
                 }
 
                 let mut restore = None;
-                let to_parent = inode(dst.parent?);
                 let parent_born = births.get(&to_parent).is_some_and(|entries| {
                     unique(entries.iter().filter(|(mkdir, ep)| {
                         mkdir.op == Operation::Mkdir
@@ -985,7 +1024,10 @@ impl LiveBirths {
                         .and_then(|matches| birth_at_slot(matches, dst))
                         .filter(|(previous, _)| earlier(previous, obs));
                     let earlier_victim = prior_birth.is_some();
-                    if let Some((original, history)) = destination_history {
+                    if let Some((baseline, shim_image)) = kqueue {
+                        restore = Some(baseline);
+                        consumed.extend([baseline, shim_image]);
+                    } else if let Some((original, history)) = destination_history {
                         restore = Some(original);
                         consumed.extend(history.iter().copied());
                         replacement_history = history;
@@ -1047,7 +1089,8 @@ impl LiveBirths {
                     .map(|image| image.id);
                     consumed.extend(restore);
                 }
-                for &row in rows.get(to.as_path())? {
+                let mut kqueue_create = false;
+                for &row in destination_rows {
                     if consumed.contains(&row.id) {
                         continue;
                     }
@@ -1081,6 +1124,12 @@ impl LiveBirths {
                             kind: FileKind::Regular,
                             ..
                         }) if restore.is_some() && Some(*inode) == victim => consumed.push(row.id),
+                        CaptureEventKind::TreeOp(TreeOp::Create { inode, kind: FileKind::Regular, .. })
+                            if kqueue.is_some() && *inode == *object && !row.partial && !kqueue_create =>
+                        {
+                            kqueue_create = true;
+                            consumed.push(row.id);
+                        }
                         _ => return None,
                     }
                 }
@@ -1784,6 +1833,83 @@ fn transfer_aliases(
         consumed.push(row.id);
     }
     (consumed.len() == expected).then_some((guards, consumed))
+}
+
+fn kqueue_born_auxiliary(row: &CaptureEvent, object: InodeRef, parent: InodeRef) -> bool {
+    !row.partial
+        && match row.kind {
+            CaptureEventKind::FilePreImage {
+                inode,
+                source: crate::FilePreImageSource::KqueuePostWrite { parent: observed },
+                ..
+            } => inode == object && observed == Some(parent),
+            CaptureEventKind::MetadataChange { inode, .. } => inode == object,
+            _ => false,
+        }
+}
+
+fn kqueue_displaced_image(
+    rows: &[&CaptureEvent],
+    destination: &Endpoint,
+    transfer: &Obs,
+    calls: &HashMap<EventId, (u32, u64)>,
+    images: &ImageIndex,
+) -> Option<(EventId, EventId)> {
+    use crate::FilePreImageSource;
+    let (victim, _) = present(destination.before)?;
+    let parent = inode(destination.parent?);
+    let baseline = unique(rows.iter().copied().filter(|row| {
+        matches!(
+            row.kind,
+            CaptureEventKind::FilePreImage {
+                source: FilePreImageSource::KqueueDeleteBaseline { .. },
+                ..
+            }
+        )
+    }))?;
+    let shim = unique(rows.iter().copied().filter(|row| {
+        matches!(
+            row.kind,
+            CaptureEventKind::FilePreImage {
+                source: FilePreImageSource::ShimPreMutation,
+                ..
+            }
+        )
+    }))?;
+    let CaptureEventKind::FilePreImage {
+        inode: baseline_inode,
+        blob: baseline_blob,
+        meta: baseline_meta,
+        source:
+            FilePreImageSource::KqueueDeleteBaseline {
+                parent: baseline_parent,
+            },
+        ..
+    } = &baseline.kind
+    else {
+        return None;
+    };
+    let CaptureEventKind::FilePreImage {
+        inode: shim_inode,
+        blob: shim_blob,
+        meta: shim_meta,
+        ..
+    } = &shim.kind
+    else {
+        return None;
+    };
+    let time = image_time(shim, images, transfer)?;
+    (!baseline.partial
+        && !shim.partial
+        && *baseline_inode == victim
+        && *shim_inode == victim
+        && *baseline_parent == Some(parent)
+        && baseline_blob == shim_blob
+        && baseline_meta == shim_meta
+        && calls.get(&shim.id) == Some(&(transfer.pid?, transfer.call_id?))
+        && time.links == 1
+        && time.end_ns < transfer.begin_ns?)
+        .then_some((baseline.id, shim.id))
 }
 
 fn birth_intermediate(

@@ -151,6 +151,8 @@ pub enum FilePreImageSource {
     /// The daemon records the parent only if it can still verify the
     /// regular entry and its parent when it receives the image.
     KqueuePostWrite { parent: Option<InodeRef> },
+    /// Pre-command baseline bytes promoted by a FreeBSD kqueue delete notification.
+    KqueueDeleteBaseline { parent: Option<InodeRef> },
 }
 
 /// L5: the `CaptureRefused` class for a refusal about a whole command
@@ -190,7 +192,9 @@ impl FilePreImageSource {
     pub fn is_trusted_pre_mutation(&self) -> bool {
         matches!(
             self,
-            FilePreImageSource::BaselineCachePromote | FilePreImageSource::EsAuthPreMutation
+            FilePreImageSource::BaselineCachePromote
+                | FilePreImageSource::EsAuthPreMutation
+                | FilePreImageSource::KqueueDeleteBaseline { .. }
         )
     }
 }

@@ -606,6 +606,81 @@ fn shim_birth_leaves_an_image_of_unknown_provenance_ambiguous() {
     check_birth_request(&sim, None, &before, false);
 }
 
+fn kqueue_transfer_fixture(
+    changed_destination: bool,
+    different_baseline_inode: bool,
+    different_source_inode: bool,
+) -> (Sim, BTreeMap<PathBuf, Entry>) {
+    let mut sim = Sim::new();
+    sim.seed_file("destination", b"pre-command", 0o640);
+    let before = sim.snapshot();
+    let destination = sim.p("destination");
+    let victim = Sim::inode_of(&destination);
+    let parent = Sim::inode_of(destination.parent().unwrap());
+    sim.pre_image(
+        &destination,
+        FilePreImageSource::KqueueDeleteBaseline {
+            parent: Some(parent),
+        },
+    );
+    if different_baseline_inode
+        && let CaptureEventKind::FilePreImage { inode, .. } = &mut sim.events[0].kind
+    {
+        inode.inode += 1;
+    }
+    if changed_destination {
+        std::fs::write(&destination, b"mid-command").unwrap();
+    }
+    sim.recorded_write("new", b"replacement");
+    kqueue_post_write(&mut sim);
+    if different_source_inode
+        && let CaptureEventKind::FilePreImage { inode, .. } =
+            &mut sim.events.last_mut().unwrap().kind
+    {
+        inode.inode += 1;
+    }
+    sim.recorded_move("new", "destination", RenameImage::Shim);
+    journal_diff(&mut sim, "destination", FileKind::Regular);
+    sim.emit(CaptureEventKind::TreeOp(TreeOp::Unlink {
+        inode: victim,
+        path: destination,
+        kind: FileKind::Regular,
+        mode: 0o100640,
+    }));
+    for event in &mut sim.events {
+        match &mut event.kind {
+            CaptureEventKind::EntryEvidence(Fact::Birth { obs } | Fact::Transfer { obs }) => {
+                obs.clock = Clock::HostMonotonic;
+            }
+            CaptureEventKind::FilePreImageObservation { observed, .. } => {
+                observed.clock = Clock::HostMonotonic;
+            }
+            _ => {}
+        }
+    }
+    (sim, before)
+}
+
+#[test]
+fn kqueue_transfer_restores_the_verified_pre_command_destination() {
+    let (sim, before) = kqueue_transfer_fixture(false, false, false);
+    check_birth_request(&sim, None, &before, true);
+}
+
+#[test]
+fn kqueue_transfer_refuses_a_baseline_disagreement_up_front() {
+    for (changed, different_inode) in [(true, false), (false, true)] {
+        let (sim, before) = kqueue_transfer_fixture(changed, different_inode, false);
+        check_birth_request(&sim, None, &before, false);
+    }
+}
+
+#[test]
+fn kqueue_transfer_never_consumes_an_image_from_a_different_source_lifetime() {
+    let (sim, before) = kqueue_transfer_fixture(false, false, true);
+    check_birth_request(&sim, None, &before, false);
+}
+
 fn check_birth_requests(
     sim: &Sim,
     splits: &[usize],

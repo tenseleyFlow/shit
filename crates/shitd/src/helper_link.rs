@@ -1030,6 +1030,7 @@ fn dispatch_response(
                     // captures (previously the W02.B path discarded
                     // it as a v1 tradeoff).
                     post_content_hash,
+                    kernel_tier,
                     index,
                 ) {
                     tracing::error!(error = %e, %session, seq, "baseline-promoted FilePreImage journal failed");
@@ -1668,22 +1669,28 @@ fn kqueue_image_parent(
     object: shit_planner::InodeRef,
 ) -> Option<shit_planner::InodeRef> {
     use std::os::unix::fs::MetadataExt;
+    let before = kqueue_path_parent(path)?;
+    let still_compatible = match std::fs::symlink_metadata(path) {
+        Ok(entry) => {
+            entry.is_file()
+                && entry.nlink() == 1
+                && shit_planner::InodeRef::new(entry.dev(), entry.ino()) == object
+        }
+        // The helper saw the file through its fd before this path disappeared.
+        // Pairing this image now requires a proved departure from the same parent.
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    (still_compatible && kqueue_path_parent(path) == Some(before)).then_some(before)
+}
+
+fn kqueue_path_parent(path: &std::path::Path) -> Option<shit_planner::InodeRef> {
+    use std::os::unix::fs::MetadataExt;
     if !path.is_absolute() {
         return None;
     }
-    let parent_path = path.parent()?;
-    let parent = || {
-        let meta = std::fs::metadata(parent_path).ok()?;
-        meta.is_dir()
-            .then(|| shit_planner::InodeRef::new(meta.dev(), meta.ino()))
-    };
-    let before = parent()?;
-    let entry = std::fs::symlink_metadata(path).ok()?;
-    (entry.is_file()
-        && entry.nlink() == 1
-        && shit_planner::InodeRef::new(entry.dev(), entry.ino()) == object
-        && parent() == Some(before))
-    .then_some(before)
+    let meta = std::fs::metadata(path.parent()?).ok()?;
+    meta.is_dir()
+        .then(|| shit_planner::InodeRef::new(meta.dev(), meta.ino()))
 }
 
 /// Journal a `TreeOp::Unlink` exactly once per `(command, inode, path)`.
@@ -1991,6 +1998,7 @@ fn handle_baseline_promoted_pre_image(
     flags: u32,
     is_delete: bool,
     post_content_hash: Option<[u8; 32]>,
+    kernel_tier: &str,
     index: &Index,
 ) -> Result<(), HelperLinkError> {
     let command = CommandId { session, seq };
@@ -2038,7 +2046,13 @@ fn handle_baseline_promoted_pre_image(
             // transient safety-net for the Create+Unlink+PreImage
             // shape that BSD kqueue can emit (atomic-rename racing
             // dir-diff). See plan.rs::classify_replace_paths.
-            source: shit_planner::FilePreImageSource::BaselineCachePromote,
+            source: if is_delete && kernel_tier == "kqueue" {
+                shit_planner::FilePreImageSource::KqueueDeleteBaseline {
+                    parent: kqueue_path_parent(&path_buf),
+                }
+            } else {
+                shit_planner::FilePreImageSource::BaselineCachePromote
+            },
         },
     };
     index

@@ -72,10 +72,11 @@ def cases():
 
 
 def kqueue_cases():
-    return [Case(files, 1, False, "none", "other", "none", "never", "none", 1,
+    return [Case(files, 1, False, existing, "other", "none", "never", "none", 1,
                  kqueue_shape=shape)
-            for files, shape in ((1, "survives"), (3, "survives"),
-                                 (1, "unlink-recreate"), (1, "rename-replace"))]
+            for files, existing, shape in ((1, "none", "survives"), (3, "none", "survives"),
+                                           (1, "none", "unlink-recreate"), (1, "none", "rename-replace"),
+                                           (1, "all", "transfer"), (1, "all", "transfer-after-write"))]
 
 
 def snapshot(root, stage_metadata=False):
@@ -138,7 +139,11 @@ def seed(case):
 def mutate(case, seq):
     if case.kqueue_shape:
         for index in range(case.files):
-            path = destination(case, index)
+            dest = destination(case, index)
+            transfer = case.kqueue_shape.startswith("transfer")
+            path = dest.with_suffix(".stage") if transfer else dest
+            if case.kqueue_shape == "transfer-after-write":
+                dest.write_text("modified before transfer\n")
             with path.open("x") as handle:
                 handle.write("initial bytes\n")
             # Let the directory diff register the new file before a write
@@ -153,6 +158,8 @@ def mutate(case, seq):
             elif case.kqueue_shape == "rename-replace":
                 path.rename(path.with_suffix(".moved"))
                 path.write_text("replacement bytes\n")
+            elif transfer:
+                os.replace(path, dest)
         return None
     dirs = stage_paths(case)
     if seq == 1:
