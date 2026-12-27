@@ -2394,7 +2394,7 @@ async fn run(cli: SidecarConfig, setup: PrivilegedSetup) -> anyhow::Result<()> {
     // it returns NotEntitled and we proceed FSEvents-only.
     #[cfg(target_os = "macos")]
     let macos_capture: Option<capture::macos::CaptureControl> = {
-        match capture::macos::spawn(Arc::clone(&conn)) {
+        match capture::macos::spawn(Arc::clone(&conn), &cli.state_dir) {
             Ok((ctrl, _join)) => {
                 tracing::info!("macos fsevents capture runtime spawned");
                 Some(ctrl)

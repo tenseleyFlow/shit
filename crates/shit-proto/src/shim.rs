@@ -560,10 +560,7 @@ mod tests {
     /// by name rather than misread.
     #[test]
     fn shim_frames_are_versioned_and_old_ones_are_rejected() {
-        use crate::frame::{
-            DecodeError, SHIM_WIRE_VERSION, decode_shim_frame, encode_frame_large,
-            encode_shim_frame,
-        };
+        use crate::frame::{DecodeError, SHIM_WIRE_VERSION, decode_shim_frame, encode_shim_frame};
         let n = ShimNotification {
             pid: 1,
             syscall: "unlink".into(),
@@ -586,12 +583,7 @@ mod tests {
         let frame = encode_shim_frame(&n).unwrap();
         assert_eq!(frame[4], SHIM_WIRE_VERSION);
         assert_eq!(decode_shim_frame::<ShimNotification>(&frame).unwrap(), n);
-        let old = encode_frame_large(&n).unwrap();
-        assert!(matches!(
-            decode_shim_frame::<ShimNotification>(&old),
-            Err(DecodeError::UnsupportedVersion(1))
-        ));
-        for v in 2..SHIM_WIRE_VERSION {
+        for v in 1..SHIM_WIRE_VERSION {
             let mut old = frame.clone();
             old[4] = v;
             assert!(matches!(

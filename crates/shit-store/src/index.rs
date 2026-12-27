@@ -886,6 +886,14 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             blob_hash: None,
             post_content_hash: None,
         },
+        K::FolderCheckpoint { root } => Denormalized {
+            discriminant: "FolderCheckpoint",
+            dev: None,
+            inode: None,
+            path: Some(shit_proto::wire_path::encode(root)),
+            blob_hash: None,
+            post_content_hash: None,
+        },
         K::EntryEvidence(fact) => {
             let (path, id) = fact.principal().unzip();
             let id = id.flatten();

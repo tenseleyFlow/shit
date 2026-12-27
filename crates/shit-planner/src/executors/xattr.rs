@@ -18,6 +18,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// macOS assigns provenance in the kernel and ignores attempts to replace it.
+pub fn is_restorable_xattr(name: &str) -> bool {
+    !cfg!(target_os = "macos") || name != "com.apple.provenance"
+}
+
 /// Drive xattrs on `path` to exactly match `target`. Adds missing,
 /// updates differing, removes orphans. Returns the count of changed
 /// attrs (mostly for tracing).
@@ -60,7 +65,7 @@ mod platform {
 
         // Set adds + updates.
         for (k, v) in target {
-            if should_skip_restore(k) {
+            if !is_restorable_xattr(k) {
                 continue;
             }
             if current.get(k).map(|cv| cv == v).unwrap_or(false) {
@@ -82,7 +87,7 @@ mod platform {
 
         // Delete orphans (in current but not in target).
         for k in current.keys() {
-            if target.contains_key(k) || should_skip_restore(k) {
+            if target.contains_key(k) || !is_restorable_xattr(k) {
                 continue;
             }
             let cname = match cname_for(k) {
@@ -117,28 +122,6 @@ mod platform {
         // macOS xattrs use their full name verbatim (no namespace
         // prefix logic). `com.apple.*` flows through identically.
         CString::new(name).map_err(|e| format!("xattr name has interior NUL: {e}"))
-    }
-
-    /// macOS-only filter for xattrs we should NEVER write back during
-    /// restore — they're either system-managed (kernel auto-stamps a
-    /// fresh value on the restored file; clobbering with an old value
-    /// breaks the system tracking) or otherwise unsafe to forge.
-    ///
-    /// `com.apple.provenance` is stamped by the kernel on file
-    /// creation on macOS 14+. Restoring our captured-old value would
-    /// pin the file to a stale provenance record.
-    ///
-    /// Everything else, including `com.apple.quarantine`,
-    /// `com.apple.metadata:*`, `com.apple.FinderInfo`, ACLs, and
-    /// codesign signatures, is user-meaningful and we DO restore.
-    #[cfg(target_os = "macos")]
-    fn should_skip_restore(name: &str) -> bool {
-        matches!(name, "com.apple.provenance")
-    }
-    #[cfg(not(target_os = "macos"))]
-    #[allow(dead_code)]
-    fn should_skip_restore(_name: &str) -> bool {
-        false
     }
 
     #[cfg(target_os = "freebsd")]

@@ -19,6 +19,7 @@ pub mod events;
 pub mod exec_log;
 pub mod executor;
 pub mod executors;
+mod folder_checkpoint;
 pub mod inode;
 pub mod inverse;
 pub mod metadata;

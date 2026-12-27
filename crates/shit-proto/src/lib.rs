@@ -313,3 +313,6 @@ impl std::str::FromStr for ShellKind {
 #[derive(Debug, thiserror::Error)]
 #[error("unknown shell kind: {0}")]
 pub struct ShellKindParseError(pub String);
+
+// Shared by the daemon's clone producer and the macOS event filters.
+pub const FOLDER_CHECKPOINT_STAGING: &str = "folder-checkpoints";

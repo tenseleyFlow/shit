@@ -89,6 +89,11 @@ pub fn render(
     }
     writeln!(w)?;
 
+    if let Some(scope) = &body.checkpoint_scope {
+        writeln!(w, "{scope}")?;
+        writeln!(w)?;
+    }
+
     // Plan summary section.
     writeln!(w, "plan: {} node(s)", body.plan_summary.total_nodes)?;
     for (tier, count) in &body.plan_summary.tier_counts {
@@ -473,6 +478,7 @@ mod tests {
             events: vec![],
             events_total: 0,
             truncated_at: None,
+            checkpoint_scope: None,
             plan_summary: shit_proto::CmdDetailPlanSummary::default(),
         }
     }

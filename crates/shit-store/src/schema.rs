@@ -22,9 +22,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
         include_str!("../migrations/0003-large-objects-and-holds.sql"),
     ),
     (4, include_str!("../migrations/0004-container-stash.sql")),
+    (5, include_str!("../migrations/0005-folder-checkpoint.sql")),
 ];
 
-const TARGET_VERSION: u32 = 4;
+const TARGET_VERSION: u32 = 5;
 
 pub fn apply(conn: &Connection) -> Result<(), SchemaError> {
     // Pragmas first: durable but not paranoid.
@@ -193,7 +194,7 @@ mod tests {
 
         // Run apply(); only v4 should execute.
         apply(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 4);
+        assert_eq!(current_version(&conn).unwrap(), TARGET_VERSION);
 
         // The container_stashes table exists.
         let has_table: bool = conn

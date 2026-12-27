@@ -71,6 +71,18 @@ pub fn plan_forward(
     // legitimately reuse the same pre-value within one command.
     let paired_flags_shims = paired_flags_shim_events(&live);
 
+    if crate::folder_checkpoint::Batch::from_events(events).is_some() {
+        nodes.push(PlanNode {
+            op: InverseOp::Refuse {
+                class: "checkpoint-redo-unavailable".into(),
+                reason: "the folder checkpoint stores the earlier tree only".into(),
+                remediation: None,
+            },
+            cohort: 0,
+            conflict: None,
+        });
+        live.clear();
+    }
     for ev in live {
         emit_forward_for_event(ev, probe, &paired_flags_shims, &mut nodes, &mut warnings);
     }
@@ -498,7 +510,8 @@ fn emit_forward_for_event(
         CaptureEventKind::RenameCall { .. }
         | CaptureEventKind::RenameOutcome { .. }
         | CaptureEventKind::EntryEvidence(_)
-        | CaptureEventKind::FilePreImageObservation { .. } => {}
+        | CaptureEventKind::FilePreImageObservation { .. }
+        | CaptureEventKind::FolderCheckpoint { .. } => {}
         CaptureEventKind::CaptureRefused { path, detail, .. } => {
             // AU10 — the original capture was incomplete; redo
             // (forward) has nothing to apply either. Surface the

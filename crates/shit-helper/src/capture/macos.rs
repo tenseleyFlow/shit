@@ -177,11 +177,17 @@ impl CaptureControl {
 /// The pump runs until it receives `ControlMsg::Shutdown` or the
 /// control channel is closed. It owns the `FsEventsStream` and
 /// recreates it on every attach/detach.
-pub fn spawn(conn: Arc<Conn>) -> std::io::Result<(CaptureControl, JoinHandle<()>)> {
+pub fn spawn(
+    conn: Arc<Conn>,
+    state_dir: &Path,
+) -> std::io::Result<(CaptureControl, JoinHandle<()>)> {
     let (ctrl_tx, ctrl_rx) = sync_channel::<ControlMsg>(CONTROL_CHANNEL_CAPACITY);
+    let staging_root = std::fs::canonicalize(state_dir)
+        .unwrap_or_else(|_| state_dir.to_owned())
+        .join(shit_proto::FOLDER_CHECKPOINT_STAGING);
     let handle = std::thread::Builder::new()
         .name("shit-macos-capture-pump".to_string())
-        .spawn(move || pump(conn, ctrl_rx))?;
+        .spawn(move || pump(conn, ctrl_rx, staging_root))?;
     Ok((CaptureControl { tx: ctrl_tx }, handle))
 }
 
@@ -200,6 +206,7 @@ struct PendingRename {
 
 struct PumpState {
     conn: Arc<Conn>,
+    staging_root: PathBuf,
     /// Active tracked subtrees. Ordered for deterministic
     /// longest-prefix iteration.
     watches: BTreeMap<CommandId, PathBuf>,
@@ -212,9 +219,10 @@ struct PumpState {
 }
 
 impl PumpState {
-    fn new(conn: Arc<Conn>) -> Self {
+    fn new(conn: Arc<Conn>, staging_root: PathBuf) -> Self {
         Self {
             conn,
+            staging_root,
             watches: BTreeMap::new(),
             stream: None,
             pending_rename: None,
@@ -313,6 +321,9 @@ impl PumpState {
     }
 
     fn handle_event(&mut self, record: FsEventRecord) {
+        if record.path.starts_with(&self.staging_root) {
+            return;
+        }
         // Root-changed: the watch root itself moved/disappeared.
         // Log loudly; the daemon may want to invalidate the tree but
         // for M01.A we don't synthesize an UnwatchTree.
@@ -505,8 +516,8 @@ fn find_owning_command(
     best.map(|(c, r, _)| (c, r))
 }
 
-fn pump(conn: Arc<Conn>, ctrl_rx: Receiver<ControlMsg>) {
-    let mut state = PumpState::new(conn);
+fn pump(conn: Arc<Conn>, ctrl_rx: Receiver<ControlMsg>, staging_root: PathBuf) {
+    let mut state = PumpState::new(conn, staging_root);
     tracing::info!("macos fsevents capture pump started");
     loop {
         // 1. Control first (low-latency attach/detach).

@@ -974,6 +974,7 @@ pub struct CmdDetailBody {
     /// events; renderer appends a "(truncated; use --json for the
     /// full envelope)" note. `None` when the full set fit.
     pub truncated_at: Option<usize>,
+    pub checkpoint_scope: Option<String>,
     pub plan_summary: CmdDetailPlanSummary,
 }
 

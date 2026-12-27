@@ -85,6 +85,12 @@ pub async fn serve(
     // running their LD_PRELOAD shim'd commands) can write here.
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     info!(path = %sock_path.display(), "shim listener listening");
+    #[cfg(target_os = "macos")]
+    let checkpoint_stage = (!cfg.folder_checkpoint_dirs.is_empty()).then(|| {
+        std::fs::canonicalize(&cfg.state_dir)
+            .unwrap_or_else(|_| cfg.state_dir.clone())
+            .join(shit_proto::FOLDER_CHECKPOINT_STAGING)
+    });
 
     loop {
         tokio::select! {
@@ -94,8 +100,14 @@ pub async fn serve(
                     let blob_store = Arc::clone(&blob_store);
                     let active = Arc::clone(&active);
                     let live_baseline = Arc::clone(&live_baseline);
+                    #[cfg(target_os = "macos")]
+                    let checkpoint_stage = checkpoint_stage.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_one(stream, index, blob_store, active, live_baseline).await {
+                        if let Err(e) = handle_one(
+                            stream, index, blob_store, active, live_baseline,
+                            #[cfg(target_os = "macos")]
+                            checkpoint_stage,
+                        ).await {
                             debug!(err = %e, "shim client errored");
                         }
                     });
@@ -121,6 +133,7 @@ async fn handle_one(
     blob_store: Arc<BlobStore>,
     active: Arc<ActiveCommands>,
     live_baseline: Arc<LiveBaseline>,
+    #[cfg(target_os = "macos")] checkpoint_stage: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     // W06.A.4.1: dynamic-allocation buffer. Read the 4-byte u32 BE
     // length prefix exactly, then allocate a buffer sized to the
@@ -203,8 +216,7 @@ async fn handle_one(
             );
             // L5 (review of #232, item 4; #225): resolve the peer to its
             // command before acking (the caller may exit right after),
-            // then ack Allow. Acks are version-1 frames, which every shim
-            // reads, so the old shim does not wait out its timeout.
+            // then ack Allow so a peer on the current frame version can proceed.
             let command = peer_pid.and_then(|p| active.resolve_by_descendant(p));
             if let Ok(frame) = encode_frame(&ShimAck::Allow) {
                 let _ = stream.write_all(&frame).await;
@@ -221,6 +233,16 @@ async fn handle_one(
             return Ok(());
         }
     };
+    #[cfg(target_os = "macos")]
+    if let Some(staging) = checkpoint_stage.as_deref()
+        && note
+            .arg
+            .split('\t')
+            .all(|arg| shit_proto::wire_path::decode(arg).starts_with(staging))
+    {
+        stream.write_all(&encode_frame(&ShimAck::Allow)?).await?;
+        return Ok(());
+    }
     debug!(
         pid = note.pid,
         syscall = %note.syscall,
@@ -2248,6 +2270,8 @@ mod tests {
                 blob_store,
                 active,
                 Arc::new(LiveBaseline::new()),
+                #[cfg(target_os = "macos")]
+                None,
             )
             .await
             .unwrap();
@@ -2751,9 +2775,17 @@ mod tests {
         let live_baseline = Arc::new(LiveBaseline::new());
         let _accept = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_one(stream, index, blob_store, active, live_baseline)
-                .await
-                .unwrap();
+            handle_one(
+                stream,
+                index,
+                blob_store,
+                active,
+                live_baseline,
+                #[cfg(target_os = "macos")]
+                None,
+            )
+            .await
+            .unwrap();
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3670,7 +3702,7 @@ mod tests {
 
     /// Review of #232, item 4: a frame from an older shim (version 1, or
     /// version 2 from #223's shim) from a process running under a tracked
-    /// command. The peer gets an Allow ack it can decode, and the command
+    /// command. The daemon sends an Allow ack, and the command
     /// gets one capture-gap refusal.
     #[test]
     fn old_shim_frame_is_acked_and_journals_a_version_gap() {
@@ -3711,18 +3743,13 @@ mod tests {
                 blobs,
                 active,
                 Arc::new(LiveBaseline::new()),
+                #[cfg(target_os = "macos")]
+                None,
             ))
         };
         let mut ours = ours;
-        // A frame as a shim from before the upgrade sends it: the
-        // generic version-1 frame, or a current frame stamped 2.
-        let old = if version == 1 {
-            encode_frame(&open_note("open", None)).unwrap()
-        } else {
-            let mut f = shit_proto::encode_shim_frame(&open_note("open", None)).unwrap();
-            f[4] = version;
-            f
-        };
+        let mut old = shit_proto::encode_shim_frame(&open_note("open", None)).unwrap();
+        old[4] = version;
         std::io::Write::write_all(&mut ours, &old).unwrap();
         ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut len = [0u8; 4];

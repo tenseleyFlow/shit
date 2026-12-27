@@ -35,6 +35,20 @@ pub struct Config {
     /// R3: capture policy. The `[capture]` table in `config.toml`.
     #[serde(default)]
     pub capture: CaptureConfig,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub folder_checkpoint_dirs: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub folder_checkpoint: FolderCheckpointConfig,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default, Deserialize)]
+pub struct FolderCheckpointConfig {
+    max_entries: Option<usize>,
+    max_bytes: Option<u64>,
+    deadline_ms: Option<u64>,
 }
 
 /// Capture policy knobs (D-3).
@@ -162,6 +176,10 @@ pub struct ResolvedConfig {
     /// Why `SHIT_STRICT_CAPTURE` was ignored, for logging at startup
     /// (config resolves before tracing is up).
     pub strict_capture_warning: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub folder_checkpoint_dirs: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub folder_checkpoint_limits: crate::folder_checkpoint::Limits,
 }
 
 impl ResolvedConfig {
@@ -221,6 +239,37 @@ impl Config {
             },
             strict_capture,
             strict_capture_warning,
+            #[cfg(target_os = "macos")]
+            folder_checkpoint_dirs: self
+                .folder_checkpoint_dirs
+                .into_iter()
+                .map(|path| {
+                    anyhow::ensure!(
+                        path.is_absolute(),
+                        "folder checkpoint path must be absolute: {}",
+                        path.display()
+                    );
+                    std::fs::canonicalize(&path).with_context(|| {
+                        format!("resolve folder checkpoint path {}", path.display())
+                    })
+                })
+                .collect::<Result<_>>()?,
+            #[cfg(target_os = "macos")]
+            folder_checkpoint_limits: {
+                use crate::folder_checkpoint::Limits;
+                let defaults = Limits::default();
+                Limits {
+                    entries: self
+                        .folder_checkpoint
+                        .max_entries
+                        .unwrap_or(defaults.entries),
+                    bytes: self.folder_checkpoint.max_bytes.unwrap_or(defaults.bytes),
+                    deadline_ms: self
+                        .folder_checkpoint
+                        .deadline_ms
+                        .unwrap_or(defaults.deadline_ms),
+                }
+            },
         })
     }
 }

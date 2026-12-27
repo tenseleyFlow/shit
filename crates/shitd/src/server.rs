@@ -118,6 +118,11 @@ pub struct CloseCtx {
     pub helper_link: Option<Arc<HelperLink>>,
     pub closing: Arc<ClosingCommands>,
     pub strict_capture: bool,
+    #[cfg(target_os = "macos")]
+    checkpoint: Option<(
+        Arc<crate::folder_checkpoint::Checkpoints>,
+        Arc<shit_store::BlobStore>,
+    )>,
 }
 
 fn idle_tick(idle_timeout: Duration) -> Duration {
@@ -144,6 +149,7 @@ pub async fn serve(
     cfg: ResolvedConfig,
     stats: Arc<Stats>,
     index: Arc<Index>,
+    #[cfg(target_os = "macos")] blobs: Arc<shit_store::BlobStore>,
     env_stash: Arc<EnvPreStash>,
     shell_state_stash: Arc<crate::shell_state_track::ShellStatePreStash>,
     active: Arc<ActiveCommands>,
@@ -162,6 +168,13 @@ pub async fn serve(
         helper_link: helper_link.clone(),
         closing,
         strict_capture: cfg.strict_capture,
+        #[cfg(target_os = "macos")]
+        checkpoint: (!cfg.folder_checkpoint_dirs.is_empty()).then(|| {
+            (
+                Arc::new(crate::folder_checkpoint::Checkpoints::new(&cfg)),
+                blobs,
+            )
+        }),
     };
     if let Some(parent) = cfg.hook_socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -489,6 +502,22 @@ fn handle(
             if let Err(e) = index.put_command(&cmd) {
                 warn!(err = %e, "put_command failed");
             }
+            #[cfg(target_os = "macos")]
+            if let (Some((checkpoints, _)), Some(ready)) =
+                (&close_ctx.checkpoint, &close_ctx.watch_ready)
+            {
+                match checkpoints.start(
+                    command,
+                    &cmd.cwd,
+                    shit_planner::InodeRef::new(*cwd_dev, *cwd_inode),
+                    index,
+                ) {
+                    Some(false) => ready.mark_failed(command, "folder checkpoint refused".into()),
+                    Some(true) if helper_link.is_none() => ready.mark_ready(command),
+                    None if helper_link.is_none() => ready.mark_failed(command, "no helper".into()),
+                    _ => {}
+                }
+            }
             // S24.C: tell the privileged helper to start watching the
             // command's process tree. The kqueue producer (FreeBSD)
             // and the fanotify producer (Linux) both consume this.
@@ -536,6 +565,14 @@ fn handle(
                 <Index as shit_planner::PlannerStore>::command_by_id(index, command)
             {
                 active.remove(existing.pid, command);
+                #[cfg(target_os = "macos")]
+                if let Some((checkpoints, blobs)) = &close_ctx.checkpoint {
+                    let ready = close_ctx
+                        .watch_ready
+                        .as_ref()
+                        .is_some_and(|map| map.wait_was_observed(command));
+                    checkpoints.finish(command, existing.pid, ready, index, blobs);
+                }
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
                 // can't observe xattr changes under cap_enter
                 // (extattr_*_fd blocked at the syscall level), so the
@@ -649,6 +686,10 @@ fn handle(
         HookMessage::SessionClose { .. } => {
             info!(%session, kind, "session close");
             close_ctx.live_baseline.close_session_watches(session, ts);
+            #[cfg(target_os = "macos")]
+            if let Some((checkpoints, _)) = &close_ctx.checkpoint {
+                checkpoints.forget_session(session);
+            }
             if let Err(e) = index.close_session(session, ts) {
                 warn!(err = %e, "close_session failed");
             }
@@ -749,6 +790,8 @@ mod close_barrier_tests {
             helper_link: link,
             closing: Arc::new(ClosingCommands::new()),
             strict_capture,
+            #[cfg(target_os = "macos")]
+            checkpoint: None,
         }
     }
 
@@ -993,6 +1036,8 @@ mod close_barrier_tests {
             helper_link: None,
             closing: Arc::new(ClosingCommands::new()),
             strict_capture: true,
+            #[cfg(target_os = "macos")]
+            checkpoint: None,
         };
         assert!(ctx.closing.begin(cmd(5)));
         finalize_post_exec(&ctx, cmd(5), 3, TimePoint::new(9, 9), Ok(()));
@@ -1039,6 +1084,8 @@ mod close_barrier_tests {
                 helper_link: None,
                 closing: Arc::new(ClosingCommands::new()),
                 strict_capture: strict,
+                #[cfg(target_os = "macos")]
+                checkpoint: None,
             };
             assert!(ctx.closing.begin(cmd(6)));
             finalize_post_exec(

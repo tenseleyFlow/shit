@@ -78,3 +78,7 @@ are attributed to that command.
   `setattrlist(ATTR_CMN_CHGTIME)` returned success and left ctime unchanged.
   Keep ctime as observation evidence. The existing macOS executor restores
   mtime. The smoke checks mtime.
+- APFS assigned `com.apple.provenance` to fresh scratch files. An attempt
+  to remove it returned success while leaving the value in place. Record
+  it in the manifest. Use the executor's shared filter for attributes
+  that undo can restore, and compare those in the smoke.

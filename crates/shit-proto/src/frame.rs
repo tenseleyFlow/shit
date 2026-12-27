@@ -3,7 +3,8 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub const WIRE_VERSION: u8 = 1;
+/// Version 2 adds the folder checkpoint scope to command details.
+pub const WIRE_VERSION: u8 = 2;
 
 /// Version byte of shim -> daemon notification frames
 /// ([`crate::ShimNotification`]). postcard is not self-describing, so

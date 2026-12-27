@@ -76,6 +76,8 @@ const JSON_ONLY_CAPTURE_EVENT_KINDS: &[&str] = &[
     "RenameOutcome",
     "EntryEvidence",
     "FilePreImageObservation",
+    // The checkpoint scope is rendered above the event list.
+    "FolderCheckpoint",
 ];
 
 /// Subvariants of `TreeOp` that intentionally render via the JSON

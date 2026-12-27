@@ -1280,6 +1280,7 @@ fn handle_cmd_detail(
     };
     let all_events = index.events_for_command(command_id);
     let events_total = all_events.len();
+    let checkpoint_scope = folder_checkpoint_scope(&all_events);
 
     // Build the plan from the FULL event set (truncating events
     // would skew the plan-summary's tier counts). Reusing the
@@ -1335,6 +1336,7 @@ fn handle_cmd_detail(
         events: events_wire,
         events_total,
         truncated_at,
+        checkpoint_scope,
         plan_summary: shit_proto::CmdDetailPlanSummary {
             total_nodes,
             tier_counts,
@@ -1423,6 +1425,7 @@ fn capture_event_kind_label(kind: &shit_planner::events::CaptureEventKind) -> &'
         K::RenameCall { .. } => "RenameCall",
         K::RenameOutcome { .. } => "RenameOutcome",
         K::EntryEvidence(_) => "EntryEvidence",
+        K::FolderCheckpoint { .. } => "FolderCheckpoint",
         K::FilePreImageObservation { .. } => "FilePreImageObservation",
     }
 }
@@ -1472,6 +1475,19 @@ fn time_point_to_unix_nanos(tp: shit_planner::TimePoint) -> i64 {
 
 /// S24.C — execute an UndoPlan derived from the most recent N completed
 /// commands. Returns a wire-friendly report; the CLI prints it as-is.
+fn folder_checkpoint_scope(events: &[shit_planner::events::CaptureEvent]) -> Option<String> {
+    use shit_planner::events::CaptureEventKind;
+    events.iter().find_map(|row| {
+        let CaptureEventKind::FolderCheckpoint { root } = &row.kind else {
+            return None;
+        };
+        Some(format!(
+            "Folder checkpoint for {} covers direct children only. Changes elsewhere by programs without the preload library were not observed.",
+            root.display(),
+        ))
+    })
+}
+
 fn handle_undo(
     req: UndoRequest,
     allow_partial: bool,
@@ -1597,6 +1613,9 @@ fn handle_undo(
                     },
                 }]
             });
+        if let Some(scope) = folder_checkpoint_scope(&events) {
+            detail_lines.push(scope);
+        }
         (cmd, events)
     });
     let reports = run_undo_request(
