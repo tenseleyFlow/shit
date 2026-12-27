@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 [--bisect] {ebpf-lsm|fanotify-perm} {dynamic|static} {off|on} SEED PROFILE OPS OUTPUT [ONLY]" >&2
+    echo "usage: $0 [--bisect] {ebpf-lsm|fanotify-perm} {hook|preload|static} {off|on} SEED PROFILE OPS OUTPUT [ONLY]" >&2
     exit 2
 }
 
@@ -14,9 +14,9 @@ if [[ "${1:-}" == --bisect ]]; then
     shift
 fi
 [[ $# == 7 || $# == 8 ]] || usage
-tier=$1 link=$2 strict=$3 seed=$4 profile=$5 ops=$6 output=$7 only=${8:-}
+tier=$1 config=$2 strict=$3 seed=$4 profile=$5 ops=$6 output=$7 only=${8:-}
 case "$tier" in ebpf-lsm|fanotify-perm) ;; *) usage ;; esac
-case "$link" in dynamic|static) ;; *) usage ;; esac
+case "$config" in hook|preload|static) ;; *) usage ;; esac
 case "$strict" in off|on) ;; *) usage ;; esac
 [[ -z "$only" || "$bisect" == 0 ]] || usage
 
@@ -36,10 +36,8 @@ umask 022
 
 shim="$bin/libshit_preload_shim.so"
 mutator="$bin/shit-mutator"
-expected_shim=present
-if [[ "$link" == static ]]; then
+if [[ "$config" == static ]]; then
     mutator="$bin/shit-mutator-static"
-    expected_shim=absent
 fi
 
 [[ "$(uname -s)" == Linux ]] || { echo "Linux capture harness requires Linux" >&2; exit 2; }
@@ -48,14 +46,14 @@ for file in "$mutator" "$bin/shit" "$bin/shitd" "$bin/shit-tree" "$SHIT_HELPER_B
 done
 headers="$(LC_ALL=C readelf -lW "$mutator")"
 dynamic="$(LC_ALL=C readelf -dW "$mutator")"
-case "$link" in
+case "$config" in
     static)
         if [[ "$headers" == *INTERP* || "$dynamic" == *NEEDED* ]]; then
             echo "static mutator has a dynamic loader or dependency" >&2
             exit 2
         fi
         ;;
-    dynamic)
+    hook|preload)
         if [[ "$headers" != *INTERP* ]]; then
             echo "dynamic mutator has no dynamic loader" >&2
             exit 2
@@ -65,7 +63,7 @@ esac
 
 mkdir -- "$output"
 output="$(cd -- "$output" && pwd -P)"
-jq -n --arg tier "$tier" --arg link "$link" --arg strict "$strict" --arg seed "$seed" \
+jq -n --arg tier "$tier" --arg config "$config" --arg strict "$strict" --arg seed "$seed" \
     --arg profile "$profile" --arg ops "$ops" --arg only "$only" \
     '$ARGS.named' > "$output/case.json"
 
@@ -117,9 +115,32 @@ run_case() (
 
     extra=()
     [[ -z "$only" ]] || extra=(--only "$only")
-    LD_PRELOAD="$shim" SHIT_DIFF_SHIM="$shim" SHIT_DIFF_EXPECT_SHIM="$expected_shim" \
-        "$mutator" "${common[@]}" "${extra[@]}" >&"$mutation_log"
+    export _SHIT_SESSION="$session" _SHIT_SEQ=1
+    export SHIT_DIFF_SHIM="$shim"
+    case "$config" in
+        hook)
+            prefix=$("$bin/shit" auto-inject-install-env --shell prefix -- "$mutator" "${common[@]}" "${extra[@]}")
+            if [[ -n "$prefix" ]]; then
+                eval "$prefix command \"\$mutator\" \"\${common[@]}\" \"\${extra[@]}\"" >&"$mutation_log"
+            else
+                SHIT_DIFF_EXPECT_SHIM=absent "$mutator" "${common[@]}" "${extra[@]}" >&"$mutation_log"
+            fi
+            ;;
+        preload)
+            LD_PRELOAD="$shim" SHIT_DIFF_EXPECT_SHIM=present "$mutator" "${common[@]}" "${extra[@]}" >&"$mutation_log"
+            ;;
+        static)
+            SHIT_DIFF_EXPECT_SHIM=absent "$mutator" "${common[@]}" "${extra[@]}" >&"$mutation_log"
+            ;;
+    esac
     exec {mutation_log}>&-
+    if ! jq -es --argjson ops "$ops" --arg only "$only" '
+        map(.index) == (if $only == "" then [range($ops)] else [($only | tonumber)] end)
+        and all(.[]; .errno == 0 and (has("skipped") | not))
+    ' "$output/mutations.jsonl" >/dev/null; then
+        cat "$output/mutations.jsonl" >&2
+        smoke_fail "mutations missing, failed, or skipped (see $output/mutations.jsonl)"
+    fi
     "${hook[@]}" post-exec --session "$session" --seq 1 --exit-code 0 --sock "$SHIT_HOOK_SOCK"
 
     # PostExec finalization drains the helper before publishing the command's exit code.
@@ -151,7 +172,7 @@ if [[ "$bisect" == 1 && "$ops" -gt 1 ]] && jq -e '.outcome == "wrong"' "$output/
     mkdir -- "$output/bisect"
     while IFS=$'\t' read -r index operation; do
         case_dir="$output/bisect/$index"
-        "$script_dir/run.sh" "$tier" "$link" "$strict" "$seed" "$profile" "$ops" "$case_dir" "$index" >/dev/null
+        "$script_dir/run.sh" "$tier" "$config" "$strict" "$seed" "$profile" "$ops" "$case_dir" "$index" >/dev/null
         jq -c --arg operation "$operation" --argjson index "$index" \
             '{index: $index, operation: $operation, outcome, before_to_after, post_to_after}' "$case_dir/report.json"
     done < <(jq -r '[.index, .operation] | @tsv' "$output/mutations.jsonl") > "$output/bisect.jsonl"

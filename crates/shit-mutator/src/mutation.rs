@@ -55,16 +55,16 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
     let mut skipped = None;
     let (call, result) = match action.op {
         Create => {
-            args.extend(["O_WRONLY|O_CREAT|O_EXCL".into(), bytes_hex()]);
+            args.extend(["O_RDWR|O_CREAT|O_EXCL".into(), bytes_hex()]);
             (
-                "openat/write",
+                "std::fs open / Write::write_all",
                 File::create_new(path).and_then(|mut f| f.write_all(bytes)),
             )
         }
         Write => {
             args.extend([offset.to_string(), bytes_hex()]);
             (
-                "pwrite",
+                "FileExt::write_all_at",
                 OpenOptions::new()
                     .write(true)
                     .open(path)
@@ -72,9 +72,9 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
             )
         }
         Append => {
-            args.extend(["O_APPEND".into(), bytes_hex()]);
+            args.extend(["O_WRONLY|O_APPEND".into(), bytes_hex()]);
             (
-                "openat/write",
+                "std::fs open / Write::write_all",
                 OpenOptions::new()
                     .append(true)
                     .open(path)
@@ -84,7 +84,7 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
         TruncateFd => {
             args.push(len.to_string());
             (
-                "ftruncate",
+                "File::set_len",
                 OpenOptions::new()
                     .write(true)
                     .open(path)
@@ -98,10 +98,10 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
                 syscall(unsafe { libc::truncate(action.path.as_ptr(), len as libc::off_t) }),
             )
         }
-        Unlink => ("unlink", fs::remove_file(path)),
+        Unlink => ("std::fs::remove_file", fs::remove_file(path)),
         Rename | RenameOver => {
             args.push(other.into());
-            ("rename", fs::rename(path, other))
+            ("std::fs::rename", fs::rename(path, other))
         }
         Exchange => {
             args.extend([other.into(), "RENAME_EXCHANGE".into()]);
@@ -110,11 +110,11 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
                 linux_operation(&mut skipped, || linux::exchange(action)),
             )
         }
-        Mkdir => ("mkdir", fs::create_dir(path)),
-        Rmdir => ("rmdir", fs::remove_dir(path)),
+        Mkdir => ("std::fs::create_dir", fs::create_dir(path)),
+        Rmdir => ("std::fs::remove_dir", fs::remove_dir(path)),
         Hardlink => {
             args.push(other.into());
-            ("link", fs::hard_link(path, other))
+            ("std::fs::hard_link", fs::hard_link(path, other))
         }
         Symlink | SymlinkBytes => {
             use std::os::unix::ffi::OsStrExt;
@@ -159,7 +159,7 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
             };
             args.extend([seconds.to_string(), time.tv_usec.to_string()]);
             (
-                "utimes",
+                "libc::utimes (libc-selected syscall)",
                 syscall(unsafe { libc::utimes(action.path.as_ptr(), [time; 2].as_ptr()) }),
             )
         }
@@ -194,14 +194,19 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
         Mkfifo => {
             args.push("0600".into());
             (
-                "mkfifo",
+                "libc::mkfifo (libc-selected syscall)",
                 syscall(unsafe { libc::mkfifo(action.path.as_ptr(), 0o600) }),
             )
         }
         Tmpfile => {
-            args.extend(["O_TMPFILE|O_RDWR".into(), bytes_hex()]);
+            args.extend([
+                "O_TMPFILE|O_RDWR".into(),
+                "0600".into(),
+                "AT_SYMLINK_FOLLOW".into(),
+                bytes_hex(),
+            ]);
             (
-                "openat/write/linkat",
+                "libc::open / Write::write_all / libc::linkat",
                 linux_operation(&mut skipped, || linux::tmpfile(action)),
             )
         }
@@ -217,18 +222,21 @@ pub(crate) fn apply(action: &Action, previous_gate: Option<RawFd>) -> (Entry, Op
             let result = Child::start(action, previous_gate).map(|started| {
                 child = Some(started);
             });
-            ("fork/pwrite", result)
+            ("libc::fork / libc::open / libc::pwrite", result)
         }
         RemovedCwd => {
-            args.extend([other.into(), bytes_hex()]);
-            ("chdir/rmdir/write", write_after_rmdir(action))
+            args.extend([other.into(), "AT_REMOVEDIR".into(), bytes_hex()]);
+            (
+                "chdir / libc::unlinkat / Write::write_all",
+                write_after_rmdir(action),
+            )
         }
         Mixed | LargeTree => unreachable!("plans contain concrete operations"),
     };
     let mut entry = Entry {
         index: action.index,
         operation: action.op,
-        syscall: call,
+        api: call,
         args,
         errno: 0,
         skipped,

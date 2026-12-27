@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import itertools
 import json
 from pathlib import Path
@@ -19,7 +20,7 @@ PROFILES = (
     "xattr-remove", "acl", "mmap", "mkfifo", "tmpfile", "copy-file-range",
     "child-write", "removed-cwd", "mixed", "large-tree",
 )
-MODES = tuple(itertools.product(("dynamic", "static"), ("off", "on")))
+CONFIGS = tuple(itertools.product(("hook", "preload", "static"), ("off", "on")))
 OUTCOMES = ("exact", "dir-mtime", "refused", "wrong")
 
 
@@ -31,64 +32,128 @@ def fixtures(profile):
     return ((19, 1), (41, 1))
 
 
-def signature(report):
-    # Include the failed-undo delta as well as the remaining damage. This
-    # prevents a known silent miss from waiving a new partial application.
-    def changes(field):
-        changes = []
-        for entry in report[field]:
-            path = entry["path"]
-            # Undo can restore an anonymous tmpfile under its /proc fd name.
-            # The numeric portion is an inode number allocated by the filesystem.
-            if re.fullmatch(rb"#[0-9]+ \(deleted\)", bytes.fromhex(path)):
-                path = "tmpfile-inode-name"
-            changes.append(f'{path}={"+".join(entry["fields"])}')
-        return ",".join(sorted(changes))
+# Issue #299 covers these cases from the mixed fixture. An entry must
+# also bound the changed fields, by path and comparison, to observations.
+VARIABLE_CASES = frozenset(
+    f"ebpf-lsm/mixed/{config}/{strict}/{seed}"
+    for config, strict, seed in (
+        ("preload", "off", 19), ("preload", "off", 41),
+        ("preload", "on", 19), ("preload", "on", 41),
+        ("static", "off", 41), ("static", "on", 19), ("static", "on", 41),
+    )
+)
+COMPARISONS = ("before_to_after", "post_to_after")
+NODE_KEYS = {"type": "kind", "link-group": "links"}
 
-    status = "failed" if report["undo_status"] else "successful"
-    return f'{status}:{changes("before_to_after")}:{changes("post_to_after")}'
+
+def digest(value):
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+# Fingerprints retain mtime differences and anonymous tmpfile names as
+# classes. Wall-clock values and allocated inode numbers vary across runs.
+# Name normalization also applies to paths inside hard-link groups.
+def normalized_path(path):
+    if re.fullmatch(rb"#[0-9]+ \(deleted\)", bytes.fromhex(path)):
+        return "tmpfile-inode-name"
+    return path
+
+
+def observed_values(node, fields):
+    if node is None:
+        return None
+    values = {}
+    for field in fields:
+        key = NODE_KEYS.get(field, field)
+        value = node.get(key)
+        if key == "mtime":
+            continue
+        if key in ("xattrs", "acl"):
+            value = digest(value)
+        elif key == "links":
+            value = sorted(map(normalized_path, value))
+        elif key == "unreadable":
+            value = sorted(value or [])
+        values[key] = value
+    return values
+
+
+def observation(report, after):
+    # Both comparisons matter: identical remaining damage can hide a
+    # different partial undo. Retain observed values when a node exists.
+    result = {"undo_status": report["undo_status"]}
+    for comparison in COMPARISONS:
+        changes = []
+        for change in report[comparison]:
+            path, fields = change["path"], change["fields"]
+            node = after.get(path)
+            keys = sorted(node) if fields == ["added"] else fields
+            changes.append({
+                "path": normalized_path(path),
+                "fields": fields,
+                "values": observed_values(node, keys),
+            })
+        result[comparison] = sorted(changes, key=lambda change: (
+            change["path"], json.dumps(change, sort_keys=True),
+        ))
+    return result
+
+
+def valid_bounds(bounds):
+    return isinstance(bounds, dict) and set(bounds) == set(COMPARISONS) and all(
+        isinstance(paths, dict) and all(
+            (path == "tmpfile-inode-name" or re.fullmatch(r"(?:[0-9a-f]{2})+", path))
+            and isinstance(fields, list) and fields
+            and all(isinstance(field, str) and field for field in fields)
+            for path, fields in paths.items()
+        )
+        for paths in bounds.values()
+    )
 
 
 def load_known(path):
     known = {}
-    variable = {}
     for issue, cases in json.loads(path.read_text()).items():
         if not issue.isdecimal() or int(issue) <= 0 or not isinstance(cases, dict) or not cases:
             raise ValueError(f"invalid known failure issue {issue!r}")
-        for case, fingerprints in cases.items():
-            if not isinstance(fingerprints, list) or not fingerprints or not all(
-                isinstance(fingerprint, str) and fingerprint for fingerprint in fingerprints
+        for case, rule in cases.items():
+            if case in known:
+                raise ValueError(f"duplicate known failure for {case!r}")
+            if isinstance(rule, dict):
+                if issue != "299" or case not in VARIABLE_CASES or not valid_bounds(rule):
+                    raise ValueError(f"invalid variable fingerprint bounds for {case!r}")
+            elif not isinstance(rule, list) or not rule or not all(
+                isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                for fingerprint in rule
             ):
                 raise ValueError(f"invalid known failure fingerprints for {case!r}")
-            if "*" in fingerprints:
-                if fingerprints != ["*"] or case in variable:
-                    raise ValueError(f"invalid variable fingerprint for {case!r}")
-                variable[case] = int(issue)
-                continue
-            for fingerprint in fingerprints:
-                key = (case, fingerprint)
-                if key in known:
-                    raise ValueError(f"duplicate known failure {key!r}")
-                known[key] = int(issue)
-    for case, _ in known:
-        if case in variable:
-            raise ValueError(f"both exact and variable fingerprints for {case!r}")
-    return known, variable
+            known[case] = (int(issue), rule)
+    return known
 
 
-def gate_result(case, report, known, variable):
+def gate_result(case, report, after, known):
     outcome = report["outcome"]
-    issue = variable.get(case)
-    if outcome == "wrong":
-        fingerprint = signature(report)
-        if issue is None:
-            issue = known.get((case, fingerprint))
-        entry = {"signature": fingerprint, "issue": issue}
-        problem = f"new wrong result {fingerprint}" if issue is None else None
-        return entry, problem
-    if issue is not None:
-        return {"issue": issue}, f"expected wrong for #{issue}, observed {outcome}"
-    return {}, None
+    issue, rule = known.get(case, (None, None))
+    if outcome != "wrong":
+        if issue is not None:
+            return {"issue": issue}, f"expected wrong for #{issue}, observed {outcome}"
+        return {}, None
+
+    observed = observation(report, after)
+    fingerprint = digest(observed)
+    entry = {"signature": fingerprint, "observed": observed, "issue": issue}
+    if isinstance(rule, dict):
+        for comparison in COMPARISONS:
+            for change in observed[comparison]:
+                path = change["path"]
+                extra = set(change["fields"]) - set(rule[comparison].get(path, ()))
+                if extra:
+                    return entry, f"unexpected changes for #{issue} at {path}: {', '.join(sorted(extra))}"
+        return entry, None
+    if issue is not None and fingerprint in rule:
+        return entry, None
+    return entry, f"unrecognized wrong result {fingerprint}"
 
 
 def main():
@@ -99,7 +164,7 @@ def main():
     parser.add_argument("--known-failures", type=Path, default=HERE / "known-failures.json")
     parser.add_argument("--report-only", action="store_true", help="report gate changes without failing")
     args = parser.parse_args()
-    known, variable = load_known(args.known_failures)
+    known = load_known(args.known_failures)
     selected = set(args.profile or PROFILES)
     args.output.mkdir()
     unexpected = 0
@@ -112,19 +177,19 @@ def main():
             print(line, flush=True)
             print(line, file=table, flush=True)
 
-        emit("| Operation | Link mode | Strict | Exact | Dir-mtime | Refused | Wrong |")
+        emit("| Operation | Config | Strict | Exact | Dir-mtime | Refused | Wrong |")
         emit("| --- | --- | --- | ---: | ---: | ---: | ---: |")
         for profile in PROFILES:
             if profile not in selected:
                 continue
-            for link, strict in MODES:
+            for config, strict in CONFIGS:
                 outcomes = Counter()
                 for seed, ops in fixtures(profile):
-                    case_id = f"{args.tier}/{profile}/{link}/{strict}/{seed}"
-                    variable_cases += case_id in variable
-                    case_dir = args.output / f"{profile}-{link}-{strict}-{seed}"
+                    case_id = f"{args.tier}/{profile}/{config}/{strict}/{seed}"
+                    variable_cases += isinstance(known.get(case_id, (None, None))[1], dict)
+                    case_dir = args.output / f"{profile}-{config}-{strict}-{seed}"
                     result = subprocess.run([
-                        HERE / "run.sh", args.tier, link, strict, str(seed),
+                        HERE / "run.sh", args.tier, config, strict, str(seed),
                         profile, str(ops), case_dir,
                     ], stdout=subprocess.PIPE, text=True)
                     if result.returncode:
@@ -135,7 +200,8 @@ def main():
                     outcome = report["outcome"]
                     outcomes[outcome] += 1
                     entry = {"case": case_id, "outcome": outcome, "artifacts": case_dir.name}
-                    metadata, problem = gate_result(case_id, report, known, variable)
+                    after = json.loads((case_dir / "after.json").read_text()) if outcome == "wrong" else {}
+                    metadata, problem = gate_result(case_id, report, after, known)
                     entry.update(metadata)
                     if problem:
                         if outcome == "wrong":
@@ -145,9 +211,9 @@ def main():
                         print(f"{case_id}: {problem}", file=sys.stderr)
                     print(json.dumps(entry), file=results, flush=True)
                 scores = " | ".join(str(outcomes[outcome]) for outcome in OUTCOMES)
-                emit(f"| {profile} | {link} | {strict} | {scores} |")
+                emit(f"| {profile} | {config} | {strict} | {scores} |")
         emit("")
-        emit(f"The gate checks the outcome alone for {variable_cases} cases expected to be Wrong.")
+        emit(f"The gate allows variation in recorded fields for {variable_cases} cases expected to be Wrong.")
 
     print(
         f"{args.tier}: {unexpected} new wrong result(s), {changed} changed outcome(s), "

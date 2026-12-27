@@ -260,7 +260,7 @@ fn classify<'a>(
     post: &'a Tree,
     after: &'a Tree,
     status: u8,
-    undo_log: &str,
+    refused: bool,
 ) -> Report<'a> {
     let before_to_after = diff(before, after);
     let post_to_after = diff(post, after);
@@ -273,7 +273,7 @@ fn classify<'a>(
             Outcome::DirMtime
         }
         0 => Outcome::Wrong,
-        _ if post_to_after.is_empty() && !undo_log.trim().is_empty() => Outcome::Refused,
+        _ if post_to_after.is_empty() && refused => Outcome::Refused,
         _ => Outcome::Wrong,
     };
     Report {
@@ -283,6 +283,56 @@ fn classify<'a>(
         before_to_after,
         post_to_after,
     }
+}
+
+fn undo_refused(status: u8, log: &str) -> Result<bool> {
+    let summary = log
+        .lines()
+        .find_map(|line| line.strip_prefix("undo report: "))
+        .context("undo did not return a command report")?;
+    let mut fields = summary.split_ascii_whitespace();
+    let mut count = |field| -> Result<u64> {
+        fields
+            .next()
+            .and_then(|part| part.split_once('='))
+            .filter(|(key, _)| *key == field)
+            .context("invalid undo report count")?
+            .1
+            .parse()
+            .context("invalid undo report count value")
+    };
+    ensure!(count("commands")? == 1, "expected one undo command");
+    let applied = count("applied")?;
+    count("skipped")?;
+    let refused = count("refused")?;
+    let failed = count("failed")?;
+    let conflicts = count("conflicts")?;
+    ensure!(
+        fields.next() == Some("dry_run=false") && fields.next().is_none(),
+        "invalid undo report suffix"
+    );
+    let unsuccessful = failed > 0 || conflicts > 0 || (refused > 0 && applied == 0);
+    ensure!(
+        status == u8::from(unsuccessful),
+        "undo exit status does not match the command report"
+    );
+    let has_conflict = log.lines().any(|line| {
+        line.strip_prefix("  conflict (")
+            .and_then(|line| line.split_once("): "))
+            .is_some_and(|(_, detail)| !detail.is_empty() && detail != "(no detail)")
+    });
+    let has_refusal = log
+        .lines()
+        .skip_while(|line| *line != "Refused (out of scope for shit undo):")
+        .nth(1)
+        .and_then(|line| line.strip_prefix("  "))
+        .is_some_and(|detail| !detail.trim().is_empty());
+    ensure!(
+        conflicts == 0 || has_conflict,
+        "undo conflict lacks a reason"
+    );
+    ensure!(refused == 0 || has_refusal, "undo refusal lacks a reason");
+    Ok(failed == 0 && (conflicts > 0 || refused > 0))
 }
 
 fn read_tree(path: &Path) -> Result<Tree> {
@@ -313,7 +363,7 @@ fn main() -> Result<()> {
             &read_tree(&post)?,
             &read_tree(&after)?,
             status,
-            &fs::read_to_string(undo_log)?,
+            undo_refused(status, &fs::read_to_string(undo_log)?)?,
         )),
     }
 }
@@ -395,18 +445,30 @@ mod tests {
         let before = snapshot(temp.path())?;
         fs::write(temp.path().join("file"), b"new")?;
         let post = snapshot(temp.path())?;
-        for (after, status, reason, outcome) in [
-            (&before, 0, "", Outcome::Exact),
-            (&post, 0, "refused one operation", Outcome::Wrong),
-            (&post, 1, "capture incomplete", Outcome::Refused),
-            (&before, 1, "capture incomplete", Outcome::Wrong),
-            (&post, 1, "", Outcome::Wrong),
+        for (after, status, refused, outcome) in [
+            (&before, 0, false, Outcome::Exact),
+            (&post, 0, true, Outcome::Wrong),
+            (&post, 1, true, Outcome::Refused),
+            (&before, 1, true, Outcome::Wrong),
+            (&post, 1, false, Outcome::Wrong),
         ] {
             assert_eq!(
-                classify(&before, &post, after, status, reason).outcome,
+                classify(&before, &post, after, status, refused).outcome,
                 outcome
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn requires_a_valid_undo_report_and_a_reason() -> Result<()> {
+        let header = "undo report: commands=1 applied=0 skipped=0 refused=0 failed=0 conflicts=1 dry_run=false";
+        assert!(undo_refused(2, "error: unrecognized option --yes").is_err());
+        assert!(undo_refused(1, header).is_err());
+        assert!(undo_refused(
+            1,
+            &format!("{header}\n  conflict (ConflictMissing): path is missing\n")
+        )?);
         Ok(())
     }
 
@@ -420,24 +482,24 @@ mod tests {
         for directory in [b".".as_slice(), b"nested"] {
             after.get_mut(&hex(directory)).unwrap().mtime.1 ^= 1;
         }
-        let report = classify(&before, &before, &after, 0, "");
+        let report = classify(&before, &before, &after, 0, false);
         assert_eq!(report.outcome, Outcome::DirMtime);
         assert_eq!(serde_json::to_value(report.outcome)?, "dir-mtime");
         assert_eq!(report.before_to_after.len(), 2);
         assert_eq!(
-            classify(&before, &before, &after, 1, "capture incomplete").outcome,
+            classify(&before, &before, &after, 1, true).outcome,
             Outcome::Wrong
         );
 
         after.get_mut(&hex(b"file")).unwrap().mtime.1 ^= 1;
         assert_eq!(
-            classify(&before, &before, &after, 0, "").outcome,
+            classify(&before, &before, &after, 0, false).outcome,
             Outcome::Wrong
         );
         after.get_mut(&hex(b"file")).unwrap().mtime.1 ^= 1;
         after.get_mut(&hex(b"nested")).unwrap().mode ^= 0o100;
         assert_eq!(
-            classify(&before, &before, &after, 0, "").outcome,
+            classify(&before, &before, &after, 0, false).outcome,
             Outcome::Wrong
         );
         Ok(())

@@ -186,7 +186,7 @@ fn fix_mtime(path: &Path) -> io::Result<()> {
 struct Entry {
     index: u16,
     operation: Profile,
-    syscall: &'static str,
+    api: &'static str,
     args: Vec<String>,
     errno: i32,
     #[serde(skip_serializing_if = "Option::is_none")]

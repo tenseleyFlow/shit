@@ -113,6 +113,7 @@ jobs:
           SHIT_FORCE_TIER: ${{ matrix.tier }}
           HELPER_CAPS: ${{ matrix.caps }}
         run: |
+          set -euo pipefail
           helper="$SHIT_DIFF_BIN_DIR/shit-helper"
           clear_caps() {
             caps=$(getcap "$helper") || return 1
