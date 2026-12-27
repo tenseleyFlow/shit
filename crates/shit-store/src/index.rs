@@ -36,6 +36,16 @@ pub struct Index {
     path: PathBuf,
 }
 
+// Both undo selection and the checkpoint GC guard use this ordering.
+// A session-close refusal has a close timestamp but no PostExec exit code.
+pub(crate) fn undo_order_time(table: &str) -> String {
+    format!(
+        "CASE WHEN {table}.folder_checkpoint_required = 1 AND {table}.exit_code IS NULL
+              THEN {table}.started_wall_nanos
+              ELSE COALESCE({table}.ended_wall_nanos, {table}.started_wall_nanos) END"
+    )
+}
+
 impl Index {
     /// Open (or create) the index at `path`. Runs migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
@@ -118,6 +128,14 @@ impl Index {
     }
 
     pub fn put_command(&self, cmd: &CommandRecord) -> Result<(), IndexError> {
+        self.put_command_with_checkpoint(cmd, false)
+    }
+
+    pub fn put_command_with_checkpoint(
+        &self,
+        cmd: &CommandRecord,
+        checkpoint_required: bool,
+    ) -> Result<(), IndexError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             // AU26: COALESCE(excluded.cmd_string, cmd_string) means
@@ -131,13 +149,16 @@ impl Index {
             // ships a real None — which it never does).
             "INSERT INTO commands (session, seq, cmd_string, cwd, pid, shell_kind,
                                    started_logical, started_wall_nanos,
-                                   ended_logical, ended_wall_nanos, exit_code)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                   ended_logical, ended_wall_nanos, exit_code,
+                                   folder_checkpoint_required)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(session, seq) DO UPDATE SET
                 cmd_string = COALESCE(excluded.cmd_string, cmd_string),
                 ended_logical = excluded.ended_logical,
                 ended_wall_nanos = excluded.ended_wall_nanos,
-                exit_code = excluded.exit_code",
+                exit_code = excluded.exit_code,
+                folder_checkpoint_required = MAX(folder_checkpoint_required,
+                                                 excluded.folder_checkpoint_required)",
             params![
                 cmd.command.session.as_bytes().as_slice(),
                 cmd.command.seq as i64,
@@ -150,6 +171,7 @@ impl Index {
                 cmd.ended_at.map(|t| t.logical as i64),
                 cmd.ended_at.map(|t| t.wallclock_unix_nanos as i64),
                 cmd.exit_code,
+                checkpoint_required,
             ],
         )?;
         Ok(())
@@ -213,6 +235,15 @@ impl Index {
     /// in input order. ~10× faster than calling [`Self::put_event`] in a loop
     /// for batches >100 — one fsync per batch instead of one per event.
     pub fn put_event_batch(&self, events: &[CaptureEvent]) -> Result<Vec<EventId>, IndexError> {
+        self.replace_pending_checkpoint(None, events)
+    }
+
+    /// Publish the completed checkpoint or its refusal and retire the pending refusal atomically.
+    pub fn replace_pending_checkpoint(
+        &self,
+        pending: Option<EventId>,
+        events: &[CaptureEvent],
+    ) -> Result<Vec<EventId>, IndexError> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -258,6 +289,23 @@ impl Index {
                     bump.execute(params![blob.as_bytes().as_slice()])?;
                 }
                 update_path_history_with_conn(&tx, &ev.kind, ev.ts)?;
+            }
+        }
+        if let Some(pending) = pending {
+            let command = events[0].command;
+            let removed = tx.execute(
+                "DELETE FROM events WHERE id = ?1 AND session = ?2 AND seq = ?3
+                 AND discriminant = 'FolderCheckpointPending'",
+                params![
+                    pending.0 as i64,
+                    command.session.as_bytes().as_slice(),
+                    command.seq as i64
+                ],
+            )?;
+            if removed != 1 {
+                return Err(
+                    std::io::Error::other("folder checkpoint pending record disappeared").into(),
+                );
             }
         }
         // DR-64 fault-injection: crash between txn-body and commit.
@@ -487,19 +535,26 @@ impl Index {
     /// List the N most recently completed commands, latest first. S24.C
     /// uses this for `shit undo` (bare-`shit`) — no session UUID needed,
     /// the daemon picks the user's last command across all sessions.
-    /// Skips commands that haven't closed yet (`ended_wall_nanos IS NULL`)
-    /// to avoid clobbering an in-flight command.
+    /// Live commands are omitted, except for commands whose checkpoint
+    /// was refused or has no durable evidence. They block older undo.
     pub fn list_recent_commands(&self, limit: u32) -> Result<Vec<CommandRecord>, IndexError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let order_time = undo_order_time("commands");
+        let mut stmt = conn.prepare(&format!(
             "SELECT session, seq, cmd_string, cwd, pid, shell_kind,
                     started_logical, started_wall_nanos,
                     ended_logical, ended_wall_nanos, exit_code
              FROM commands
-             WHERE ended_wall_nanos IS NOT NULL
-             ORDER BY ended_wall_nanos DESC, seq DESC
-             LIMIT ?1",
-        )?;
+             WHERE ended_wall_nanos IS NOT NULL OR (
+                 folder_checkpoint_required = 1 AND NOT EXISTS (
+                     SELECT 1 FROM events
+                     WHERE events.session = commands.session AND events.seq = commands.seq
+                     AND discriminant IN ('FolderCheckpointPending', 'FolderCheckpoint')
+                 )
+             )
+             ORDER BY {order_time} DESC, seq DESC, session DESC
+             LIMIT ?1"
+        ))?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let session_blob: Vec<u8> = row.get(0)?;
             let seq: i64 = row.get(1)?;
@@ -852,8 +907,22 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             blob_hash: None,
             post_content_hash: None,
         },
-        K::CaptureRefused { path, .. } => Denormalized {
-            discriminant: "CaptureRefused",
+        K::CaptureRefused {
+            path,
+            class,
+            detail,
+        } => Denormalized {
+            discriminant: if class == shit_planner::COMMAND_CAPTURE_GAP
+                && detail == shit_planner::events::FOLDER_CHECKPOINT_PENDING
+            {
+                "FolderCheckpointPending"
+            } else if class == shit_planner::COMMAND_CAPTURE_GAP
+                && detail.starts_with("checkpoint-")
+            {
+                "FolderCheckpointRefused"
+            } else {
+                "CaptureRefused"
+            },
             dev: None,
             inode: None,
             path: Some(shit_proto::wire_path::encode(path)),
@@ -883,6 +952,14 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             dev: None,
             inode: None,
             path: None,
+            blob_hash: None,
+            post_content_hash: None,
+        },
+        K::FolderCheckpoint { root, .. } => Denormalized {
+            discriminant: "FolderCheckpoint",
+            dev: None,
+            inode: None,
+            path: Some(shit_proto::wire_path::encode(root)),
             blob_hash: None,
             post_content_hash: None,
         },
@@ -933,6 +1010,66 @@ fn decode_event_row(row: &Row<'_>) -> rusqlite::Result<CaptureEvent> {
 }
 
 impl Index {
+    pub fn checkpoint_state(&self, command: CommandId) -> Result<(bool, bool), IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let result = conn
+            .query_row(
+                "SELECT folder_checkpoint_required, EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.session = commands.session AND events.seq = commands.seq
+                 AND discriminant IN ('FolderCheckpointRefused', 'FolderCheckpoint')
+             )
+             FROM commands WHERE session = ?1 AND seq = ?2",
+                params![command.session.as_bytes().as_slice(), command.seq as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(result.unwrap_or_default())
+    }
+
+    pub fn open_checkpoint_commands(&self, session: Uuid) -> Result<Vec<CommandId>, IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT seq FROM commands WHERE session = ?1 AND ended_wall_nanos IS NULL
+             AND (folder_checkpoint_required = 1 OR EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.session = commands.session AND events.seq = commands.seq
+                 AND discriminant = 'FolderCheckpointPending'
+             ))",
+        )?;
+        let rows = stmt.query_map([session.as_bytes().as_slice()], |row| {
+            Ok(CommandId {
+                session,
+                seq: row.get::<_, i64>(0)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pending_checkpoints(
+        &self,
+        session: Uuid,
+        seq: Option<u64>,
+    ) -> Result<Vec<(CommandId, EventId)>, IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let (first, last) = seq.map_or((i64::MIN, i64::MAX), |seq| (seq as i64, seq as i64));
+        let mut stmt = conn.prepare(
+            "SELECT seq, id FROM events
+             WHERE session = ?1 AND seq BETWEEN ?2 AND ?3
+             AND discriminant = 'FolderCheckpointPending'",
+        )?;
+        let rows = stmt.query_map(params![session.as_bytes().as_slice(), first, last], |row| {
+            Ok((
+                CommandId {
+                    session,
+                    seq: row.get::<_, i64>(0)? as u64,
+                },
+                EventId(row.get::<_, i64>(1)? as u64),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Read a command for undo. A corrupt or missing row cannot be treated
     /// as silence when the planner uses complete capture evidence.
     pub fn checked_events_for_command(

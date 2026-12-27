@@ -147,6 +147,8 @@ pub enum FilePreImageSource {
     /// placeholder. The planner restores xattrs from it and never
     /// restores bytes.
     ShimXattrPreMutation,
+    /// The APFS clone and its metadata were captured before shell readiness.
+    FolderCheckpoint,
 }
 
 /// L5: the `CaptureRefused` class for a refusal about a whole command
@@ -154,6 +156,9 @@ pub enum FilePreImageSource {
 /// Creates left to a kernel tier that then stopped watching. Its `path`
 /// is the command's cwd.
 pub const COMMAND_CAPTURE_GAP: &str = "command-capture-gap";
+
+/// A durable refusal until the daemon seals the checkpoint or records its failure.
+pub const FOLDER_CHECKPOINT_PENDING: &str = "checkpoint-pending: folder checkpoint was interrupted";
 
 impl FilePreImageSource {
     /// False for records that reuse the FilePreImage wire without
@@ -473,6 +478,13 @@ pub enum CaptureEventKind {
     FilePreImageObservation {
         image: EventId,
         observed: shit_proto::entry_evidence::ImageObservation,
+    },
+    /// Seals the ordinary file records and boundary facts stamped with this time.
+    FolderCheckpoint {
+        #[serde(with = "crate::path_bytes")]
+        root: PathBuf,
+        end_ctimes: Vec<(EvidencePath, i128)>,
+        end_metadata: Vec<(EvidencePath, FileMetadata)>,
     },
 }
 

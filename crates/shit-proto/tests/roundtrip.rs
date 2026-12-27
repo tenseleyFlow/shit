@@ -34,6 +34,7 @@ fn sample_postexec() -> HookMessage {
         seq: 17,
         exit_code: 0,
         ts_unix_nanos: 1_700_000_101_000_000_000,
+        cwd: None,
     }
 }
 

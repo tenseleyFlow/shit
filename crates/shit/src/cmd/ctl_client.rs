@@ -35,11 +35,19 @@ pub fn call(path: &Path, req: &CtlRequest) -> Result<CtlResponse, CliError> {
     stream
         .write_all(&bytes)
         .map_err(|e| CliError::fail(GENERIC_FAILURE, format!("write: {e}")))?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let n = stream
-        .read(&mut buf)
-        .map_err(|e| CliError::fail(GENERIC_FAILURE, format!("read: {e}")))?;
-    let resp: CtlResponse = decode_frame(&buf[..n])
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let total = 4 + u32::from_be_bytes(header) as usize;
+    if !(5..=shit_proto::MAX_FRAME_SIZE).contains(&total) {
+        return Err(CliError::fail(
+            GENERIC_FAILURE,
+            format!("invalid control response length: {total}"),
+        ));
+    }
+    let mut frame = vec![0; total];
+    frame[..4].copy_from_slice(&header);
+    stream.read_exact(&mut frame[4..])?;
+    let resp = decode_frame(&frame)
         .map_err(|e| CliError::fail(GENERIC_FAILURE, format!("decode: {e}")))?;
     Ok(resp)
 }

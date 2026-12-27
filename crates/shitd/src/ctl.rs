@@ -234,6 +234,23 @@ async fn handle_client(
                 Err(e) => CtlResponse::Error(format!("undo spawn_blocking panic: {e}")),
             }
         }
+        CtlRequest::ConfirmCheckpointReady {
+            session,
+            command_seq,
+        } => {
+            let cmd = shit_planner::CommandId {
+                session,
+                seq: command_seq,
+            };
+            if watch_ready
+                .as_ref()
+                .is_some_and(|map| map.confirm_checkpoint(cmd))
+            {
+                CtlResponse::HookAck
+            } else {
+                CtlResponse::Error("folder checkpoint readiness expired".into())
+            }
+        }
         CtlRequest::WaitWatchReady {
             session,
             command_seq,
@@ -382,6 +399,10 @@ fn handle_forget(id: String, index: Arc<Index>) -> CtlResponse {
     // command was pinned, this is a no-op; `shit forget --force`
     // (when we add it) will unpin first.
     match shit_store::reap_commands(&index, std::slice::from_ref(&cmd_id)) {
+        Ok(summary) if summary.checkpoint_protected > 0 => CtlResponse::Error(
+            "forget: folder checkpoint is still open or needed to refuse undo of older history"
+                .into(),
+        ),
         Ok(_) => CtlResponse::PinAck,
         Err(e) => CtlResponse::Error(format!("forget: {e}")),
     }
@@ -1214,6 +1235,7 @@ async fn handle_wait_watch_ready(
     let Some(map) = watch_ready else {
         return CtlResponse::WatchReady {
             ready: false,
+            checkpoint: false,
             reason: Some("no helper".to_string()),
         };
     };
@@ -1225,14 +1247,24 @@ async fn handle_wait_watch_ready(
     let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(())) => {
+            let deadline = map.checkpoint_deadline(cmd);
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return CtlResponse::WatchReady {
+                    ready: false,
+                    checkpoint: false,
+                    reason: Some("checkpoint-deadline".into()),
+                };
+            }
             map.note_wait_succeeded(cmd);
             CtlResponse::WatchReady {
                 ready: true,
+                checkpoint: deadline.is_some(),
                 reason: None,
             }
         }
         Ok(Err(_canceled)) => CtlResponse::WatchReady {
             ready: false,
+            checkpoint: false,
             reason: Some(
                 map.failure_reason(cmd)
                     .map(|reason| format!("capture attach failed: {reason}"))
@@ -1241,6 +1273,7 @@ async fn handle_wait_watch_ready(
         },
         Err(_) => CtlResponse::WatchReady {
             ready: false,
+            checkpoint: false,
             reason: Some("timeout".to_string()),
         },
     }
@@ -1278,8 +1311,9 @@ fn handle_cmd_detail(
         Some(r) => r,
         None => return CtlResponse::CmdNotFound { id },
     };
-    let all_events = index.events_for_command(command_id);
+    let all_events = command_events_with_checkpoint_gap(index, &record);
     let events_total = all_events.len();
+    let checkpoint_scope = folder_checkpoint_scope(&all_events);
 
     // Build the plan from the FULL event set (truncating events
     // would skew the plan-summary's tier counts). Reusing the
@@ -1302,27 +1336,8 @@ fn handle_cmd_detail(
     let has_blocking_conflicts = undo_plan.has_blocking_conflicts();
     let total_nodes = undo_plan.nodes.len();
 
-    // Cap events for the wire response without losing the count.
-    let (events_wire, truncated_at) = match events_limit {
-        Some(n) if events_total > n => {
-            let mut wire = Vec::with_capacity(n);
-            for ev in all_events.into_iter().take(n) {
-                wire.push(event_to_wire(&ev));
-            }
-            (wire, Some(n))
-        }
-        _ => {
-            let mut wire = Vec::with_capacity(events_total);
-            for ev in all_events {
-                wire.push(event_to_wire(&ev));
-            }
-            (wire, None)
-        }
-    };
-
     let _ = blob_store; // Reserved for future per-event blob preview rendering.
-
-    CtlResponse::CmdDetail(shit_proto::CmdDetailBody {
+    let mut detail = shit_proto::CmdDetailBody {
         session: record.command.session,
         seq: record.command.seq,
         cmd_string: record.cmd_string,
@@ -1332,16 +1347,37 @@ fn handle_cmd_detail(
         exit_code: record.exit_code,
         started_at_unix_nanos: time_point_to_unix_nanos(record.started_at),
         ended_at_unix_nanos: record.ended_at.map(time_point_to_unix_nanos),
-        events: events_wire,
+        events: Vec::new(),
         events_total,
-        truncated_at,
+        truncated_at: Some(0),
+        checkpoint_scope,
         plan_summary: shit_proto::CmdDetailPlanSummary {
             total_nodes,
             tier_counts,
             has_blocking_conflicts,
             has_refused,
         },
-    })
+    };
+
+    // Encoding individual details gives a conservative frame budget
+    // because each measurement includes its own frame header.
+    let Ok(base) = encode_frame(&CtlResponse::CmdDetail(detail.clone())) else {
+        return CtlResponse::Error("command summary is too large".into());
+    };
+    let mut bytes = base.len().saturating_add(16);
+    for event in all_events.iter().take(events_limit.unwrap_or(events_total)) {
+        let wire = event_to_wire(event);
+        let Ok(encoded) = encode_frame(&wire) else {
+            break;
+        };
+        bytes = bytes.saturating_add(encoded.len());
+        if bytes > shit_proto::MAX_FRAME_SIZE {
+            break;
+        }
+        detail.events.push(wire);
+    }
+    detail.truncated_at = (detail.events.len() < events_total).then_some(detail.events.len());
+    CtlResponse::CmdDetail(detail)
 }
 
 /// AU30 — serialize one `CaptureEvent` to its wire form for the
@@ -1423,6 +1459,7 @@ fn capture_event_kind_label(kind: &shit_planner::events::CaptureEventKind) -> &'
         K::RenameCall { .. } => "RenameCall",
         K::RenameOutcome { .. } => "RenameOutcome",
         K::EntryEvidence(_) => "EntryEvidence",
+        K::FolderCheckpoint { .. } => "FolderCheckpoint",
         K::FilePreImageObservation { .. } => "FilePreImageObservation",
     }
 }
@@ -1472,6 +1509,58 @@ fn time_point_to_unix_nanos(tp: shit_planner::TimePoint) -> i64 {
 
 /// S24.C — execute an UndoPlan derived from the most recent N completed
 /// commands. Returns a wire-friendly report; the CLI prints it as-is.
+fn folder_checkpoint_scope(events: &[shit_planner::events::CaptureEvent]) -> Option<String> {
+    use shit_planner::events::CaptureEventKind;
+    events.iter().find_map(|row| {
+        let CaptureEventKind::FolderCheckpoint { root, .. } = &row.kind else {
+            return None;
+        };
+        Some(format!(
+            "Folder checkpoint for {} covers direct children only. Changes by other processes in the folder during the command are included. Changes elsewhere by programs without the preload library were not observed.",
+            root.display(),
+        ))
+    })
+}
+
+fn command_events_with_checkpoint_gap(
+    index: &Index,
+    command: &shit_planner::CommandRecord,
+) -> Vec<shit_planner::events::CaptureEvent> {
+    use shit_planner::events::{COMMAND_CAPTURE_GAP, CaptureEvent, CaptureEventKind, EventId};
+    let gap = |detail| CaptureEvent {
+        id: EventId(0),
+        command: command.command,
+        ts: command.started_at,
+        partial: false,
+        kind: CaptureEventKind::CaptureRefused {
+            class: COMMAND_CAPTURE_GAP.into(),
+            path: command.cwd.clone(),
+            detail,
+        },
+    };
+    let mut events = match index.checked_events_for_command(command.command) {
+        Ok(events) => events,
+        Err(err) => return vec![gap(format!("cannot read command events: {err}"))],
+    };
+    if command.ended_at.is_none()
+        && !events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                CaptureEventKind::CaptureRefused { class, .. } if class == COMMAND_CAPTURE_GAP
+            )
+        })
+    {
+        match index.checkpoint_state(command.command) {
+            Ok((true, false)) => events.push(gap(
+                "checkpoint-journal: no durable folder checkpoint evidence at close".into(),
+            )),
+            Ok(_) => {}
+            Err(err) => events.push(gap(format!("cannot read command checkpoint state: {err}"))),
+        }
+    }
+    events
+}
+
 fn handle_undo(
     req: UndoRequest,
     allow_partial: bool,
@@ -1581,22 +1670,10 @@ fn handle_undo(
     };
 
     let commands = commands.into_iter().map(|cmd| {
-        use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
-        let events = index
-            .checked_events_for_command(cmd.command)
-            .unwrap_or_else(|err| {
-                vec![CaptureEvent {
-                    id: EventId(0),
-                    command: cmd.command,
-                    ts: crate::server::next_ts(),
-                    partial: false,
-                    kind: CaptureEventKind::CaptureRefused {
-                        class: shit_planner::COMMAND_CAPTURE_GAP.to_string(),
-                        path: cmd.cwd.clone(),
-                        detail: format!("cannot read command events: {err}"),
-                    },
-                }]
-            });
+        let events = command_events_with_checkpoint_gap(index, &cmd);
+        if let Some(scope) = folder_checkpoint_scope(&events) {
+            detail_lines.push(scope);
+        }
         (cmd, events)
     });
     let reports = run_undo_request(

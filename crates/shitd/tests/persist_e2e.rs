@@ -126,6 +126,7 @@ log_level = "warn"
                 seq: 17,
                 exit_code: 0,
                 ts_unix_nanos: 3,
+                cwd: None,
             })
             .unwrap(),
             &sock,

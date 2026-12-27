@@ -50,5 +50,10 @@ opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+blake3 = { workspace = true }
+nix = { workspace = true, features = ["dir"] }
+tempfile = "3.10"
+
 [dev-dependencies]
 tempfile = "3.10"

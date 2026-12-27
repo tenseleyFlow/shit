@@ -73,6 +73,75 @@ fn preexec_round_trips_through_cli() {
     }
 }
 
+#[test]
+fn preexec_warns_about_a_stale_daemon_once_per_shell_session() {
+    use shit_proto::{CtlResponse, WIRE_VERSION, encode_frame};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("test.sock");
+    let listener = listener_at(&sock);
+    let ctl = UnixListener::bind(tmp.path().join("shit-ctl.sock")).unwrap();
+    let mut old_response =
+        encode_frame(&CtlResponse::Error("unsupported wire version".into())).unwrap();
+    old_response[4] = WIRE_VERSION - 1;
+    let daemon = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = ctl.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(&old_response[..4]).unwrap();
+            stream.write_all(&old_response[4..]).unwrap();
+        }
+    });
+    let first = uuid::Uuid::now_v7();
+    for (session, seq, warn) in [
+        (first, "1", true),
+        (first, "2", false),
+        (uuid::Uuid::now_v7(), "1", true),
+    ] {
+        let output = Command::new(shit_bin())
+            .args(["hook-send", "pre-exec", "--quiet", "--session"])
+            .arg(session.to_string())
+            .args(["--seq", seq, "--pid", "1234", "--cwd"])
+            .arg(tmp.path())
+            .args(["--shell", "bash", "--sock"])
+            .arg(&sock)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if warn {
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            assert!(
+                stderr.contains("wire version") && stderr.contains("Restart the daemon"),
+                "{stderr}"
+            );
+        } else {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
+        assert!(matches!(recv_one(&listener), HookMessage::PreExec { .. }));
+    }
+    daemon.join().unwrap();
+
+    let status = Command::new(shit_bin())
+        .args(["hook-send", "session-close", "--session"])
+        .arg(first.to_string())
+        .arg("--sock")
+        .arg(sock)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !tmp.path()
+            .join(format!(".shit-wire-mismatch-{first}"))
+            .exists()
+    );
+}
+
 /// AU26: `--cmdline "git push origin main"` produces
 /// `cmd_string: Some("git push origin main")` on the wire.
 /// Verifies the cmdline plumbs through send.rs into the

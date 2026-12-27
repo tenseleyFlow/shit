@@ -122,6 +122,14 @@ impl StateProbe for PlanningProbe<'_> {
         })
     }
 
+    fn projected_metadata(&self, path: &Path) -> io::Result<Option<crate::FileMetadata>> {
+        self.probe.projected_metadata(path)
+    }
+
+    fn checked_ctime(&self, path: &Path) -> io::Result<Option<i128>> {
+        self.probe.checked_ctime(path)
+    }
+
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
         self.probe.checked_parent_identity(path)
     }
@@ -225,6 +233,12 @@ fn plan_inner(
     // Reverse-chronological: latest events first.
     live.sort_by_key(|e| std::cmp::Reverse((e.ts, e.id)));
 
+    let mut entry_guards = BTreeMap::new();
+    if let Some(checkpoint) = crate::folder_checkpoint::Batch::from_events(&adjusted) {
+        checkpoint.emit(&live, probe, store, &mut nodes, &mut entry_guards);
+        checkpoint.fold(&mut live, &mut nodes);
+    }
+
     let kernel_births = crate::birth::KernelBirths::resolve(&live);
     let displaced: Vec<_> = live
         .iter()
@@ -242,7 +256,6 @@ fn plan_inner(
 
     let shim_births = crate::birth::LiveBirths::resolve(&live, probe);
     let recovery_images: BTreeMap<_, _> = live.iter().map(|event| (event.id, *event)).collect();
-    let mut entry_guards = BTreeMap::new();
     for &(image, parent, object) in &shim_births.replaced_births {
         let event = recovery_images[&image];
         let CaptureEventKind::FilePreImage { path, .. } = &event.kind else {
@@ -670,7 +683,7 @@ fn dependent_inverses<'a>(
     blocked
 }
 
-fn emit_displaced_image(
+pub(crate) fn emit_displaced_image(
     nodes: &mut Vec<PlanNode>,
     entry_guards: &mut BTreeMap<usize, Vec<EntryGuard>>,
     guards: Vec<EntryGuard>,
@@ -2624,7 +2637,8 @@ fn emit_for_event(
         CaptureEventKind::RenameCall { .. }
         | CaptureEventKind::RenameOutcome { .. }
         | CaptureEventKind::EntryEvidence(_)
-        | CaptureEventKind::FilePreImageObservation { .. } => {}
+        | CaptureEventKind::FilePreImageObservation { .. }
+        | CaptureEventKind::FolderCheckpoint { .. } => {}
         CaptureEventKind::CaptureRefused {
             class,
             path,

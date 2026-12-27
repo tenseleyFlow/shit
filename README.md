@@ -105,12 +105,13 @@ Smokes marked platform "any" branch on the runtime OS inside the script, but eac
 | Filesystem: remove, rename, link, create | `hardlink-rm-undo-fbsd`, `ln-hardlink-undo-fbsd`, `ln-symlink-undo-fbsd`, `mkdir-p-undo-fbsd`, `mkdir-undo-fbsd`, `mkfifo-undo-fbsd`, `mv-across-dirs-undo-fbsd`, `mv-dir-undo-fbsd`, `mv-noop-undo-fbsd`, `non-ascii-filename-undo-fbsd`, `rm-undo-fbsd`, `symlink-replace-undo-fbsd` |
 | Filesystem: content writes and editors | `awk-inplace-undo-fbsd`, `backup-and-modify-undo-fbsd`, `cp-recursive-undo-fbsd`, `cpio-extract-undo-fbsd`, `dd-large-file-undo-fbsd`, `dd-notrunc-undo-fbsd`, `gzip-undo-fbsd`, `large-file-overwrite-undo-fbsd`, `patch-apply-undo-fbsd`, `rotate-and-touch-undo-fbsd`, `rsync-incremental-undo-fbsd`, `sed-inline-undo-fbsd`, `shell-append-undo-fbsd`, `shell-redirect-undo-fbsd`, `sort-inplace-undo-fbsd`, `split-undo-fbsd`, `tar-extract-undo-fbsd`, `tee-undo-fbsd`, `touch-edit-undo-fbsd`, `vim-edit-undo-fbsd` |
 
-### macOS (28 wired into CI, 3 excluded)
+### macOS (29 wired into CI, 3 excluded)
 
-#### hosted macos-15: 19 smokes
+#### hosted macos-15: 20 smokes
 
 | Surface family | Smokes |
 |---|---|
+| Capture tier, sandbox and ZFS engine | `folder-checkpoint-macos` |
 | Daemon, doctor and harness | `env-oversize-macos` |
 | Package managers | `brew-install-undo-macos` |
 | Services, firewall, network and processes | `kill-proc-libproc-macos`, `launchctl-bootstrap-undo-macos`, `networksetup-dns-undo-macos`, `networksetup-location-undo-macos`, `pfctl-undo-macos`, `route-add-undo-macos` |

@@ -113,6 +113,17 @@ impl StateProbe for LiveStateProbe {
         Ok(Some(ProbeStat { inode, meta: fm }))
     }
 
+    fn checked_ctime(&self, path: &Path) -> io::Result<Option<i128>> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            )),
+            Err(err) if absent(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
         use std::os::unix::fs::MetadataExt;
         let Some(parent) = path.parent() else {

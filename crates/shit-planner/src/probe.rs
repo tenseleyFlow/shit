@@ -45,6 +45,16 @@ pub trait StateProbe {
         Ok(self.checked_stat(path)?.map(|stat| stat.inode))
     }
 
+    /// The metadata a preceding inverse projected for this path, if it is known.
+    fn projected_metadata(&self, _path: &Path) -> io::Result<Option<FileMetadata>> {
+        Ok(None)
+    }
+
+    /// A live entry's status-change time. A projected entry has no live ctime.
+    fn checked_ctime(&self, _path: &Path) -> io::Result<Option<i128>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Identity of the directory through which the final component resolves.
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
         match path.parent() {

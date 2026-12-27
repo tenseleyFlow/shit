@@ -280,7 +280,7 @@ impl HelperLink {
         }
     }
 
-    fn complete_unwatch(&self, command: CommandId) {
+    pub(crate) fn complete_unwatch(&self, command: CommandId) {
         let waiter = self
             .pending_unwatch
             .lock()

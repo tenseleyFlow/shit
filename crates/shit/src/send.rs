@@ -4,8 +4,9 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 use shit_preload_shim::install_config::expand_tilde;
 use shit_proto::{
-    CtlRequest, CtlResponse, HOOK_DGRAM_MAX_FRAME, HookMessage, RedirectOpWire, RedirectTargetWire,
-    ShellKind, decode_frame, encode_frame, encode_frame_large,
+    CtlRequest, CtlResponse, DecodeError, HOOK_DGRAM_MAX_FRAME, HookMessage, MAX_FRAME_SIZE,
+    RedirectOpWire, RedirectTargetWire, ShellKind, WIRE_VERSION, decode_frame, encode_frame,
+    encode_frame_large,
 };
 use shit_shell::redirect::{Quote, RedirectOp, RedirectTarget, parse_redirects};
 use std::io::Read;
@@ -69,6 +70,9 @@ pub enum HookSendKind {
         /// small enough that a hung helper doesn't hang the shell.
         #[arg(long, default_value_t = 5000)]
         wait_ready_ms: u32,
+        /// Suppress routine capture diagnostics in an installed shell hook.
+        #[arg(long)]
+        quiet: bool,
     },
     PostExec {
         #[arg(long)]
@@ -225,12 +229,15 @@ struct PostSend {
     /// Ctl socket to call. Derived from the hook sock's parent dir
     /// when the caller didn't pass `--ctl-sock` explicitly.
     ctl_sock: PathBuf,
+    hook_sock: PathBuf,
     session: Uuid,
     command_seq: u64,
     timeout_ms: u32,
+    quiet: bool,
 }
 
 pub fn run(kind: HookSendKind) -> Result<()> {
+    let quiet = matches!(&kind, HookSendKind::PreExec { quiet: true, .. });
     // PreExecRedirects doesn't ship a HookMessage — it's a direct
     // ctl call, with a fast-path "no redirects, no roundtrip" exit.
     // Handle it before the HookMessage match so the rest of the
@@ -275,6 +282,7 @@ pub fn run(kind: HookSendKind) -> Result<()> {
             cmdline,
             ctl_sock,
             wait_ready_ms,
+            quiet,
         } => {
             let (cwd_dev, cwd_inode) = stat_cwd(&cwd).unwrap_or((0, 0));
             let cwd_path = shit_proto::wire_path::encode(&cwd);
@@ -291,9 +299,11 @@ pub fn run(kind: HookSendKind) -> Result<()> {
                 });
                 Some(PostSend {
                     ctl_sock: derived_ctl,
+                    hook_sock: sock.clone(),
                     session,
                     command_seq: seq,
                     timeout_ms: wait_ready_ms,
+                    quiet,
                 })
             };
             // AU26: truncate to PRE_EXEC_CMDLINE_MAX_BYTES at the
@@ -331,6 +341,7 @@ pub fn run(kind: HookSendKind) -> Result<()> {
                 seq,
                 exit_code,
                 ts_unix_nanos: ts_now(),
+                cwd: post_exec_cwd(),
             },
             sock,
             None,
@@ -425,7 +436,12 @@ pub fn run(kind: HookSendKind) -> Result<()> {
             return Ok(());
         }
     };
-    send_message(&sock, &msg)?;
+    if let HookMessage::SessionClose { session, .. } = &msg {
+        let _ = std::fs::remove_file(wire_notice_path(&sock, *session));
+    }
+    if let Err(err) = send_message(&sock, &msg) {
+        return if quiet { Ok(()) } else { Err(err) };
+    }
     if let Some(p) = post {
         wait_watch_ready(&p)?;
     }
@@ -619,29 +635,75 @@ fn wait_watch_ready(p: &PostSend) -> Result<()> {
     };
     let resp = match call_ctl(&p.ctl_sock, &req, p.timeout_ms) {
         Ok(r) => r,
-        Err(_) => return Ok(()),
+        Err(err) => {
+            if let Some(DecodeError::UnsupportedVersion(version)) = err.downcast_ref() {
+                warn_wire_mismatch(p, *version);
+            }
+            return Ok(());
+        }
     };
     match resp {
+        CtlResponse::WatchReady {
+            ready: true,
+            checkpoint: true,
+            ..
+        } => {
+            let receipt = CtlRequest::ConfirmCheckpointReady {
+                session: p.session,
+                command_seq: p.command_seq,
+            };
+            let response = call_ctl(&p.ctl_sock, &receipt, p.timeout_ms);
+            if let Err(err) = &response
+                && let Some(DecodeError::UnsupportedVersion(version)) = err.downcast_ref()
+            {
+                warn_wire_mismatch(p, *version);
+            } else if !matches!(response, Ok(CtlResponse::HookAck)) && !p.quiet {
+                eprintln!("shit: folder checkpoint readiness could not be confirmed");
+            }
+            Ok(())
+        }
         CtlResponse::WatchReady { ready: true, .. } => Ok(()),
         CtlResponse::WatchReady {
             ready: false,
             reason,
+            ..
         } => {
             // Don't fail the hook -- the command will run with
             // possibly-degraded capture. The daemon will have logged
             // why; the shell user doesn't need a scary error here.
             // (`reason` ends up in our stderr for debug visibility.)
-            eprintln!(
-                "shit: PreExec wait-watch-ready returned not-ready (reason: {})",
-                reason.as_deref().unwrap_or("?")
-            );
+            if !p.quiet {
+                eprintln!(
+                    "shit: PreExec wait-watch-ready returned not-ready (reason: {})",
+                    reason.as_deref().unwrap_or("?")
+                );
+            }
             Ok(())
         }
         other => {
-            eprintln!("shit: PreExec wait-watch-ready got unexpected response {other:?}");
+            if !p.quiet {
+                eprintln!("shit: PreExec wait-watch-ready got unexpected response {other:?}");
+            }
             Ok(())
         }
     }
+}
+
+fn wire_notice_path(hook_sock: &Path, session: Uuid) -> PathBuf {
+    hook_sock.with_file_name(format!(".shit-wire-mismatch-{session}"))
+}
+
+fn warn_wire_mismatch(p: &PostSend, daemon_version: u8) {
+    let notice = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(wire_notice_path(&p.hook_sock, p.session));
+    if notice.is_err_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists) {
+        return;
+    }
+    eprintln!(
+        "shit: shell hook wire version {WIRE_VERSION} does not match daemon version {daemon_version}. Capture could not be confirmed. Restart the daemon to resume capture."
+    );
 }
 
 fn call_ctl(path: &Path, req: &CtlRequest, timeout_ms: u32) -> Result<CtlResponse> {
@@ -657,9 +719,21 @@ fn call_ctl(path: &Path, req: &CtlRequest, timeout_ms: u32) -> Result<CtlRespons
     stream.set_write_timeout(Some(dur))?;
     let bytes = encode_frame(req).context("encode ctl request")?;
     stream.write_all(&bytes).context("write ctl request")?;
-    let mut buf = vec![0u8; 8 * 1024];
-    let n = stream.read(&mut buf).context("read ctl response")?;
-    let resp: CtlResponse = decode_frame(&buf[..n]).context("decode ctl response")?;
+    let mut header = [0; 4];
+    stream
+        .read_exact(&mut header)
+        .context("read ctl response header")?;
+    let len = u32::from_be_bytes(header) as usize;
+    anyhow::ensure!(
+        len <= MAX_FRAME_SIZE - header.len(),
+        "ctl response is too large"
+    );
+    let mut buf = vec![0u8; header.len() + len];
+    buf[..header.len()].copy_from_slice(&header);
+    stream
+        .read_exact(&mut buf[header.len()..])
+        .context("read ctl response body")?;
+    let resp: CtlResponse = decode_frame(&buf).context("decode ctl response")?;
     Ok(resp)
 }
 
@@ -719,6 +793,21 @@ fn read_shell_state_from_stdin() -> Result<(Vec<(String, String)>, Vec<(String, 
         }
     }
     Ok((opts, aliases))
+}
+
+fn post_exec_cwd() -> Option<shit_proto::entry_evidence::Id> {
+    #[cfg(target_os = "macos")]
+    {
+        let stat = stat_cwd(std::path::Path::new("."))?;
+        Some(shit_proto::entry_evidence::Id {
+            dev: stat.0,
+            inode: stat.1,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 fn stat_cwd(cwd: &std::path::Path) -> Option<(u64, u64)> {

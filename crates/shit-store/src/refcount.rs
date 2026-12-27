@@ -18,9 +18,9 @@
 //! the commit fails, no refcounts change. Inter-batch the GC pass is
 //! resumable — the next pass picks up whatever wasn't dropped.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
-use crate::index::{Index, IndexError};
+use crate::index::{Index, IndexError, undo_order_time};
 use shit_planner::CommandId;
 
 /// Summary of a batch reap.
@@ -34,6 +34,8 @@ pub struct ReapBatch {
     /// (NOT necessarily the number that hit zero — call
     /// [`Index::unreferenced_blobs`] for that.)
     pub refs_decremented: usize,
+    /// Commands kept by the checkpoint retention rule.
+    pub checkpoint_protected: usize,
 }
 
 impl ReapBatch {
@@ -41,7 +43,41 @@ impl ReapBatch {
         self.commands_dropped += other.commands_dropped;
         self.events_dropped += other.events_dropped;
         self.refs_decremented += other.refs_decremented;
+        self.checkpoint_protected += other.checkpoint_protected;
     }
+}
+
+/// Predicate on the command aliased as c. A live checkpoint needs its
+/// command row through close. A checkpoint gap must stay whenever undo
+/// could otherwise cross it and select older history.
+pub(crate) fn checkpoint_reap_eligible() -> String {
+    let blocking_event = "EXISTS (
+        SELECT 1 FROM events e WHERE e.session = c.session AND e.seq = c.seq
+        AND e.discriminant IN ('FolderCheckpointPending', 'FolderCheckpointRefused')
+    )";
+    let older_time = undo_order_time("older");
+    let candidate_time = undo_order_time("c");
+    format!(
+        "NOT (
+            (c.folder_checkpoint_required = 1 OR {blocking_event})
+            AND (
+                (c.ended_wall_nanos IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM sessions s WHERE s.id = c.session AND s.closed_logical IS NOT NULL
+                ))
+                OR (
+                    ({blocking_event} OR NOT EXISTS (
+                        SELECT 1 FROM events e WHERE e.session = c.session AND e.seq = c.seq
+                        AND e.discriminant = 'FolderCheckpoint'
+                    ))
+                    AND EXISTS (
+                        SELECT 1 FROM commands older
+                        WHERE ({older_time}, older.seq, older.session)
+                            < ({candidate_time}, c.seq, c.session)
+                    )
+                )
+            )
+        )"
+    )
 }
 
 /// Drop a batch of commands in a single transaction.
@@ -58,8 +94,27 @@ pub fn reap_commands(index: &Index, ids: &[CommandId]) -> Result<ReapBatch, Inde
     let tx = conn.unchecked_transaction()?;
 
     let mut summary = ReapBatch::default();
+    let mut checkpoint_eligible = tx.prepare(&format!(
+        "SELECT {} FROM commands c WHERE c.session = ?1 AND c.seq = ?2",
+        checkpoint_reap_eligible()
+    ))?;
 
     for id in ids {
+        match checkpoint_eligible
+            .query_row(
+                params![id.session.as_bytes().as_slice(), id.seq as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+        {
+            Some(true) => {}
+            Some(false) => {
+                summary.checkpoint_protected += 1;
+                continue;
+            }
+            None => continue,
+        }
+
         // TOCTOU guard: if this command became pinned (via `pins`, the
         // user-facing savepoint table) or held (via `holds`, the C01
         // programmatic per-pid pin) since the mark-expired pass enumerated
@@ -118,6 +173,7 @@ pub fn reap_commands(index: &Index, ids: &[CommandId]) -> Result<ReapBatch, Inde
         summary.commands_dropped += cmds;
     }
 
+    drop(checkpoint_eligible);
     tx.commit()?;
     Ok(summary)
 }
@@ -174,6 +230,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn reap_preserves_checkpoint_gaps_until_older_history_is_gone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let index = Index::open(scratch.path().join("index.sqlite")).unwrap();
+        let session = Uuid::now_v7();
+        let older = CommandId { session, seq: 1 };
+        let unresolved = CommandId { session, seq: 2 };
+        let refused = CommandId { session, seq: 3 };
+        for id in [older, unresolved, refused] {
+            insert_command(&index, session, id.seq);
+        }
+        index
+            .put_session(session, "bash", 1, None, shit_planner::TimePoint::new(0, 0))
+            .unwrap();
+        index
+            .conn()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE commands SET folder_checkpoint_required = 1 WHERE seq = 2",
+                [],
+            )
+            .unwrap();
+        index
+            .conn()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE commands SET ended_wall_nanos = 0, exit_code = 0 WHERE seq = 3",
+                [],
+            )
+            .unwrap();
+        index
+            .put_event(&shit_planner::CaptureEvent {
+                id: shit_planner::events::EventId(0),
+                command: refused,
+                ts: shit_planner::TimePoint::new(3, 3),
+                partial: false,
+                kind: shit_planner::CaptureEventKind::CaptureRefused {
+                    class: shit_planner::COMMAND_CAPTURE_GAP.into(),
+                    path: "/tmp".into(),
+                    detail: "checkpoint-subdirectory: test refusal".into(),
+                },
+            })
+            .unwrap();
+
+        let protected = reap_commands(&index, &[unresolved, refused]).unwrap();
+        assert_eq!(protected.commands_dropped, 0);
+        assert_eq!(protected.checkpoint_protected, 2);
+        assert_eq!(reap_commands(&index, &[older]).unwrap().commands_dropped, 1);
+        assert_eq!(
+            reap_commands(&index, &[unresolved])
+                .unwrap()
+                .commands_dropped,
+            0
+        );
+        index
+            .close_session(session, shit_planner::TimePoint::new(4, 4))
+            .unwrap();
+        assert_eq!(
+            reap_commands(&index, &[unresolved, refused])
+                .unwrap()
+                .commands_dropped,
+            2
+        );
     }
 
     #[test]

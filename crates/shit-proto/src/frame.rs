@@ -3,7 +3,8 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub const WIRE_VERSION: u8 = 1;
+/// Version 3 adds the folder checkpoint readiness receipt.
+pub const WIRE_VERSION: u8 = 3;
 
 /// Version byte of shim -> daemon notification frames
 /// ([`crate::ShimNotification`]). postcard is not self-describing, so
