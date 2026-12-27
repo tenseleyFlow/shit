@@ -873,8 +873,6 @@ fn dispatch_response(
             dev,
             inode,
             path,
-            post_content_hash,
-            xattrs: _,
             is_delete,
         } => {
             let command = CommandId { session, seq };
@@ -885,12 +883,16 @@ fn dispatch_response(
                 inode,
                 path: path_buf.clone(),
                 is_delete,
-                post_content_hash,
             };
             // The helper sends these only for regular files.
             let mut mode = 0o100644;
             match crate::zfs_snap::journal_pre_image(&ev, index, blob_store) {
-                Ok(m) => mode = m,
+                Ok((m, write)) => {
+                    mode = m;
+                    if let Some(id) = write {
+                        watch_ready.note_snapshot_write(command, InodeRef::new(dev, inode), id);
+                    }
+                }
                 Err(why) => {
                     if matches!(why, crate::zfs_snap::PreImageError::Journal(_)) {
                         watch_ready.note_snapshot_loss(command);
@@ -932,6 +934,22 @@ fn dispatch_response(
                         format!("a deletion could not be journaled: {e}"),
                     );
                 }
+            }
+        }
+        HelperResponse::SnapshotPostHash {
+            session,
+            seq,
+            dev,
+            inode,
+            hash,
+        } => {
+            let command = CommandId { session, seq };
+            let ids = watch_ready.take_snapshot_writes(command, InodeRef::new(dev, inode));
+            if !ids.is_empty()
+                && let Err(e) = index.set_zfs_post_hash(&ids, BlobHash::from_bytes(hash))
+            {
+                tracing::warn!(%command, %dev, %inode, err = %e, "could not journal final snapshot write hash");
+                watch_ready.note_snapshot_loss(command);
             }
         }
         HelperResponse::CapturedPreImage {

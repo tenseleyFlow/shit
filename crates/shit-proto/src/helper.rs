@@ -51,7 +51,10 @@ pub const HELPER_PATH_HINT_MAX: usize = 4000;
 /// **Version 8 (B6):** `WatchTree` carries `zfs_snapshot`, the snapshot
 /// the daemon took for the command; the BSD helper answers writes and
 /// deletes of files that snapshot holds with `SnapshotPreImage`.
-pub const HELPER_PROTOCOL_VERSION: u16 = 8;
+///
+/// **Version 9 (B6r):** snapshot writes report their final content hash
+/// at the close barrier. Snapshot xattrs come from the daemon's fd.
+pub const HELPER_PROTOCOL_VERSION: u16 = 9;
 
 /// Capabilities the daemon expects the helper to expose. Helper replies
 /// with the subset it can actually provide given the current platform
@@ -635,12 +638,16 @@ pub enum HelperResponse {
         /// The file's path at the event. Bounded by
         /// [`HELPER_PATH_HINT_MAX`].
         path: String,
-        /// Hash of the file's content after the write, read from the
-        /// held fd. `None` for a delete.
-        post_content_hash: Option<[u8; 32]>,
-        /// User-namespace xattrs at the event.
-        xattrs: std::collections::BTreeMap<String, Vec<u8>>,
         is_delete: bool,
+    },
+    /// Final content hash of a snapshot-backed write, emitted after
+    /// draining vnode notifications and before UnwatchTreeFlushed.
+    SnapshotPostHash {
+        session: Uuid,
+        seq: u64,
+        dev: u64,
+        inode: u64,
+        hash: [u8; 32],
     },
 }
 
@@ -1064,7 +1071,9 @@ mod tests {
         //   Version 7 (L6) added owner evidence to `ApplyChown`.
         //   Version 8 (B6) added the ZFS snapshot to `WatchTree` and
         //     `SnapshotPreImage`.
-        assert_eq!(HELPER_PROTOCOL_VERSION, 8);
+        //   Version 9 (B6r) sends snapshot post hashes at close and
+        //     reads snapshot xattrs in the daemon.
+        assert_eq!(HELPER_PROTOCOL_VERSION, 9);
     }
 
     #[test]

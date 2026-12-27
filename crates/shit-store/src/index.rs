@@ -350,6 +350,39 @@ impl Index {
         Ok(())
     }
 
+    /// Finalize drift protection without moving these captures later in
+    /// journal order than their related rename or unlink events.
+    pub fn set_zfs_post_hash(&self, ids: &[EventId], hash: BlobHash) -> Result<(), IndexError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for id in ids {
+            let mut event = tx.query_row(
+                "SELECT id, payload FROM events WHERE id = ?1",
+                [id.0 as i64],
+                decode_event_row,
+            )?;
+            let CaptureEventKind::FilePreImage {
+                post_content_hash,
+                source: shit_planner::FilePreImageSource::ZfsSnapshot,
+                ..
+            } = &mut event.kind
+            else {
+                return Err(std::io::Error::other("expected a ZFS snapshot FilePreImage").into());
+            };
+            *post_content_hash = Some(hash);
+            tx.execute(
+                "UPDATE events SET payload = ?1, post_content_hash = ?2 WHERE id = ?3",
+                params![
+                    postcard::to_allocvec(&event)?,
+                    hash.as_bytes().as_slice(),
+                    id.0 as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Update the path-history table for a TreeOp event. Called by
     /// [`Self::put_event`] / [`Self::put_event_batch`] internally — exposed
     /// so the daemon can also rebuild history if it ever needs to.

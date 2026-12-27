@@ -142,7 +142,6 @@ pub struct SnapshotPreImage {
     pub inode: u64,
     pub path: PathBuf,
     pub is_delete: bool,
-    pub post_content_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,7 +159,7 @@ pub fn journal_pre_image(
     ev: &SnapshotPreImage,
     index: &Index,
     blob_store: &BlobStore,
-) -> Result<u32, PreImageError> {
+) -> Result<(u32, Option<EventId>), PreImageError> {
     let taken = manager()
         .and_then(|m| m.snapshot_for(ev.command))
         .ok_or_else(|| {
@@ -174,7 +173,7 @@ fn journal_from(
     ev: &SnapshotPreImage,
     index: &Index,
     blob_store: &BlobStore,
-) -> Result<u32, PreImageError> {
+) -> Result<(u32, Option<EventId>), PreImageError> {
     use std::os::unix::fs::MetadataExt;
     let f = open_in_snapshot(taken, &ev.path, Some(ev.inode))
         .map_err(|e| PreImageError::Snapshot(e.to_string()))?;
@@ -192,7 +191,7 @@ fn journal_from(
             ),
         )
         .map_err(|e| PreImageError::Journal(format!("journal hard-link refusal: {e}")))?;
-        return Ok(meta.mode());
+        return Ok((meta.mode(), None));
     }
     let xattrs = match crate::xattr::read_user_xattrs(&f.file) {
         Ok(xattrs) => xattrs,
@@ -208,7 +207,7 @@ fn journal_from(
                 ),
             )
             .map_err(|e| PreImageError::Journal(format!("journal xattr refusal: {e}")))?;
-            return Ok(meta.mode());
+            return Ok((meta.mode(), None));
         }
     };
     let ts = crate::server::next_ts();
@@ -254,7 +253,7 @@ fn journal_from(
                 acl: None,
                 flags: file_flags(&meta),
             },
-            post_content_hash: ev.post_content_hash.map(BlobHash),
+            post_content_hash: None,
             source: if linked {
                 FilePreImageSource::ZfsSnapshotLinkedUnlink
             } else {
@@ -262,7 +261,7 @@ fn journal_from(
             },
         },
     };
-    index
+    let id = index
         .put_event(&pre)
         .map_err(|e| PreImageError::Journal(format!("put_event: {e}")))?;
     tracing::info!(
@@ -272,7 +271,7 @@ fn journal_from(
         copied = meta.len() <= COPY_INTO_STORE_MAX,
         "pre-image from zfs snapshot"
     );
-    Ok(meta.mode())
+    Ok((meta.mode(), (!ev.is_delete).then_some(id)))
 }
 
 /// `st_flags` of the snapshot's file (chflags), 0 where there is none.
@@ -430,9 +429,17 @@ mod tests {
             inode: ino,
             path: dir.path().join("w/f"),
             is_delete: false,
-            post_content_hash: Some([9; 32]),
         };
-        journal_from(&taken, &ev, &index, &blobs).unwrap();
+        let (_, write) = journal_from(&taken, &ev, &index, &blobs).unwrap();
+        let final_hash = BlobHash::from_bytes([9; 32]);
+        index
+            .set_zfs_post_hash(&[write.unwrap()], final_hash)
+            .unwrap();
+        assert!(matches!(
+            shit_planner::PlannerStore::events_for_command(&index, command).as_slice(),
+            [CaptureEvent { kind: CaptureEventKind::FilePreImage { post_content_hash: Some(hash), .. }, .. }]
+                if *hash == final_hash
+        ));
         let got = pre_images(&index, command);
         let want = BlobHash::from_bytes(*blake3::hash(b"before").as_bytes());
         assert_eq!(got, vec![(want, 0o100640, FilePreImageSource::ZfsSnapshot)]);
@@ -465,7 +472,6 @@ mod tests {
             inode: ino,
             path: dir.path().join("w/big"),
             is_delete: false,
-            post_content_hash: None,
         };
         journal_from(&taken, &ev, &index, &blobs).unwrap();
         let got = pre_images(&index, command);
@@ -537,7 +543,6 @@ mod tests {
             inode: file.metadata().unwrap().ino(),
             path: dir.path().join("w/f"),
             is_delete: false,
-            post_content_hash: Some([1; 32]),
         };
         journal_from(&taken, &event, &index, &blobs).unwrap();
         assert!(matches!(
@@ -578,7 +583,6 @@ mod tests {
             inode: file.metadata().unwrap().ino(),
             path: dir.path().join("w/f"),
             is_delete: false,
-            post_content_hash: Some([1; 32]),
         };
         journal_from(&taken, &ev, &index, &blobs).unwrap();
         assert!(matches!(

@@ -156,6 +156,8 @@ struct WatchState {
     /// B6 - the ZFS snapshot the daemon took before the command ran.
     /// A file it holds gets its pre-image from there.
     snapshot: Option<shit_proto::ZfsSnapshotRef>,
+    /// Held vnode fds whose snapshot writes need a final drift hash.
+    snapshot_writes: HashMap<(u64, u64), RawFd>,
 }
 
 #[derive(Debug, Clone)]
@@ -408,13 +410,33 @@ impl PumpState {
                 send_failures: 0,
                 attached_at_ns,
                 snapshot,
+                snapshot_writes: HashMap::new(),
             },
         );
         Ok(())
     }
 
     fn detach(&mut self, command: CommandId) -> bool {
-        if let Some(ws) = self.watches.remove(&command) {
+        if let Some(mut ws) = self.watches.remove(&command) {
+            for ((dev, inode), fd) in std::mem::take(&mut ws.snapshot_writes) {
+                let result = final_snapshot_hash(fd).and_then(|hash| {
+                    self.conn
+                        .send_response(&HelperResponse::SnapshotPostHash {
+                            session: command.session,
+                            seq: command.seq,
+                            dev,
+                            inode,
+                            hash,
+                        })
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = result {
+                    tracing::warn!(fd, error = %e, "snapshot post-write hash unavailable at close");
+                    // A captured pre-image cannot substitute for the
+                    // missing final drift check.
+                    ws.send_failures = ws.send_failures.saturating_add(1);
+                }
+            }
             for raw in tracked_fds(&ws.subtree) {
                 self.fd_to_command.remove(&raw);
             }
@@ -515,36 +537,23 @@ impl PumpState {
         let path = ws.subtree.path_for_fd(fd).map(|p| p.to_path_buf());
         // B6 - a file that was there when the daemon took the command's
         // ZFS snapshot: the snapshot holds its pre-command bytes, so
-        // nothing is read here but the post-write hash.
+        // the held fd is needed only for the final post-write hash.
         if let Some(snap) = &ws.snapshot
             && snap.dev == dev
             && ws.acct.is_baseline((dev, inode))
             && let Some(p) = path.as_deref()
         {
-            let post_content_hash = if is_delete {
-                None
-            } else {
-                match hash_fd(fd) {
-                    Ok(h) => Some(h),
-                    Err(e) => {
-                        tracing::warn!(fd, error = %e, "post-write hash failed");
-                        None
-                    }
-                }
-            };
-            let xattrs = fstat_meta(fd).map(|m| m.xattrs).unwrap_or_default();
             let resp = HelperResponse::SnapshotPreImage {
                 session: command.session,
                 seq: command.seq,
                 dev,
                 inode,
                 path: path_to_string(p),
-                post_content_hash,
-                xattrs,
                 is_delete,
             };
             if !is_delete {
                 ws.acct.note_written((dev, inode));
+                ws.snapshot_writes.insert((dev, inode), fd);
             }
             if let Err(e) = self.conn.send_response(&resp) {
                 tracing::warn!(error = %e, "SnapshotPreImage send failed");
@@ -1413,6 +1422,16 @@ fn hash_fd(fd: RawFd) -> std::io::Result<[u8; 32]> {
     Ok(*h.finalize().as_bytes())
 }
 
+fn final_snapshot_hash(fd: RawFd) -> Result<[u8; 32], String> {
+    let before = fstat_meta(fd).ok_or_else(|| "cannot stat snapshot write fd".to_string())?;
+    let hash = hash_fd(fd).map_err(|e| e.to_string())?;
+    let after = fstat_meta(fd).ok_or_else(|| "cannot stat hashed snapshot write fd".to_string())?;
+    if before.mtime_unix_nanos != after.mtime_unix_nanos || before.size != after.size {
+        return Err("file changed while finalizing snapshot write hash".to_string());
+    }
+    Ok(hash)
+}
+
 fn path_to_string(p: &Path) -> String {
     shit_proto::wire_path::encode(p)
 }
@@ -2042,8 +2061,8 @@ mod tests {
 
     /// B6: a write to a file the command's ZFS snapshot holds (same
     /// device, there at attach) is answered with `SnapshotPreImage`
-    /// carrying the post-write hash, and no capture gap; a snapshot of
-    /// another device leaves the read-time path in charge.
+    /// before the final write hash; a snapshot of another device
+    /// leaves the read-time path in charge.
     #[test]
     fn write_to_a_snapshotted_file_sends_a_snapshot_pre_image() {
         use std::os::unix::fs::MetadataExt;
@@ -2064,38 +2083,38 @@ mod tests {
             };
             state.attach(&kq, cmd, &root, Some(snap)).unwrap();
             std::fs::write(&f, b"after").unwrap();
-            state.handle_vnode(tracked_fd(&state, cmd, &f), VnodeEventKind::Write);
-            state.detach(cmd);
+            let fd = tracked_fd(&state, cmd, &f);
+            state.handle_vnode(fd, VnodeEventKind::Write);
+            std::fs::write(&f, b"final contents").unwrap();
+            state.handle_vnode(fd, VnodeEventKind::Write);
+            assert!(state.detach(cmd));
             drop(state);
             let mut snapshot_pre = Vec::new();
+            let mut final_hashes = Vec::new();
             let mut fd_pre = 0;
             let mut refusals = Vec::new();
             while let Ok((resp, _)) = daemon.recv_response_with_fd() {
                 match resp {
                     HelperResponse::SnapshotPreImage {
-                        path,
-                        post_content_hash,
-                        is_delete,
-                        ..
-                    } => snapshot_pre.push((path, post_content_hash, is_delete)),
+                        path, is_delete, ..
+                    } => snapshot_pre.push((path, is_delete)),
+                    HelperResponse::SnapshotPostHash { hash, .. } => final_hashes.push(hash),
                     HelperResponse::CapturedPreImage { .. } => fd_pre += 1,
                     HelperResponse::CaptureRefused { detail, .. } => refusals.push(detail),
                     _ => {}
                 }
             }
             if same_dev {
+                assert_eq!(snapshot_pre, vec![(path_to_string(&f), false)]);
                 assert_eq!(
-                    snapshot_pre,
-                    vec![(
-                        path_to_string(&f),
-                        Some(*blake3::hash(b"after").as_bytes()),
-                        false
-                    )]
+                    final_hashes,
+                    vec![*blake3::hash(b"final contents").as_bytes()]
                 );
                 assert_eq!(fd_pre, 0);
                 assert!(refusals.is_empty(), "{refusals:?}");
             } else {
                 assert!(snapshot_pre.is_empty(), "{snapshot_pre:?}");
+                assert!(final_hashes.is_empty());
                 assert_eq!(fd_pre, 1);
             }
         }
