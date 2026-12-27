@@ -11,11 +11,16 @@
 The head fails when
   - a case that was exact (or differed only by directory mtimes) in every base
     run is not so in every head run,
-  - a case has more wrong runs than on the base, or more that exit 0,
-  - a case is wrong on both builds with different damage, and the head leaves
-    the tree further from the original.
-Cases that known-failures.json lists as varying between runs of one build may
-exceed the base by --tolerance, a share of the runs. Everything else gets none.
+  - at any distance from the original tree, more head runs than base runs are
+    at least that far away. Runs that exit 0 are also counted on their own,
+  - more runs fail without having changed the tree.
+Distance counts missing entries first, then wrong entries, then wrong fields.
+
+The only tolerance is for undos that exit non-zero after changing the tree, in
+cases that known-failures.json lists as varying between runs of one build and
+that had a wrong base run. It is --tolerance times the runs, rounded down. What
+all cases use of it together may not exceed the same share of the partly
+applied base runs.
 """
 
 import argparse
@@ -27,11 +32,13 @@ from pathlib import Path
 import sys
 
 from scoreboard import (
-    CASE_IDS, HERE, SUITES, TIERS, Batch, OutcomeResult, VaryingResult, load_known, one_line,
+    CASE_IDS, HERE, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, VaryingResult, load_known, one_line,
+    wrong_kind,
 )
 
 
 RIGHT = ("exact", "dir-mtime")
+SPECIAL = ("error", "unsupported")
 COUNTS = ("exact", "dir-mtime", "refused", "partial", "silent")
 ALLOWED = ("refused", "further")
 
@@ -72,13 +79,13 @@ def load_results(directory):
 def outcome_class(row):
     """The gate's outcome, with wrong split by what undo reported."""
     if row["outcome"] != "wrong":
+        if row["outcome"] not in (*OUTCOMES, *SPECIAL):
+            raise ValueError(f"unknown outcome {row['outcome']!r} for {row['case']!r}")
         return row["outcome"]
-    if "kind" in row:
-        return row["kind"]
-    observed = row["observed"]
-    if observed["undo_status"] == 0:
-        return "silent"
-    return "partial" if observed["post_to_after"] else "unchanged"
+    kind = row["kind"] if "kind" in row else wrong_kind(row["observed"])
+    if kind not in WRONG_KINDS:
+        raise ValueError(f"unknown kind {kind!r} for {row['case']!r}")
+    return kind
 
 
 def damaged_entries(row):
@@ -125,44 +132,56 @@ def show_entries(entries, other):
     return ", ".join(shown) or "none"
 
 
+def row_distance(row):
+    return distance(damaged_entries(row))
+
+
+def distances(rows, *kinds):
+    """How many runs of these kinds ended at each distance."""
+    return Counter(row_distance(row) for row in rows if outcome_class(row) in kinds)
+
+
+def at_least(counts, limit):
+    return sum(count for found, count in counts.items() if found >= limit)
+
+
+def excess(base, head):
+    """The most head runs beyond the base's at or past any one distance."""
+    return max((at_least(head, limit) - at_least(base, limit) for limit in {*base, *head}), default=0)
+
+
+def show_distances(counts):
+    shown = (f"{count} at {'/'.join(map(str, found))}" for found, count in sorted(counts.items(), reverse=True))
+    return ", ".join(shown) or "none"
+
+
 @dataclass
 class WrongDifference:
-    """A case wrong on both builds where the head shows damage the base never did."""
-    further: str
-    base: dict
-    head: dict
-    base_partial: bool
-    head_partial: bool
-    runs: int
+    """A case wrong on both builds, with other damage or in other numbers."""
+    base: list
+    head: list
+
+    @property
+    def further(self):
+        base, head = (distances(rows, "silent", "partial") for rows in (self.base, self.head))
+        worse, better = excess(base, head) > 0, excess(head, base) > 0
+        return "both" if worse and better else "head" if worse else "base" if better else "neither"
 
     def describe(self):
-        report = {True: "non-zero, partly applied", False: "0 or tree unchanged"}
+        base_entries, head_entries = (
+            damaged_entries(max(rows, key=row_distance)) for rows in (self.base, self.head)
+        )
         return (
-            show_entries(self.head, self.base), show_entries(self.base, self.head),
-            f"{distance(self.base)[0]} / {distance(self.head)[0]}",
-            f"{report[self.base_partial]} / {report[self.head_partial]}",
+            self.further, show_entries(head_entries, base_entries), show_entries(base_entries, head_entries),
+            *(show_distances(distances(rows, *WRONG_KINDS)) for rows in (self.base, self.head)),
         )
 
 
 def compare_wrong(base, head):
-    """Compares the worst damage of each build. Runs with the same signature
-    are the same result: the gate already leaves varying values out of it."""
-    seen = {row["signature"] for row in base}
-    new = [row for row in head if row["signature"] not in seen]
-    if not new:
-        return None
-    base_row, head_row = (
-        max(rows, key=lambda row: distance(damaged_entries(row))) for rows in (base, new)
-    )
-    base_entries, head_entries = damaged_entries(base_row), damaged_entries(head_row)
-    limit, found = distance(base_entries), distance(head_entries)
-    return WrongDifference(
-        further="head" if found > limit else "base" if found < limit else "neither",
-        base=base_entries, head=head_entries,
-        base_partial=outcome_class(base_row) == "partial",
-        head_partial=outcome_class(head_row) == "partial",
-        runs=sum(distance(damaged_entries(row)) > limit for row in new),
-    )
+    """Runs with the same signature are the same result: the gate already
+    leaves varying values out of it."""
+    signatures = [Counter(row["signature"] for row in rows) for rows in (base, head)]
+    return WrongDifference(base, head) if all(signatures) and signatures[0] != signatures[1] else None
 
 
 @dataclass
@@ -173,35 +192,43 @@ class CaseResult:
     problems: list = field(default_factory=list)
     accepted: dict = field(default_factory=dict)
     wrong: WrongDifference | None = None
+    tolerated: int = 0
+    varies: bool = False
 
     @property
     def verdict(self):
         if self.problems:
             return "WORSE: " + "; ".join(self.problems)
-        if self.accepted:
-            return "accepted: " + "; ".join(self.accepted.values())
-        return ""
+        notes = ["accepted: " + "; ".join(self.accepted.values())] if self.accepted else []
+        if self.tolerated:
+            notes.append(f"tolerated: {self.tolerated} more partly applied or further run(s)")
+        return "; ".join(notes)
+
+
+def share(tolerance, runs):
+    return math.floor(tolerance * runs + 1e-9)
 
 
 def wrong_runs(counts):
-    return counts["silent"] + counts["partial"] + counts["unchanged"]
+    return sum(counts[kind] for kind in WRONG_KINDS)
 
 
 def compare_case(case, base_rows, head_rows, known, allowed, tolerance):
     base, head = (Counter(map(outcome_class, rows)) for rows in (base_rows, head_rows))
-    result = CaseResult(case, base, head)
-    runs = len(base_rows)
-    if runs != len(head_rows):
-        result.problems.append(f"{runs} base and {len(head_rows)} head runs")
+    result = CaseResult(case, base, head, varies=isinstance(known.get(case), VaryingResult))
+    if len(base_rows) != len(head_rows):
+        result.problems.append(f"{len(base_rows)} base and {len(head_rows)} head runs")
         return result
-    for special in ("error", "unsupported"):
-        if base[special] or head[special]:
-            if special == "error" or base != head:
-                result.problems.append(f"{special} in {base[special]} base and {head[special]} head runs")
-            return result
-
-    varies = isinstance(known.get(case), (OutcomeResult, VaryingResult))
-    margin = math.ceil(tolerance * runs) if varies else 0
+    if base["error"] or head["error"] or base["unsupported"] != head["unsupported"]:
+        result.problems += [
+            f"{special} in {base[special]} base and {head[special]} head runs"
+            for special in SPECIAL if base[special] or head[special]
+        ]
+        return result
+    base_rows, head_rows = (
+        [row for row in rows if row["outcome"] != "unsupported"] for rows in (base_rows, head_rows)
+    )
+    runs = len(base_rows)
 
     def accept(kind, message):
         issue = allowed.get((case, kind))
@@ -211,26 +238,49 @@ def compare_case(case, base_rows, head_rows, known, allowed, tolerance):
             result.accepted[kind] = f"{message}, #{issue}"
 
     lost = runs - sum(head[name] for name in RIGHT)
-    if sum(base[name] for name in RIGHT) == runs and lost:
+    if runs and sum(base[name] for name in RIGHT) == runs and lost:
         message = f"exact in every base run, not in {lost} head run(s)"
         if wrong_runs(head):
             result.problems.append(message)
         else:
             accept("refused", message + ", refused")
-    for name, count in (("wrong", wrong_runs), ("exit 0 with a wrong tree", lambda c: c["silent"])):
-        before, after = count(base), count(head)
-        if after > before + margin:
-            allowance = f" (tolerance {margin})" if margin else ""
-            result.problems.append(f"{name} in {before} base and {after} head runs{allowance}")
 
-    base_wrong, head_wrong = (
+    silent = [distances(rows, "silent") for rows in (base_rows, head_rows)]
+    changed = [distances(rows, "silent", "partial") for rows in (base_rows, head_rows)]
+    if head["silent"] > base["silent"]:
+        result.problems.append(f"exit 0 with a wrong tree in {base['silent']} base and {head['silent']} head runs")
+    elif excess(*silent) > 0:
+        result.problems.append(f"exit 0 further from the original tree in {excess(*silent)} more head run(s)")
+    margin = share(tolerance, runs) if result.varies and wrong_runs(base) else 0
+    beyond = excess(*changed)
+    counts = [side["silent"] + side["partial"] for side in (base, head)]
+    if beyond > margin:
+        message = (
+            f"wrong tree in {counts[0]} base and {counts[1]} head runs" if counts[1] - counts[0] == beyond
+            else f"further from the original tree in {beyond} more head run(s)"
+        )
+        result.problems.append(message + (f" (tolerance {margin})" if margin else ""))
+    elif beyond > 0:
+        result.tolerated = beyond
+    if wrong_runs(head) - wrong_runs(base) > max(counts[1] - counts[0], 0):
+        result.problems.append(
+            f"failed without changing the tree in {base['unchanged']} base and {head['unchanged']} head runs"
+        )
+
+    result.wrong = compare_wrong(*(
         [row for row in rows if row["outcome"] == "wrong"] for rows in (base_rows, head_rows)
-    )
-    if base_wrong and head_wrong:
-        result.wrong = compare_wrong(base_wrong, head_wrong)
-        if result.wrong and result.wrong.runs > margin:
-            accept("further", f"further from the original tree in {result.wrong.runs} head run(s)")
+    ))
     return result
+
+
+def compare_total(results, tolerance):
+    """Many cases that each stay inside their tolerance can still add up."""
+    spent = sum(result.tolerated for result in results)
+    partial = sum(result.base["partial"] for result in results if result.varies)
+    budget = share(tolerance, partial)
+    if spent <= budget:
+        return []
+    return [f"{spent} tolerated run(s) over all cases, {budget} allowed for {partial} partly applied base runs"]
 
 
 def compare(base, head, known, allowed, tolerance):
@@ -249,7 +299,8 @@ def show_counts(counts):
 
 
 def report(results, allowed, tolerance):
-    changed = [r for r in results if r.base != r.head or r.problems or r.accepted]
+    total = compare_total(results, tolerance)
+    changed = [r for r in results if r.base != r.head or r.verdict]
     base_total, head_total = (sum((getattr(r, side) for r in results), Counter()) for side in ("base", "head"))
     lines = [
         f"Counts are {' / '.join(COUNTS)}. Partial: non-zero exit after changing the tree. "
@@ -261,11 +312,12 @@ def report(results, allowed, tolerance):
     inside = [r for r in results if r.wrong]
     if inside:
         lines += [
-            "", "Wrong on both builds with different damage. Each row compares the worst run of each build.", "",
+            "", "Wrong on both builds, with other damage or in other numbers. The entries are those of the worst run of each build. "
+            "A distance is missing entries / wrong entries / wrong fields.", "",
             "| Case | Further from the original | Wrong only in head | Wrong only in base "
-            "| Missing, base / head | Exit, base / head |",
-            "| --- | --- | --- | --- | ---: | --- |",
-            *(f"| `{r.case}` | {r.wrong.further} | {' | '.join(r.wrong.describe())} |" for r in inside),
+            "| Base runs by distance | Head runs by distance |",
+            "| --- | --- | --- | --- | --- | --- |",
+            *(f"| `{r.case}` | {' | '.join(r.wrong.describe())} |" for r in inside),
         ]
     used = {(r.case, kind) for r in results for kind in r.accepted}
     cases = {r.case for r in results}
@@ -274,8 +326,9 @@ def report(results, allowed, tolerance):
         lines += ["", "Allowed but not seen in this run: " + ", ".join(f"`{case}`" for case in unused)]
     worse = sum(bool(r.problems) for r in results)
     accepted = sum(bool(r.accepted) and not r.problems for r in results)
-    lines += ["", f"{worse} case(s) worse, {accepted} accepted. "
-              f"Tolerance for cases known to vary: {tolerance:.0%} of the runs."]
+    lines += ["", *(f"WORSE over all cases: {problem}." for problem in total)]
+    lines += [f"{worse} case(s) worse, {accepted} accepted. Tolerance for partly applied undos in cases "
+              f"known to vary: {tolerance:.0%} of the runs, rounded down."]
     return lines
 
 
@@ -348,7 +401,7 @@ def main():
     print("\n".join(lines))
     if args.run:
         (args.output / "compare.md").write_text("\n".join(lines) + "\n")
-    return 1 if any(result.problems for result in results) else 0
+    return 1 if any(result.problems for result in results) or compare_total(results, args.tolerance) else 0
 
 
 if __name__ == "__main__":

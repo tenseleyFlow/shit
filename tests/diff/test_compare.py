@@ -10,8 +10,8 @@ import unittest
 from unittest import mock
 
 import compare
-from compare import compare_case, damaged_entries, load_allowed, report
-from scoreboard import OutcomeResult, VaryingResult, digest
+from compare import compare_case, compare_total, damaged_entries, load_allowed, report
+from scoreboard import VaryingResult, digest, load_known
 
 
 CASE = "ebpf-lsm/implicit/hook/off/0"
@@ -35,6 +35,12 @@ def wrong(entries, status=0, post=(), case=CASE):
         "case": case, "outcome": "wrong", "signature": digest(observed), "observed": observed,
         "kind": "silent" if status == 0 else "partial" if post else "unchanged", "damage": changes,
     }
+
+
+SILENT = wrong({"f": ["content"]})
+PARTIAL = wrong({"f": ["content"]}, status=1, post=["g"])
+UNCHANGED = wrong({"f": ["content"]}, status=1)
+SHIPPED = load_known(compare.HERE / "known-failures.json")
 
 
 def rows(outcome, count, case=CASE):
@@ -73,17 +79,66 @@ class CompareTest(unittest.TestCase):
         head = rows("refused", 9) + [wrong({"f": ["missing"]})]
         result = judge(rows("exact", 10), head, allowed={(CASE, "refused"): 320, (CASE, "further"): 320})
         self.assertIn("not in 10 head run", result.verdict)
-        self.assertIn("wrong in 0 base and 1 head runs", result.verdict)
+        self.assertIn("exit 0 with a wrong tree in 0 base and 1 head runs", result.verdict)
 
-    def test_more_wrong_runs_fail_beyond_the_tolerance_of_varying_cases(self):
-        silent = wrong({"f": ["missing"]})
-        def counts(n):
-            return [silent] * n + rows("exact", 10 - n)
-        self.assertIn("wrong in 3 base and 4 head runs", judge(counts(3), counts(4)).verdict)
+    def test_partly_applied_runs_have_a_tolerance_in_varying_cases_only(self):
+        def counts(n, runs=10):
+            return [PARTIAL] * n + rows("exact", runs - n)
+        self.assertIn("wrong tree in 3 base and 4 head runs", judge(counts(3), counts(4)).verdict)
         self.assertEqual(judge(counts(3), counts(5), VARYING).problems, [])
-        self.assertIn("tolerance 2", judge(counts(3), counts(6), VARYING).verdict)
-        outcome_only = {CASE: OutcomeResult(299, "Varies.")}
-        self.assertEqual(judge(counts(3), counts(5), outcome_only).problems, [])
+        self.assertEqual(judge(counts(3), counts(5), VARYING).tolerated, 2)
+        self.assertIn("(tolerance 2)", judge(counts(3), counts(6), VARYING).verdict)
+        # Rounded down: 20% of nine runs is one run, of four runs none.
+        self.assertTrue(judge(counts(3, 9), counts(5, 9), VARYING).problems)
+        self.assertTrue(judge(counts(1, 4), counts(2, 4), VARYING).problems)
+
+    def test_no_case_tolerates_more_silent_runs(self):
+        for base, head in (
+            (rows("exact", 5) + [PARTIAL] * 5, rows("exact", 2) + rows("refused", 6) + [SILENT] * 2),
+            ([SILENT] * 3 + rows("exact", 7), [SILENT] * 4 + rows("exact", 6)),
+            ([PARTIAL], [SILENT]),
+            ([PARTIAL] * 10, [PARTIAL] * 8 + [SILENT] * 2),
+        ):
+            with self.subTest(base=base[-1]["outcome"], runs=len(base)):
+                self.assertIn("exit 0 with a wrong tree", judge(base, head, VARYING).verdict)
+
+    def test_new_damage_against_a_clean_or_refused_base_has_no_tolerance(self):
+        for base in (rows("refused", 10), rows("dir-mtime", 10), rows("exact", 5) + rows("refused", 5)):
+            with self.subTest(base=base[0]):
+                self.assertIn("0 base and 1 head", judge(base, base[1:] + [PARTIAL], VARYING).verdict)
+
+    def test_a_partial_undo_is_not_an_unchanged_failure(self):
+        for known in ({}, VARYING):
+            result = judge([UNCHANGED] * 10, [PARTIAL] * 10, known)
+            self.assertIn("wrong tree in 0 base and 10 head runs", result.verdict)
+        self.assertEqual(judge([PARTIAL] * 10, [UNCHANGED] * 10).problems, [])
+        self.assertIn(
+            "failed without changing the tree in 0 base and 1 head runs",
+            judge(rows("refused", 2), rows("refused", 1) + [UNCHANGED]).verdict,
+        )
+
+    def test_the_tolerance_does_not_add_up_over_all_cases(self):
+        cases = [case for case, rule in SHIPPED.items() if isinstance(rule, VaryingResult)]
+        self.assertGreater(len(cases), 20)
+        def results(extra, base_partial=1):
+            return compare.compare({
+                case: [{**PARTIAL, "case": case}] * base_partial + rows("exact", 10 - base_partial, case)
+                for case in cases
+            }, {
+                case: [{**PARTIAL, "case": case}] * (base_partial + (index < extra))
+                + rows("exact", 10 - base_partial - (index < extra), case)
+                for index, case in enumerate(cases)
+            }, SHIPPED, {}, 0.2)
+        self.assertEqual([r.problems for r in results(len(cases)) if r.problems], [])
+        self.assertIn(f"{len(cases)} tolerated", compare_total(results(len(cases)), 0.2)[0])
+        self.assertEqual(compare_total(results(len(cases) // 5), 0.2), [])
+        self.assertTrue(compare_total(results(len(cases) // 5 + 1), 0.2))
+        self.assertIn("WORSE over all cases", "\n".join(report(results(len(cases)), {}, 0.2)))
+
+    def test_unknown_outcomes_and_kinds_are_errors(self):
+        for row in (rows("typo", 1)[0], {**SILENT, "kind": "typo"}):
+            with self.subTest(row=row["outcome"]), self.assertRaises(ValueError):
+                judge(rows("exact", 1), [row])
 
     def test_a_partial_undo_turned_silent_is_worse_with_the_same_total(self):
         base = wrong({"f": ["content"]}, status=1, post=["g"])
@@ -110,16 +165,13 @@ class InsideWrongTest(unittest.TestCase):
         {"node-19": ["content"], "other-19": ["missing"]}, status=1, post=["other-19"], case=RENAME_OVER,
     )
 
-    def test_two_result_sets_with_worse_damage_fail_until_allowed(self):
+    def test_two_result_sets_with_worse_damage_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             for name, row in (("base", self.BASE), ("head", self.HEAD)):
                 (tmp / name).mkdir()
                 (tmp / name / "results.jsonl").write_text(json.dumps(row) + "\n")
             (tmp / "known.json").write_text("{}")
-            (tmp / "allow.json").write_text(json.dumps({
-                "291": {"note": "Destination image missing.", "further": [RENAME_OVER]},
-            }))
 
             def run(base, head, *options):
                 argv = ["compare.py", str(tmp / base), str(tmp / head), "--known-failures", str(tmp / "known.json")]
@@ -129,14 +181,10 @@ class InsideWrongTest(unittest.TestCase):
 
             status, output = run("base", "head")
             self.assertEqual(status, 1)
-            self.assertIn("further from the original tree in 1 head run", output)
+            self.assertIn("further from the original tree in 1 more head run", output)
             self.assertIn(
-                "| head | `other-19` (missing) | none | 0 / 1 "
-                "| 0 or tree unchanged / non-zero, partly applied |", output,
+                "| head | `other-19` (missing) | none | 1 at 0/1/1 | 1 at 1/2/2 |", output,
             )
-            status, output = run("base", "head", "--allow", str(tmp / "allow.json"))
-            self.assertEqual(status, 0)
-            self.assertIn("#291", output)
             self.assertEqual(run("base", "base")[0], 0)
 
     def test_the_closer_head_passes_and_is_listed(self):
@@ -156,14 +204,32 @@ class InsideWrongTest(unittest.TestCase):
         base, head = wrong({"a": ["content", "mode"], "b": ["mode"]}), wrong({"a": ["missing"]})
         self.assertEqual(judge([base], [head]).wrong.further, "head")
 
-    def test_results_the_base_also_produced_are_not_a_difference(self):
+    def test_a_loss_the_base_showed_once_may_not_become_every_run(self):
         near, far = wrong({"a": ["content"]}), wrong({"a": ["missing"]})
-        self.assertIsNone(judge([near, far], [far, far]).wrong)
+        result = judge([near] * 9 + [far], [far] * 10, VARYING)
+        self.assertIn("exit 0 further from the original tree in 9 more head run(s)", result.verdict)
+        self.assertEqual(result.wrong.further, "head")
+        self.assertEqual(judge([near] * 9 + [far], [near] * 9 + [far]).verdict, "")
 
-    def test_varying_cases_may_be_further_within_the_tolerance(self):
+    def test_the_base_is_not_further_when_the_worst_result_is_shared(self):
+        near, far, other = (wrong({name: [field]}) for name, field in (
+            ("a", "content"), ("a", "missing"), ("b", "content"),
+        ))
+        self.assertEqual(judge([near, far], [far, other]).wrong.further, "neither")
+        self.assertEqual(judge([near, far], [other, near]).wrong.further, "base")
+        self.assertIsNone(judge([near, far], [far, near]).wrong)
+
+    def test_an_unsupported_run_does_not_hide_the_others(self):
         near, far = wrong({"a": ["content"]}), wrong({"a": ["missing"]})
+        skip = rows("unsupported", 1)
+        self.assertIn("further", judge(skip + [near] * 9, skip + [far] * 9).verdict)
+        self.assertEqual(judge(skip + [near] * 9, skip + [near] * 9).problems, [])
+
+    def test_partly_applied_runs_of_varying_cases_may_be_further_within_the_tolerance(self):
+        near, far = (wrong({"a": [field]}, status=1, post=["g"]) for field in ("content", "missing"))
         self.assertEqual(judge([near] * 10, [near] * 8 + [far] * 2, VARYING).problems, [])
         self.assertTrue(judge([near] * 10, [near] * 7 + [far] * 3, VARYING).problems)
+        self.assertTrue(judge([near] * 10, [near] * 9 + [far]).problems)
 
     def test_older_results_without_damage_ignore_mtime_only_changes(self):
         row = wrong({"d": ["mtime"], "f": ["content", "mtime"]})
