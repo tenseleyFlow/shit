@@ -245,7 +245,48 @@
     "fanotify-perm/unlink/static/off/19": ["3d6caef35aeadd48ff966f27c956203ca9610d910f743e43bd7f504ed87fcce2"],
     "fanotify-perm/unlink/static/off/41": ["3d6caef35aeadd48ff966f27c956203ca9610d910f743e43bd7f504ed87fcce2"],
     "fanotify-perm/unlink/static/on/19": ["3d6caef35aeadd48ff966f27c956203ca9610d910f743e43bd7f504ed87fcce2"],
-    "fanotify-perm/unlink/static/on/41": ["3d6caef35aeadd48ff966f27c956203ca9610d910f743e43bd7f504ed87fcce2"]
+    "fanotify-perm/unlink/static/on/41": ["3d6caef35aeadd48ff966f27c956203ca9610d910f743e43bd7f504ed87fcce2"],
+    "fanotify-perm/nested/hook/off/0": ["4329943356fb94f59caddc8838257cc3698562fa4916d05d0f1df2307eb0f678"],
+    "fanotify-perm/nested-newer/hook/off/0": ["cdc83d859af8e17eb9cf5e3c9c567b46010b68901dd35dfc771191648767e616"],
+    "fanotify-perm/nested-newer.last/hook/off/0": ["96dbc2102b9182d7942b82692f9d033f4f6ca7a3218f8bba8adae52d5b579fec"],
+    "fanotify-perm/implicit/hook/off/0": ["71ec3759a605c45b55c76773c92609515e04b28aa8b2eff06c26e807f30aef01"],
+    "fanotify-perm/implicit-split/hook/off/0": ["71ec3759a605c45b55c76773c92609515e04b28aa8b2eff06c26e807f30aef01"],
+    "fanotify-perm/implicit-split.last/hook/off/0": ["5b22d7c297f84fae47f31ed5a57f8a6f511682dae37e6edc81b82c59928a7886"],
+    "fanotify-perm/pip-shape/hook/off/0": ["21a1aa4cdf3dd5c9c5df982f46f6e1ca403bc181fe3d7db14379d0e6820910e7"],
+    "fanotify-perm/carried-move/hook/off/0": ["aff4bf4cc4bc93370ab89706f258e870561c894bd5b907423198530c165f5eeb"],
+    "fanotify-perm/carried-replace/hook/off/0": ["c4839c94cba7b90ebcc7b4066679897b0989ebde56f7335dc4aa2bc8a5665d98"],
+    "fanotify-perm/directory-atomic-split/hook/off/0": ["99ee766b7e489c8cbfb219ee730b163ba8d08018525bcc5d03d8e749fd1834f2"],
+    "fanotify-perm/directory-atomic-split.last/hook/off/0": ["9df84cbefd9ba6f9bbf8a28bbae0ce47ba64c4f530757fc3663fd3086efe06fc"],
+    "fanotify-perm/r3-alias/hook/off/0": ["aff4bf4cc4bc93370ab89706f258e870561c894bd5b907423198530c165f5eeb"],
+    "fanotify-perm/r3-case/hook/off/0": ["aff4bf4cc4bc93370ab89706f258e870561c894bd5b907423198530c165f5eeb"],
+    "fanotify-perm/r3-case-image/hook/off/0": ["c4839c94cba7b90ebcc7b4066679897b0989ebde56f7335dc4aa2bc8a5665d98"],
+    "fanotify-perm/r3-case-deep-image/hook/off/0": ["743df14e68e73a5d8a7e04d6f668d96b6cfd86b491dfccc65388e5aa46939278"],
+    "fanotify-perm/r3-nested/hook/off/0": ["80260fc36c6b8151e34cc43b8f0c56a213b53cdeae4dc022416310d4f22f6219"],
+    "fanotify-perm/r3-nested-image/hook/off/0": ["743df14e68e73a5d8a7e04d6f668d96b6cfd86b491dfccc65388e5aa46939278"],
+    "fanotify-perm/r3-back/hook/off/0": ["a2761c1416ff35be94f1d1e26d0629a92cb0a90527d36161567cdcabf5e0de47"],
+    "fanotify-perm/r3-back-image/hook/off/0": ["8d898bf9562865af552a1b2109f6df56143e6cc89b73f115c7279fc07a8121c4"],
+    "fanotify-perm/r3-image-split/hook/off/0": ["c4839c94cba7b90ebcc7b4066679897b0989ebde56f7335dc4aa2bc8a5665d98"],
+    "fanotify-perm/r3-image-split.last/hook/off/0": ["429a7a46e7c2d23d4e7cccac2fbf4a6fcfb43f348a6d9dde2be468014d188d50"],
+    "fanotify-perm/r3-image-split-after/hook/off/0": ["c4839c94cba7b90ebcc7b4066679897b0989ebde56f7335dc4aa2bc8a5665d98"],
+    "fanotify-perm/r3-image-split-after.last/hook/off/0": ["429a7a46e7c2d23d4e7cccac2fbf4a6fcfb43f348a6d9dde2be468014d188d50"],
+    "fanotify-perm/r3-reuse/hook/off/0": ["15944a962e430738157fc1160793fa1276b5784b75832b14264b35f694b3f404"],
+    "fanotify-perm/r3-reuse-split/hook/off/0": ["15944a962e430738157fc1160793fa1276b5784b75832b14264b35f694b3f404"],
+    "fanotify-perm/r3-reuse-split.last/hook/off/0": ["6dce6ba818293e10bbcf0693987874a37869c5ab9e37d173e97f589963b34ac2"],
+    "fanotify-perm/tempdir-transfer/hook/off/0": ["355d971bf45cb829555728e6f52f1e2eaa6a0d941c3186a244383e04ae820eb9"],
+    "fanotify-perm/tempdir-transfer-split/hook/off/0": ["355d971bf45cb829555728e6f52f1e2eaa6a0d941c3186a244383e04ae820eb9"],
+    "fanotify-perm/tempdir-transfer-split.last/hook/off/0": ["a395568d9cbcb8d11376dc77a8c5ac72c230d7c60987b21bbcaf2ce7de5b42ad"],
+    "fanotify-perm/dir-churn/hook/off/19": ["e459cadf0d9d91fb7adce3306bd73e5a2afff82693b436b8e282770561f918eb"],
+    "fanotify-perm/dir-churn.3/hook/off/19": ["e459cadf0d9d91fb7adce3306bd73e5a2afff82693b436b8e282770561f918eb"],
+    "fanotify-perm/dir-churn.3.last/hook/off/19": ["115333cc28a9cdd64c0a352044fc3022501e3e5144f024c71f106aafb0007584"],
+    "fanotify-perm/uncaptured-step/hook/off/19": ["77bc51889de447cecbbcfd7affd5748dd203a9bd5beefaa7667ab6997da23b01"],
+    "fanotify-perm/uncaptured-step.3/hook/off/19": ["77bc51889de447cecbbcfd7affd5748dd203a9bd5beefaa7667ab6997da23b01"],
+    "fanotify-perm/uncaptured-step.3.last/hook/off/19": ["de7793ff97747d27cf3137e05654e0185e71d4136cb95f7803edab87f468f845"],
+    "fanotify-perm/repeat-path/hook/off/19": ["9d2c3e260679afb5d58a45c8562b0abaa57438892b3bd902bcd1551e6dcceec3"],
+    "fanotify-perm/repeat-path.3/hook/off/19": ["9d2c3e260679afb5d58a45c8562b0abaa57438892b3bd902bcd1551e6dcceec3"],
+    "fanotify-perm/repeat-path.3.last/hook/off/19": ["019f6ec92f558b15ebb0a1b88f55a76aa926852a77e807acf9778198c630ee5d"],
+    "fanotify-perm/access/hook/off/19": ["e71c53886297ff12a5f54514d5684876f19dc73b2a6cc7b599c6c36711f54288"],
+    "fanotify-perm/access.3/hook/off/19": ["e71c53886297ff12a5f54514d5684876f19dc73b2a6cc7b599c6c36711f54288"],
+    "fanotify-perm/access.3.last/hook/off/19": ["dcf5fedfd288f9242811ed5ed08d81d3587ffbf2210d35d2cc6032c1f17c5277"]
   },
   "295": {
     "fanotify-perm/chmod/hook/off/19": ["d5ea88eee6417a48109119117e3e3bfd5d4e3fc94dc83fe7c7ebda344edc8bdd"],
@@ -328,5 +369,51 @@
   "311": {
     "ebpf-lsm/large-tree/preload/off/233": {"note": "Linux 6.8 CI at 7715e13 gave 623b73eefc25 and at 5f574aa gave d3d98a36fbdd (#311). Hasu Linux 7.2.4 gave d8093751e14c (#296).", "outcome": "wrong"},
     "ebpf-lsm/large-tree/preload/on/233": {"note": "Linux 6.8 CI at 7715e13 gave 623b73eefc25 and at 5f574aa gave d3d98a36fbdd (#311). Hasu Linux 7.2.4 gave d8093751e14c (#296).", "outcome": "wrong"}
+  },
+  "318": {
+    "ebpf-lsm/nested/hook/off/0": {"note": "wrong in 51 of 51 runs of trunk 985a9a3a on Linux 7.2.4; the static configuration was restored in 1 of 10", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/nested-newer/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 2 dir-mtime, 29 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/implicit/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 15 dir-mtime, 13 partial, 3 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/implicit-split/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 12 dir-mtime, 16 partial, 3 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/implicit-split.last/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 14 dir-mtime, 8 partial, 9 silent of 31", "outcomes": ["dir-mtime", "wrong"]}
+  },
+  "331": {
+    "ebpf-lsm/pip-shape/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 18 dir-mtime, 12 partial, 1 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/dir-churn/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 4 dir-mtime, 3 partial, 24 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/dir-churn.3/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 17 dir-mtime, 14 partial of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/uncaptured-step/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 6 dir-mtime, 9 partial, 16 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/uncaptured-step.3/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 10 dir-mtime, 21 partial of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/uncaptured-step.3.last/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 13 dir-mtime, 18 partial of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/repeat-path/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 22 dir-mtime, 2 partial, 7 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/uncaptured-step/preload/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 3 dir-mtime, 27 partial, 1 refused of 31", "outcomes": ["dir-mtime", "refused", "wrong"]},
+    "ebpf-lsm/uncaptured-step.3/preload/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 3 dir-mtime, 16 partial, 12 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/uncaptured-step.3.last/preload/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 18 dir-mtime, 12 partial, 1 silent of 31", "outcomes": ["dir-mtime", "wrong"]}
+  },
+  "319": {
+    "ebpf-lsm/r3-reuse/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 2 dir-mtime, 13 partial, 16 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/r3-reuse-split/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 25 dir-mtime, 6 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/r3-reuse-split.last/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 19 dir-mtime, 12 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/tempdir-transfer/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 11 dir-mtime, 20 silent of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/tempdir-transfer-split/hook/off/0": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 22 dir-mtime, 9 silent of 31", "outcomes": ["dir-mtime", "wrong"]}
+  },
+  "332": {
+    "ebpf-lsm/repeat-path.3/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 17 dir-mtime, 14 partial of 31", "outcomes": ["dir-mtime", "wrong"]},
+    "ebpf-lsm/repeat-path.3.last/hook/off/19": {"note": "varies between runs of trunk 985a9a3a on Linux 7.2.4: 17 dir-mtime, 12 partial, 2 refused of 31", "outcomes": ["dir-mtime", "refused", "wrong"]}
+  },
+  "316": {
+    "ebpf-lsm/access/hook/off/19": ["3c97a046bf2d616c31e0bdc2ed4ea6b9860c67954ed78493b7f05228b9d15f45"]
+  },
+  "335": {
+    "ebpf-lsm/access.3/hook/off/19": ["0d694ff92128a0526d8a988a87f8e72d0ac9c4bc0b2fea704c7e5d310d6d9977"]
+  },
+  "330": {
+    "ebpf-lsm/access.3.last/hook/off/19": ["152c39ff40be6da9e5636cca1c34c4fe860b536ec1bf572c4c9e1a2105dc7cb8"]
+  },
+  "334": {
+    "fanotify-perm/names/hook/off/19": ["ebf66c64ea828ad5bb2c0c1741d55fcb8cd6ab297cfc3f9dc3998bfc19de87a4"],
+    "fanotify-perm/names.3/hook/off/19": ["332dd3143fc568bf37c611830e7e8df0f4e1663fc82d5d55b74faccf0ca514e6"],
+    "fanotify-perm/uncaptured-step/preload/off/19": ["760ddde0b2909a2b1de02d17d3826eb3de089694a533853b0c24c663ee7f662a"],
+    "fanotify-perm/uncaptured-step.3/preload/off/19": ["760ddde0b2909a2b1de02d17d3826eb3de089694a533853b0c24c663ee7f662a"],
+    "fanotify-perm/uncaptured-step.3.last/preload/off/19": ["df3b2155951e29b15166eb893b4e3ac6a2e29691eea56ad345391253d07bbb8a"]
   }
 }
