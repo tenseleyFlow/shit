@@ -31,18 +31,18 @@ pub(crate) fn fold_identical_births(events: &mut Vec<&CaptureEvent>) {
     });
 }
 
-pub(crate) fn removed_transfer_destination(
+pub(crate) fn proves_removed_transfer_parent(
     earlier: &[CaptureEvent],
     removal: &CaptureEvent,
     probe: &dyn crate::StateProbe,
-) -> Option<PathBuf> {
+) -> bool {
     let CaptureEventKind::TreeOp(TreeOp::Unlink {
         path,
         kind: FileKind::Directory,
         ..
     }) = &removal.kind
     else {
-        return None;
+        return false;
     };
     if removal.partial
         || !earlier.iter().any(|row| {
@@ -50,7 +50,7 @@ pub(crate) fn removed_transfer_destination(
                 if from.parent() == Some(path))
         })
     {
-        return None;
+        return false;
     }
     let mut combined = earlier.to_vec();
     combined.push(removal.clone());
@@ -60,7 +60,7 @@ pub(crate) fn removed_transfer_destination(
     events.sort_by_key(|row| std::cmp::Reverse((row.ts, row.id)));
     LiveBirths::resolve(&events, probe)
         .removed_parents
-        .remove(&removal.id)
+        .contains(&removal.id)
 }
 
 pub(crate) struct DisplacedRestore {
@@ -444,7 +444,7 @@ pub(crate) struct LiveBirths {
     pub creates: HashMap<EventId, InodeRef>,
     pub consumed: HashSet<EventId>,
     pub transfers: Vec<LiveTransfer>,
-    removed_parents: HashMap<EventId, PathBuf>,
+    removed_parents: HashSet<EventId>,
     pub replaced_births: Vec<(EventId, InodeRef, InodeRef)>,
     pub refused: HashMap<EventId, String>,
 }
@@ -707,26 +707,30 @@ impl LiveBirths {
                 }
                 let source_guard =
                     if let Some(gone) = removed_source_parent(src, obs, event, &births, &rows)? {
-                        if rows.keys().any(|&path| {
+                        let other_children = rows.keys().any(|&path| {
                             path != gone.path && path != from && path.starts_with(gone.path)
-                        }) {
-                            return None;
+                        });
+                        if !other_children {
+                            proved_removed_parent = true;
+                            out.removed_parents.insert(gone.removal.id);
+                            out.consumed.extend(gone.creates);
+                            out.consumed.insert(gone.removal.id);
                         }
-                        proved_removed_parent = true;
-                        out.removed_parents.insert(gone.removal.id, to.clone());
-                        out.consumed.extend(gone.creates);
-                        out.consumed.insert(gone.removal.id);
-                        // Across commands, selecting the rmdir alone can still
-                        // recreate its slot. A full transfer never writes there,
-                        // but refuse a split undo over a new occupant or a missing
-                        // grandparent rather than acting on that changed name.
-                        (gone.removal.command != event.command).then(|| EntryGuard {
+                        // Staging other child inverses needs the original empty
+                        // slot. For a split transfer, protect the later occupant
+                        // and require the current grandparent to exist.
+                        let split = gone.removal.command != event.command;
+                        (other_children || split).then(|| EntryGuard {
                             path: gone.path.to_owned(),
-                            parent: probe
-                                .checked_parent_identity(gone.path)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(gone.parent),
+                            parent: if split {
+                                probe
+                                    .checked_parent_identity(gone.path)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(gone.parent)
+                            } else {
+                                gone.parent
+                            },
                             expected: EntryBinding::Absent,
                         })
                     } else {

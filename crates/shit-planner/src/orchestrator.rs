@@ -108,7 +108,6 @@ pub struct UndoOptions {
 fn pair_temporary_parent_removals(
     commands: &mut [(CommandRecord, Vec<CaptureEvent>)],
     probe: &dyn StateProbe,
-    paths: Option<&globset::GlobSet>,
 ) {
     use crate::events::{CaptureEventKind, TreeOp};
     use std::path::Path;
@@ -158,16 +157,12 @@ fn pair_temporary_parent_removals(
                 {
                     break;
                 }
-                if let Some(dest) =
-                    crate::birth::removed_transfer_destination(prior, removal, probe)
-                {
-                    // Plan the temporary lifetime with the transfer. Keep
-                    // the isolated rmdir inverse if the filter selects only
-                    // the directory and the destination inverse is excluded.
+                if crate::birth::proves_removed_transfer_parent(prior, removal, probe) {
+                    // Both directory receipts are in this undo range. They
+                    // cancel at the same path even when a filter excludes
+                    // restoring the transfer's destination.
                     prior.push(removal.clone());
-                    if paths.is_none_or(|paths| paths.is_match(&dest)) {
-                        paired.push(removal.id);
-                    }
+                    paired.push(removal.id);
                     break;
                 }
                 if prior.iter().any(|row| touches(row, dir)) {
@@ -194,7 +189,7 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     let mut state = ProjectedState::new(probe).with_blobs(Some(blobs));
     let mut prepared = Vec::new();
     let mut commands: Vec<_> = commands.into_iter().collect();
-    pair_temporary_parent_removals(&mut commands, &state, options.paths_filter.as_ref());
+    pair_temporary_parent_removals(&mut commands, &state);
     for (command, events) in commands {
         let executor = executor_for(&command);
         let plan = crate::plan::plan_for_paths(

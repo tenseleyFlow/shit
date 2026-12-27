@@ -586,11 +586,6 @@ fn check_birth_requests_with_options(
                                 .detail
                                 .as_deref()
                                 .is_some_and(|detail| detail.starts_with("filtered out:")))
-                    }) && records.iter().any(|record| {
-                        matches!(
-                            record.outcome_kind,
-                            OutcomeKind::Applied | OutcomeKind::WouldApply
-                        )
                     })
                 } else {
                     reports.iter().all(crate::ExecutionReport::fully_applied)
@@ -766,10 +761,11 @@ fn split_rmdir_requires_the_transfer_that_used_the_directory() {
     sim.recorded_move("tmp/x", "second", RenameImage::Shim);
     sim.rm_rf("tmp");
     let (removal, preceding) = sim.events.split_last().unwrap();
-    assert!(
-        crate::birth::removed_transfer_destination(preceding, removal, &LiveStateProbe::new())
-            .is_none()
-    );
+    assert!(!crate::birth::proves_removed_transfer_parent(
+        preceding,
+        removal,
+        &LiveStateProbe::new(),
+    ));
 }
 
 #[test]
@@ -833,9 +829,7 @@ fn temporary_transfer_undo_preserves_drift_and_path_selections() {
             _ => None,
         };
         let mut expected = sim.snapshot();
-        if case == "filter-tmp" {
-            expected.insert(PathBuf::from("g/tmp"), Entry::Dir { perm: 0o755 });
-        } else {
+        if case != "filter-tmp" {
             expected.insert(PathBuf::from("dest"), before[Path::new("dest")].clone());
         }
         for name in ["extra", "middle", "first"] {
