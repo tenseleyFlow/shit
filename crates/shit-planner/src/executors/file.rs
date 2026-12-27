@@ -714,11 +714,29 @@ fn restore_mtime_only(path: &Path, target: &crate::metadata::FileMetadata) -> Re
 /// check where the prior inverses would leave each of its current children.
 fn verify_directory_removal(path: &Path, preceding: &[&InverseOp]) -> Result<(), String> {
     let current_meta = fs::symlink_metadata(path);
-    if current_meta.as_ref().is_ok_and(|meta| !meta.is_dir()) {
+    if current_meta.as_ref().is_ok_and(|meta| !meta.is_dir()) && preceding.is_empty() {
         return Ok(());
     }
     let mut current = path.to_path_buf();
-    for op in preceding.iter().rev() {
+    for (i, op) in preceding.iter().enumerate().rev() {
+        // A prior inverse can also put a child in the directory before
+        // the removal, even when the directory is empty at preflight.
+        let incoming = match op {
+            InverseOp::Rename { to, .. } => Some(to),
+            InverseOp::RestoreContent { path, .. }
+            | InverseOp::CreateSymlink { path, .. }
+            | InverseOp::RecreatePath { path, .. }
+            | InverseOp::EnsureDir { path, .. } => Some(path),
+            InverseOp::CreateHardlink { target, .. } => Some(target),
+            _ => None,
+        };
+        if let Some(entry) = incoming
+            && *entry != current
+            && entry.starts_with(&current)
+            && entry_remains_under(entry.clone(), path, &preceding[i + 1..])
+        {
+            return Err(unplanned_directory_entry(path, entry));
+        }
         match op {
             InverseOp::Rename { from, to } if current.starts_with(to) => {
                 current = from.join(current.strip_prefix(to).unwrap());
@@ -760,14 +778,18 @@ fn verify_directory_removal(path: &Path, preceding: &[&InverseOp]) -> Result<(),
     for entry in fs::read_dir(&current).map_err(read_error)? {
         let entry = entry.map_err(read_error)?.path();
         if entry_remains_under(entry.clone(), path, preceding) {
-            return Err(format!(
-                "{}: no planned removal or move out for {}",
-                path.display(),
-                entry.display(),
-            ));
+            return Err(unplanned_directory_entry(path, &entry));
         }
     }
     Ok(())
+}
+
+fn unplanned_directory_entry(dir: &Path, entry: &Path) -> String {
+    format!(
+        "{}: no planned removal or move out for {}",
+        dir.display(),
+        entry.display(),
+    )
 }
 
 fn entry_remains_under(mut entry: PathBuf, dir: &Path, preceding: &[&InverseOp]) -> bool {

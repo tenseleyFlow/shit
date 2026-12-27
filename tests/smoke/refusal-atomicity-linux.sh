@@ -37,14 +37,28 @@ SESSION="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 "${SHIT_BIN}" hook-send session-open --session "${SESSION}" --pid "$$" \
     --shell bash --tty /dev/null --sock "${SHIT_HOOK_SOCK}"
 
+wait_for_command() {
+    local predicate="$1" i count
+    for i in $(seq 1 100); do
+        count="$(smoke_journal_query "SELECT COUNT(*) FROM commands WHERE ${predicate};" || true)"
+        if [ "${count}" = 1 ]; then
+            return
+        fi
+        sleep 0.1
+    done
+    smoke_fail "no command row matching ${predicate}"
+}
+
 pre_exec() {
     "${SHIT_BIN}" hook-send pre-exec --session "${SESSION}" --seq "$1" --pid "$$" \
         --shell bash --cwd "${WORK}" --cmdline "$2" --sock "${SHIT_HOOK_SOCK}"
+    wait_for_command "seq = $1"
 }
 
 post_exec() {
     "${SHIT_BIN}" hook-send post-exec --session "${SESSION}" --seq "$1" \
         --exit-code 0 --sock "${SHIT_HOOK_SOCK}"
+    wait_for_command "seq = $1 AND ended_wall_nanos IS NOT NULL"
 }
 
 assert_refused() {
@@ -63,7 +77,7 @@ assert_refused() {
 }
 
 pre_exec 1 'append to old and create new'
-LD_PRELOAD="${SHIM_LIB}" python3 - <<'PY'
+_SHIT_SESSION="${SESSION}" _SHIT_SEQ=1 LD_PRELOAD="${SHIM_LIB}" python3 - <<'PY'
 with open('old', 'ab') as f:
     f.write(b'new suffix\n')
 with open('new', 'xb') as f:
@@ -77,7 +91,8 @@ assert_refused 1 true --dry-run
 assert_refused 1 false
 
 pre_exec 2 'create newer'
-LD_PRELOAD="${SHIM_LIB}" python3 -c "open('newer', 'xb').write(b'newer file\n')"
+_SHIT_SESSION="${SESSION}" _SHIT_SEQ=2 LD_PRELOAD="${SHIM_LIB}" \
+    python3 -c "open('newer', 'xb').write(b'newer file\n')"
 smoke_wait_for_event "discriminant = 'TreeOpCreate' AND path = '${WORK}/newer'" 1 10
 post_exec 2
 cp -p "${WORK}/newer" "${EXPECTED}/"

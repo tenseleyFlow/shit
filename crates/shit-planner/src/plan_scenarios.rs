@@ -819,6 +819,23 @@ fn recreated_directory_is_preserved_when_child_removal_is_unplanned() {
 }
 
 #[test]
+fn directory_removal_refuses_before_a_prior_inverse_moves_an_entry_inside() {
+    let mut sim = Sim::new();
+    sim.seed_file("old", b"precious", 0o600);
+    sim.mkdir("born");
+    std::fs::rename(sim.p("old"), sim.p("born/moved")).unwrap();
+    sim.mv("born/moved", "out");
+    let post = sim.snapshot();
+    let log = sim.undo();
+    assert_eq!(sim.snapshot(), post, "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains("refused (directory-not-empty)")),
+        "{log:?}"
+    );
+}
+
+#[test]
 fn moved_file_with_captured_bytes_is_restored_even_if_it_was_scratch() {
     // `echo x > tmp; mv tmp x; rm x`, the create not journaled. Nothing
     // can tell this from `mv a b; rm b`, so the bytes go back. A stray
