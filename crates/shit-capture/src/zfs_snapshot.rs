@@ -10,21 +10,20 @@
 //! from it instead. Everywhere else capture keeps the read-time path.
 //!
 //! Snapshots are named `shitd-<owner>-<session>-<seq>`. `owner` is a
-//! random id kept in the daemon's state dir, so a daemon only ever
-//! destroys its own snapshots. The daemon keeps a snapshot while its
+//! random id kept in the daemon's state dir. The daemon records the
+//! dataset and GUID it created before using or releasing a snapshot.
+//! The daemon keeps a snapshot while its
 //! command is in the journal, and declines new snapshots at the cap.
 //! At start and after every prune it destroys unused snapshots
 //! ([`SnapshotManager::reconcile`]).
-//! A crash between taking a snapshot and journaling anything leaves a
-//! snapshot whose command is not in the journal, which the next start
-//! destroys.
+//! Reconciliation leaves snapshots with missing identity records alone.
 //!
 //! The `zfs(8)` calls go through [`ZfsOps`] so the policy is tested on
 //! every platform. [`SystemZfs`] shells out to `/sbin/zfs`; where that
 //! does not exist every call fails and capture stays read-time.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -59,6 +58,12 @@ pub struct SnapshotId {
     pub name: String,
 }
 
+impl std::fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.dataset, self.name)
+    }
+}
+
 /// The `zfs(8)` operations the manager needs.
 pub trait ZfsOps {
     /// The mounted dataset that holds `path`, or `None` when `path` is
@@ -68,9 +73,9 @@ pub trait ZfsOps {
     fn mountpoint(&self, dataset: &str) -> Result<Option<PathBuf>, String>;
     fn snapshot(&self, id: &SnapshotId) -> Result<(), String>;
     fn destroy(&self, id: &SnapshotId) -> Result<(), String>;
-    /// Every snapshot whose name starts with [`SNAPSHOT_PREFIX`], oldest
-    /// first.
-    fn list(&self) -> Result<Vec<SnapshotId>, String>;
+    fn guid(&self, id: &SnapshotId) -> Result<u64, String>;
+    /// Every named snapshot and its ZFS GUID.
+    fn list(&self) -> Result<Vec<(SnapshotId, u64)>, String>;
 }
 
 /// `zfs(8)` at its base-system path; absent off the BSDs.
@@ -141,33 +146,54 @@ impl ZfsOps for SystemZfs {
     }
 
     fn snapshot(&self, id: &SnapshotId) -> Result<(), String> {
-        let full = format!("{}@{}", id.dataset, id.name);
+        let full = id.to_string();
         zfs(&["snapshot".as_ref(), full.as_ref()]).map(|_| ())
     }
 
     fn destroy(&self, id: &SnapshotId) -> Result<(), String> {
-        let full = format!("{}@{}", id.dataset, id.name);
+        let full = id.to_string();
         zfs(&["destroy".as_ref(), full.as_ref()]).map(|_| ())
     }
 
-    fn list(&self) -> Result<Vec<SnapshotId>, String> {
+    fn guid(&self, id: &SnapshotId) -> Result<u64, String> {
+        let full = id.to_string();
+        let out = zfs(&[
+            "get".as_ref(),
+            "-Hp".as_ref(),
+            "-o".as_ref(),
+            "value".as_ref(),
+            "guid".as_ref(),
+            full.as_ref(),
+        ])?;
+        out.trim()
+            .parse()
+            .map_err(|e| format!("invalid ZFS GUID for {id}: {e}"))
+    }
+
+    fn list(&self) -> Result<Vec<(SnapshotId, u64)>, String> {
         let out = zfs(&[
             "list".as_ref(),
-            "-H".as_ref(),
+            "-Hp".as_ref(),
             "-t".as_ref(),
             "snapshot".as_ref(),
             "-o".as_ref(),
-            "name".as_ref(),
-            "-s".as_ref(),
-            "createtxg".as_ref(),
+            "name,guid".as_ref(),
         ])?;
         Ok(out
             .lines()
-            .filter_map(|l| l.trim().split_once('@'))
-            .filter(|(_, name)| name.starts_with(SNAPSHOT_PREFIX))
-            .map(|(dataset, name)| SnapshotId {
-                dataset: dataset.to_string(),
-                name: name.to_string(),
+            .filter_map(|line| {
+                let (full, guid) = line.split_once('\t')?;
+                let (dataset, name) = full.split_once('@')?;
+                if !name.starts_with(SNAPSHOT_PREFIX) {
+                    return None;
+                }
+                Some((
+                    SnapshotId {
+                        dataset: dataset.into(),
+                        name: name.into(),
+                    },
+                    guid.parse().ok()?,
+                ))
             })
             .collect())
     }
@@ -262,6 +288,7 @@ pub enum PreImageSource {
 pub struct SnapshotManager<Z: ZfsOps = SystemZfs> {
     zfs: Z,
     owner: String,
+    identities: PathBuf,
     cap: usize,
     /// Datasets the last snapshot attempt failed on, with the reason.
     denied: Mutex<HashMap<String, (Instant, String)>>,
@@ -271,10 +298,11 @@ pub struct SnapshotManager<Z: ZfsOps = SystemZfs> {
 }
 
 impl<Z: ZfsOps> SnapshotManager<Z> {
-    pub fn new(zfs: Z, owner: String, cap: usize) -> Self {
+    pub fn new(zfs: Z, owner: String, cap: usize, state_dir: &Path) -> Self {
         Self {
             zfs,
             owner,
+            identities: state_dir.join("zfs-snapshot-identities"),
             cap: cap.max(1),
             denied: Mutex::new(HashMap::new()),
             active: Mutex::new(HashSet::new()),
@@ -282,8 +310,27 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         }
     }
 
-    pub fn owner(&self) -> &str {
-        &self.owner
+    fn persist_identity(&self, id: &SnapshotId, guid: u64) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.identities)?;
+        let mut record = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.identities.join(&id.name))?;
+        writeln!(record, "{}\t{guid}", id.dataset)?;
+        record.sync_all()?;
+        std::fs::File::open(&self.identities)?.sync_all()
+    }
+
+    fn identity(&self, name: String) -> Option<(SnapshotId, u64)> {
+        let record = std::fs::read_to_string(self.identities.join(&name)).ok()?;
+        let (dataset, guid) = record.strip_suffix('\n')?.split_once('\t')?;
+        Some((
+            SnapshotId {
+                dataset: dataset.into(),
+                name,
+            },
+            guid.parse().ok()?,
+        ))
     }
 
     /// Snapshot the dataset holding `cwd` for `command`, before it runs.
@@ -329,6 +376,11 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             name: snapshot_name(&self.owner, command),
         };
         let mut active = self.active.lock().unwrap();
+        if self.identities.join(&id.name).exists() {
+            return PreImageSource::ReadTime(format!(
+                "zfs snapshot identity already recorded for {id}"
+            ));
+        }
         match self.ours() {
             Ok(ours) if ours.len() < self.cap => {}
             Ok(_) => {
@@ -341,6 +393,19 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         }
         if let Err(e) = self.zfs.snapshot(&id) {
             let why = format!("cannot snapshot {}: {e}", dataset.name);
+            self.denied
+                .lock()
+                .unwrap()
+                .insert(dataset.name, (Instant::now(), why.clone()));
+            return PreImageSource::ReadTime(why);
+        }
+        let registered = self
+            .zfs
+            .guid(&id)
+            .and_then(|guid| self.persist_identity(&id, guid).map_err(|e| e.to_string()));
+        if let Err(e) = registered {
+            let why = format!("cannot record created zfs snapshot {id}: {e}");
+            tracing::warn!(%why);
             self.denied
                 .lock()
                 .unwrap()
@@ -364,13 +429,15 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
     }
 
     /// The snapshot taken for `command`, if it is still live. After a
-    /// restart the daemon finds it by name.
+    /// restart the daemon resolves its persisted identity.
     pub fn snapshot_for(&self, command: CommandId) -> Option<Taken> {
+        let (id, guid) = self.identity(snapshot_name(&self.owner, command))?;
+        if self.zfs.guid(&id).ok()? != guid {
+            return None;
+        }
         if let Some(t) = self.taken.lock().unwrap().get(&command) {
             return Some(t.clone());
         }
-        let name = snapshot_name(&self.owner, command);
-        let id = self.zfs.list().ok()?.into_iter().find(|s| s.name == name)?;
         let mountpoint = self
             .zfs
             .mountpoint(&id.dataset)
@@ -387,28 +454,35 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
         Some(taken)
     }
 
-    /// This daemon's snapshots, oldest first.
-    fn ours(&self) -> Result<Vec<(SnapshotId, CommandId)>, String> {
+    fn ours(&self) -> Result<Vec<(SnapshotId, u64, CommandId)>, String> {
         Ok(self
             .zfs
             .list()?
             .into_iter()
-            .filter_map(|id| {
+            .filter_map(|(id, guid)| {
                 let (owner, command) = parse_snapshot_name(&id.name)?;
-                (owner == self.owner).then_some((id, command))
+                let (registered, recorded_guid) = self.identity(id.name.clone())?;
+                (owner == self.owner && id == registered && guid == recorded_guid)
+                    .then_some((id, guid, command))
             })
             .collect())
     }
 
-    fn release(&self, id: &SnapshotId, command: CommandId) -> bool {
+    fn release(&self, id: &SnapshotId, guid: u64, command: CommandId) -> bool {
+        if self.zfs.guid(id).ok() != Some(guid) {
+            return false;
+        }
         match self.zfs.destroy(id) {
             Ok(()) => {
                 self.taken.lock().unwrap().remove(&command);
-                tracing::info!(snapshot = %format!("{}@{}", id.dataset, id.name), "released zfs snapshot");
+                if let Err(e) = std::fs::remove_file(self.identities.join(&id.name)) {
+                    tracing::warn!(snapshot = %id, err = %e, "could not remove released zfs snapshot identity");
+                }
+                tracing::info!(snapshot = %id, "released zfs snapshot");
                 true
             }
             Err(e) => {
-                tracing::warn!(snapshot = %format!("{}@{}", id.dataset, id.name), err = %e, "zfs snapshot destroy failed");
+                tracing::warn!(snapshot = %id, err = %e, "zfs snapshot destroy failed");
                 false
             }
         }
@@ -416,13 +490,20 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
 
     /// Destroy every snapshot of this daemon whose command `keep` says
     /// is gone and is no longer capturing. Returns how many were destroyed.
-    pub fn reconcile(&self, keep: impl Fn(CommandId) -> bool) -> Result<usize, String> {
+    pub fn reconcile(
+        &self,
+        keep: impl Fn(CommandId) -> Result<bool, String>,
+    ) -> Result<usize, String> {
         let active = self.active.lock().unwrap();
-        let ours = self.ours()?;
-        let gone = ours
+        let mut pruned = Vec::new();
+        for (id, guid, command) in self.ours()? {
+            if !active.contains(&command) && !keep(command)? {
+                pruned.push((id, guid, command));
+            }
+        }
+        let gone = pruned
             .iter()
-            .filter(|(_, command)| !active.contains(command) && !keep(*command))
-            .filter(|(id, command)| self.release(id, *command))
+            .filter(|(id, guid, command)| self.release(id, *guid, *command))
             .count();
         Ok(gone)
     }
@@ -634,7 +715,8 @@ mod tests {
     /// in creation order. `deny` makes `snapshot` fail.
     struct FakeZfs {
         root: PathBuf,
-        snaps: Mutex<Vec<SnapshotId>>,
+        snaps: Mutex<Vec<(SnapshotId, u64)>>,
+        next_guid: std::sync::atomic::AtomicU64,
         deny: bool,
     }
 
@@ -643,6 +725,7 @@ mod tests {
             Self {
                 root: root.to_path_buf(),
                 snaps: Mutex::new(Vec::new()),
+                next_guid: std::sync::atomic::AtomicU64::new(1),
                 deny: false,
             }
         }
@@ -651,7 +734,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|s| s.name.clone())
+                .map(|(id, _)| id.name.clone())
                 .collect()
         }
     }
@@ -670,19 +753,30 @@ mod tests {
             if self.deny {
                 return Err("permission denied".into());
             }
-            self.snaps.lock().unwrap().push(id.clone());
+            let guid = self
+                .next_guid
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.snaps.lock().unwrap().push((id.clone(), guid));
             Ok(())
         }
         fn destroy(&self, id: &SnapshotId) -> Result<(), String> {
             let mut s = self.snaps.lock().unwrap();
             let before = s.len();
-            s.retain(|x| x != id);
+            s.retain(|(x, _)| x != id);
             if s.len() == before {
                 return Err("no such snapshot".into());
             }
             Ok(())
         }
-        fn list(&self) -> Result<Vec<SnapshotId>, String> {
+        fn guid(&self, id: &SnapshotId) -> Result<u64, String> {
+            self.snaps
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|(snap, guid)| (id == snap).then_some(*guid))
+                .ok_or_else(|| "no such snapshot".into())
+        }
+        fn list(&self) -> Result<Vec<(SnapshotId, u64)>, String> {
             Ok(self.snaps.lock().unwrap().clone())
         }
     }
@@ -721,7 +815,7 @@ mod tests {
     #[test]
     fn take_snapshots_a_zfs_cwd_and_maps_paths_into_it() {
         let dir = tempdir();
-        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8);
+        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8, dir.path());
         let PreImageSource::Snapshot(t) = m.take(cmd(1), dir.path()) else {
             panic!("expected a snapshot");
         };
@@ -743,14 +837,14 @@ mod tests {
     #[test]
     fn off_zfs_and_denied_datasets_stay_read_time() {
         let dir = tempdir();
-        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8);
+        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8, dir.path());
         assert!(matches!(
             m.take(cmd(1), Path::new("/not/zfs")),
             PreImageSource::ReadTime(why) if why.contains("not on ZFS")
         ));
         let mut z = FakeZfs::new(dir.path());
         z.deny = true;
-        let m = SnapshotManager::new(z, "0a1b2c3d".into(), 8);
+        let m = SnapshotManager::new(z, "0a1b2c3d".into(), 8, dir.path());
         assert!(matches!(
             m.take(cmd(1), dir.path()),
             PreImageSource::ReadTime(why) if why.contains("permission denied")
@@ -761,7 +855,7 @@ mod tests {
     #[test]
     fn the_cap_preserves_active_and_journaled_snapshots() {
         let dir = tempdir();
-        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 1);
+        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 1, dir.path());
         std::thread::scope(|s| {
             let a = s.spawn(|| m.take(cmd(1), dir.path()));
             let b = s.spawn(|| m.take(cmd(2), dir.path()));
@@ -770,15 +864,15 @@ mod tests {
                 (PreImageSource::ReadTime(_), PreImageSource::Snapshot(_)) => cmd(2),
                 sources => panic!("expected exactly one snapshot: {sources:?}"),
             };
-            assert_eq!(m.reconcile(|_| false), Ok(0));
+            assert_eq!(m.reconcile(|_| Ok(false)), Ok(0));
             m.finish(active);
-            assert_eq!(m.reconcile(|c| c == active), Ok(0));
+            assert_eq!(m.reconcile(|c| Ok(c == active)), Ok(0));
             assert!(matches!(
                 m.take(cmd(3), dir.path()),
                 PreImageSource::ReadTime(_)
             ));
             assert_eq!(m.zfs.names(), vec![snapshot_name("0a1b2c3d", active)]);
-            assert_eq!(m.reconcile(|_| false), Ok(1));
+            assert_eq!(m.reconcile(|_| Ok(false)), Ok(1));
             assert!(matches!(
                 m.take(cmd(4), dir.path()),
                 PreImageSource::Snapshot(_)
@@ -798,20 +892,63 @@ mod tests {
             dataset: "pool/w".into(),
             name: "shitd-doctor-1".into(),
         };
-        z.snaps.lock().unwrap().push(other.clone());
-        z.snaps.lock().unwrap().push(foreign.clone());
-        let m = SnapshotManager::new(z, "0a1b2c3d".into(), 8);
+        z.snapshot(&other).unwrap();
+        z.snapshot(&foreign).unwrap();
+        let m = SnapshotManager::new(z, "0a1b2c3d".into(), 8, dir.path());
         for seq in 1..=3 {
             m.take(cmd(seq), dir.path());
             m.finish(cmd(seq));
         }
         // A crash after the snapshot of seq 3, before it was journaled,
         // and a prune of seq 1: only seq 2 is in the journal.
-        assert_eq!(m.reconcile(|c| c == cmd(2)), Ok(2));
+        assert_eq!(m.reconcile(|c| Ok(c == cmd(2))), Ok(2));
         assert_eq!(
             m.zfs.names(),
             vec![other.name, foreign.name, snapshot_name("0a1b2c3d", cmd(2))]
         );
+    }
+
+    #[test]
+    fn restart_requires_the_recorded_dataset_and_snapshot_guid() {
+        let dir = tempdir();
+        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8, dir.path());
+        let PreImageSource::Snapshot(taken) = m.take(cmd(1), dir.path()) else {
+            panic!("expected a snapshot");
+        };
+        let foreign = SnapshotId {
+            dataset: "pool/unrelated".into(),
+            name: taken.id.name.clone(),
+        };
+        m.zfs.snapshot(&foreign).unwrap();
+        let restarted = SnapshotManager::new(m.zfs, "0a1b2c3d".into(), 8, dir.path());
+        assert_eq!(restarted.snapshot_for(cmd(1)), Some(taken.clone()));
+        restarted.zfs.destroy(&taken.id).unwrap();
+        restarted.zfs.snapshot(&taken.id).unwrap();
+        assert!(restarted.snapshot_for(cmd(1)).is_none());
+        assert_eq!(restarted.reconcile(|_| Ok(false)), Ok(0));
+        assert_eq!(restarted.zfs.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reconcile_keeps_snapshots_when_journal_lookup_fails() {
+        let dir = tempdir();
+        let m = SnapshotManager::new(FakeZfs::new(dir.path()), "0a1b2c3d".into(), 8, dir.path());
+        for seq in 1..=2 {
+            assert!(matches!(
+                m.take(cmd(seq), dir.path()),
+                PreImageSource::Snapshot(_)
+            ));
+            m.finish(cmd(seq));
+        }
+        assert_eq!(
+            m.reconcile(|id| if id == cmd(1) {
+                Ok(false)
+            } else {
+                Err("database read failed".into())
+            }),
+            Err("database read failed".into())
+        );
+        assert_eq!(m.zfs.list().unwrap().len(), 2);
     }
 
     #[test]

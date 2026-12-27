@@ -282,12 +282,17 @@ smoke_stop_shitd() {
 # until the command is pruned, so a stopped daemon leaves them; the
 # smoke's state dir (and so their owner) goes away with the smoke.
 smoke_zfs_snapshots() {
-    local owner_file="${XDG_STATE_HOME}/shit/zfs-snapshot-owner" owner
-    [ -x /sbin/zfs ] && [ -f "${owner_file}" ] || return 0
-    owner="$(tr -d '[:space:]' < "${owner_file}")"
-    [ -n "${owner}" ] || return 0
-    /sbin/zfs list -H -t snapshot -o name 2>/dev/null \
-        | grep -F "@shitd-${owner}-" || true
+    local identities="${XDG_STATE_HOME}/shit/zfs-snapshot-identities"
+    local record dataset guid snap
+    [ -x /sbin/zfs ] && [ -d "${identities}" ] || return 0
+    for record in "${identities}"/shitd-*; do
+        [ -f "${record}" ] || continue
+        IFS=$'\t' read -r dataset guid < "${record}" || continue
+        snap="${dataset}@${record##*/}"
+        if [ -n "${guid}" ] && [ "$(/sbin/zfs get -Hp -o value guid "${snap}" 2>/dev/null)" = "${guid}" ]; then
+            printf '%s\n' "${snap}"
+        fi
+    done
 }
 
 smoke_release_zfs_snapshots() {

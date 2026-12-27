@@ -21,9 +21,8 @@
 #   2. `dd conv=notrunc` over a 1.1 GiB sparse file and a rewrite of a
 #      small file: both pre-images are journaled from the snapshot; the
 #      small one is copied into the blob store, the large one is not.
-#   3. The daemon restarts. At start it destroys an orphan snapshot of
-#      its own (a command it never journaled, as after a crash) and
-#      keeps the command's.
+#   3. The daemon restarts and keeps its journaled snapshot and a
+#      snapshot it never created.
 #   4. Undo restores both files, the large one streamed from the
 #      snapshot.
 #   5. Contrast: with SHIT_ZFS_SNAPSHOTS=0 the same command leaves the
@@ -129,13 +128,22 @@ daemon_log | grep -q '"pre-image from zfs snapshot".*big.img.*"copied":false' \
 daemon_log | grep -q '"pre-image from zfs snapshot".*small.conf.*"copied":true' \
     || smoke_fail "small.conf pre-image not journaled from the snapshot (copied)"
 
-# 3. restart; an orphan of ours (never journaled) goes, the command's stays.
-ORPHAN="${DATASET}@shitd-${OWNER}-0000000000000000000000000000beef-1"
-/sbin/zfs snapshot "${ORPHAN}" || smoke_fail "could not make the orphan snapshot"
+# 3. restart; a matching owner prefix conveys no ownership.
+FOREIGN="${DATASET}@shitd-${OWNER}-0000000000000000000000000000beef-1"
+cleanup_foreign_snapshot() {
+    local rc=$?
+    [ -z "${FOREIGN}" ] || /sbin/zfs destroy "${FOREIGN}" 2>/dev/null || true
+    smoke_cleanup "${rc}"
+}
+/sbin/zfs snapshot "${FOREIGN}" || smoke_fail "could not make the foreign snapshot"
+trap cleanup_foreign_snapshot EXIT
 smoke_stop_shitd || smoke_fail "daemon did not stop"
 smoke_start_shitd
-/sbin/zfs list -H -t snapshot "${ORPHAN}" >/dev/null 2>&1 \
-    && smoke_fail "orphan snapshot ${ORPHAN} survived daemon start"
+/sbin/zfs list -H -t snapshot "${FOREIGN}" >/dev/null 2>&1 \
+    || smoke_fail "daemon destroyed foreign snapshot ${FOREIGN}"
+/sbin/zfs destroy "${FOREIGN}" || smoke_fail "could not destroy smoke fixture ${FOREIGN}"
+FOREIGN=""
+trap smoke_cleanup EXIT
 /sbin/zfs list -H -t snapshot "${SNAP}" >/dev/null 2>&1 \
     || smoke_fail "daemon start released ${SNAP}, whose command is journaled"
 

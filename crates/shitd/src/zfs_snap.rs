@@ -71,7 +71,7 @@ pub fn init(state_dir: &Path, index: &Index, blobs: &BlobStore) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_SNAPSHOT_CAP);
-    let m = MANAGER.get_or_init(|| SnapshotManager::new(SystemZfs, owner, cap));
+    let m = MANAGER.get_or_init(|| SnapshotManager::new(SystemZfs, owner, cap, state_dir));
     reconcile_with(m, index);
 }
 
@@ -80,8 +80,7 @@ fn manager() -> Option<&'static SnapshotManager> {
 }
 
 fn reconcile_with<Z: shit_capture::zfs_snapshot::ZfsOps>(m: &SnapshotManager<Z>, index: &Index) {
-    use shit_planner::PlannerStore;
-    match m.reconcile(|c| index.command_by_id(c).is_some()) {
+    match m.reconcile(|c| index.command_exists(c).map_err(|e| e.to_string())) {
         Ok(0) => {}
         Ok(n) => tracing::info!(
             released = n,
