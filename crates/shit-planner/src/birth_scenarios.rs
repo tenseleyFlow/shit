@@ -651,6 +651,9 @@ fn kqueue_transfer_fixture(
         match &mut event.kind {
             CaptureEventKind::EntryEvidence(Fact::Birth { obs } | Fact::Transfer { obs }) => {
                 obs.clock = Clock::HostMonotonic;
+                if obs.op == Operation::Create {
+                    obs.flags = 0x0200 | 0x0800;
+                }
             }
             CaptureEventKind::FilePreImageObservation { observed, .. } => {
                 observed.clock = Clock::HostMonotonic;
@@ -663,8 +666,62 @@ fn kqueue_transfer_fixture(
 
 #[test]
 fn kqueue_transfer_restores_the_verified_pre_command_destination() {
-    let (sim, before) = kqueue_transfer_fixture(false, false, false);
-    check_birth_request(&sim, None, &before, true);
+    for source_create_present in [true, false] {
+        let (mut sim, before) = kqueue_transfer_fixture(false, false, false);
+        if !source_create_present {
+            let original: Vec<_> = sim.plan_nodes().into_iter().map(|node| node.op).collect();
+            let source = sim.p("new");
+            sim.events.retain(|row| !matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Create { path, .. }) if *path == source));
+            assert_eq!(
+                sim.plan_nodes()
+                    .into_iter()
+                    .map(|node| node.op)
+                    .collect::<Vec<_>>(),
+                original
+            );
+        }
+        check_birth_request(&sim, None, &before, true);
+    }
+}
+
+#[test]
+fn kqueue_transfer_without_source_create_still_requires_an_exclusive_birth() {
+    let (mut sim, before) = kqueue_transfer_fixture(false, false, false);
+    let source = sim.p("new");
+    sim.events.retain_mut(|row| match &mut row.kind {
+        CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => {
+            obs.flags &= !0x0800;
+            true
+        }
+        CaptureEventKind::TreeOp(TreeOp::Create { path, .. }) => *path != source,
+        _ => true,
+    });
+    check_birth_request(&sim, None, &before, false);
+}
+
+#[test]
+fn kqueue_transfer_refuses_a_conflicting_create_or_a_reoccupied_source() {
+    for conflict in ["new", "destination"] {
+        let (mut sim, before) = kqueue_transfer_fixture(false, false, false);
+        let path = sim.p(conflict);
+        for event in &mut sim.events {
+            if let CaptureEventKind::TreeOp(TreeOp::Create {
+                path: created,
+                inode,
+                ..
+            }) = &mut event.kind
+                && *created == path
+            {
+                inode.inode += 1;
+            }
+        }
+        check_birth_request(&sim, None, &before, false);
+    }
+    let (mut sim, before) = kqueue_transfer_fixture(false, false, false);
+    let source = sim.p("new");
+    sim.events.retain(|row| !matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Create { path, .. }) if *path == source));
+    std::fs::write(source, b"another occupant").unwrap();
+    check_birth_request(&sim, None, &before, false);
 }
 
 #[test]

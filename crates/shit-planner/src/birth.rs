@@ -639,11 +639,28 @@ impl LiveBirths {
             }
         }
         ambiguous.extend(repeated_directories.iter().copied());
+        let mut exclusive_births_without_create = BirthIndex::new();
         for (&object, evidence) in &births {
             for &(obs, to) in evidence {
                 if !recreated.contains_key(to.path.0.as_path())
                     && creation_rows(&rows, &to.path.0, object, obs.op, obs.tier).is_none()
                 {
+                    let path = to.path.0.as_path();
+                    if !ambiguous.contains(path)
+                        && freebsd_exclusive_birth(obs)
+                        && rows.get(path).is_none_or(|entries| {
+                            !entries.iter().any(|row| {
+                                matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Create { .. }))
+                            })
+                        })
+                    {
+                        // Keep this only for the kqueue transfer join. R11c
+                        // can make a proven birth stand on its own generally.
+                        exclusive_births_without_create
+                            .entry(object)
+                            .or_default()
+                            .push((obs, to));
+                    }
                     ambiguous.insert(&to.path.0);
                 }
             }
@@ -784,7 +801,18 @@ impl LiveBirths {
                         if (inode.inode == 0 || inode == object || object.inode == 0)
                             && (path == from || same_parent(path, from, probe)))
                 }));
-            if !has_local_create && !births.contains_key(object) {
+            let without_create =
+                exclusive_births_without_create
+                    .get(object)
+                    .and_then(|candidates| {
+                        unique(
+                            candidates
+                                .iter()
+                                .copied()
+                                .filter(|(_, endpoint)| endpoint.path.0 == *from),
+                        )
+                    });
+            if !has_local_create && !births.contains_key(object) && without_create.is_none() {
                 // The shim journals its rename before the syscall. A kernel
                 // unlink of the displaced destination can follow that row,
                 // while still belonging to the destination's old inode. The
@@ -884,7 +912,12 @@ impl LiveBirths {
                         expected: EntryBinding::Absent,
                     })
                 };
-                let (birth, born) = birth_at_slot(births.get(object)?, src)?;
+                let recorded_create = births
+                    .get(object)
+                    .and_then(|candidates| birth_at_slot(candidates, src));
+                let (birth, born) = recorded_create.or_else(|| {
+                    without_create.filter(|(_, endpoint)| slot(endpoint) == slot(src))
+                })?;
                 if !ordered_before(birth, obs)
                     || closed.iter().any(|dir| !ordered_before(dir.birth, birth))
                     || present(src.before) != present(born.after)
@@ -909,7 +942,8 @@ impl LiveBirths {
                     // R11c can replace this FreeBSD-specific join. The shim
                     // proves both the birth and the transfer. Kqueue rows are
                     // supplemental only while those two slots still agree.
-                    if src.before != born.after
+                    if !freebsd_exclusive_birth(birth)
+                        || src.before != born.after
                         || birth_paths[from.as_path()].len() != 1
                         || birth_paths.contains_key(to.as_path())
                         || departures.get(&slot(src))?.len() != 1
@@ -918,6 +952,15 @@ impl LiveBirths {
                         || probe.checked_parent_identity(from).ok()?? != inode(src.parent?)
                         || probe.checked_captured_inode(to).ok()?? != *object
                         || probe.checked_parent_identity(to).ok()?? != to_parent
+                        || !unique(destination_rows.iter().filter(|row| {
+                            matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Create { .. }))
+                        }))
+                        .is_some_and(|row| {
+                            !row.partial
+                                && matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Create {
+                                inode, kind: FileKind::Regular, ..
+                            }) if inode == *object)
+                        })
                     {
                         return None;
                     }
@@ -931,12 +974,17 @@ impl LiveBirths {
                 } else {
                     None
                 };
-                let mut consumed =
-                    creation_rows(&rows, &born.path.0, *object, Operation::Create, obs.tier)?;
+                let mut consumed = if recorded_create.is_some() {
+                    creation_rows(&rows, &born.path.0, *object, Operation::Create, obs.tier)?
+                } else if kqueue.is_some() {
+                    Vec::new()
+                } else {
+                    return None;
+                };
                 let (aliases, alias_rows) = transfer_aliases(
                     src,
                     born,
-                    consumed[0],
+                    consumed.first().copied().unwrap_or(event.id),
                     event,
                     events,
                     &rows,
@@ -1846,6 +1894,16 @@ fn kqueue_born_auxiliary(row: &CaptureEvent, object: InodeRef, parent: InodeRef)
             CaptureEventKind::MetadataChange { inode, .. } => inode == object,
             _ => false,
         }
+}
+
+fn freebsd_exclusive_birth(obs: &Obs) -> bool {
+    // The shim journal carries native flags. These are FreeBSD's
+    // O_CREAT and O_EXCL, even when its journal is read on another OS.
+    const FREEBSD_EXCLUSIVE_CREATE: u64 = 0x0200 | 0x0800;
+    obs.tier == Tier::Preload
+        && obs.clock == Clock::HostMonotonic
+        && obs.op == Operation::Create
+        && obs.flags & FREEBSD_EXCLUSIVE_CREATE == FREEBSD_EXCLUSIVE_CREATE
 }
 
 fn kqueue_displaced_image(
