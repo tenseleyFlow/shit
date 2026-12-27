@@ -983,22 +983,21 @@ impl Index {
         seq: Option<u64>,
     ) -> Result<Vec<(CommandId, EventId)>, IndexError> {
         let conn = self.conn.lock().unwrap();
+        let (first, last) = seq.map_or((i64::MIN, i64::MAX), |seq| (seq as i64, seq as i64));
         let mut stmt = conn.prepare(
-            "SELECT seq, id FROM events WHERE session = ?1
-             AND (?2 IS NULL OR seq = ?2) AND discriminant = 'FolderCheckpointPending'",
+            "SELECT seq, id FROM events
+             WHERE session = ?1 AND seq BETWEEN ?2 AND ?3
+             AND discriminant = 'FolderCheckpointPending'",
         )?;
-        let rows = stmt.query_map(
-            params![session.as_bytes().as_slice(), seq.map(|seq| seq as i64)],
-            |row| {
-                Ok((
-                    CommandId {
-                        session,
-                        seq: row.get::<_, i64>(0)? as u64,
-                    },
-                    EventId(row.get::<_, i64>(1)? as u64),
-                ))
-            },
-        )?;
+        let rows = stmt.query_map(params![session.as_bytes().as_slice(), first, last], |row| {
+            Ok((
+                CommandId {
+                    session,
+                    seq: row.get::<_, i64>(0)? as u64,
+                },
+                EventId(row.get::<_, i64>(1)? as u64),
+            ))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
