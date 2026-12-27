@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#[path = "../tree_metadata.rs"]
+mod tree_metadata;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, BufReader};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+
+#[derive(Parser)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Snapshot {
+        root: PathBuf,
+    },
+    Diff {
+        before: PathBuf,
+        after: PathBuf,
+    },
+    Classify {
+        before: PathBuf,
+        post: PathBuf,
+        after: PathBuf,
+        #[arg(long)]
+        status: u8,
+        #[arg(long)]
+        undo_log: PathBuf,
+    },
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Kind {
+    File,
+    Directory,
+    Symlink,
+    Fifo,
+    Socket,
+    BlockDevice,
+    CharDevice,
+}
+
+type Bytes = String;
+type Attrs = BTreeMap<Bytes, Bytes>;
+type Tree = BTreeMap<Bytes, Node>;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Node {
+    kind: Kind,
+    content: Option<String>,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    xattrs: Attrs,
+    acl: Attrs,
+    target: Option<Bytes>,
+    links: Vec<Bytes>,
+    mtime: (i64, i64),
+    rdev: Option<u64>,
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> Bytes {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    result
+}
+
+fn snapshot(root: &Path) -> Result<Tree> {
+    ensure!(
+        root.symlink_metadata()?.is_dir(),
+        "root must be a directory"
+    );
+    let mut tree = Tree::new();
+    let mut inodes = BTreeMap::<(u64, u64), Vec<Bytes>>::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let relative = path.strip_prefix(root)?;
+        let name = if relative.as_os_str().is_empty() {
+            hex(b".")
+        } else {
+            hex(relative.as_os_str().as_bytes())
+        };
+        let meta = path.symlink_metadata()?;
+        let kind = meta.file_type();
+        let (kind, content, target, rdev) = if kind.is_file() {
+            let mut hasher = blake3::Hasher::new();
+            let mut file = File::open(&path)?;
+            io::copy(&mut file, &mut hasher)?;
+            (
+                Kind::File,
+                Some(hasher.finalize().to_hex().to_string()),
+                None,
+                None,
+            )
+        } else if kind.is_dir() {
+            for child in path.read_dir()? {
+                pending.push(child?.path());
+            }
+            (Kind::Directory, None, None, None)
+        } else if kind.is_symlink() {
+            let target = fs::read_link(&path)?;
+            (
+                Kind::Symlink,
+                None,
+                Some(hex(target.as_os_str().as_bytes())),
+                None,
+            )
+        } else if kind.is_fifo() {
+            (Kind::Fifo, None, None, None)
+        } else if kind.is_socket() {
+            (Kind::Socket, None, None, None)
+        } else if kind.is_block_device() {
+            (Kind::BlockDevice, None, None, Some(meta.rdev()))
+        } else if kind.is_char_device() {
+            (Kind::CharDevice, None, None, Some(meta.rdev()))
+        } else {
+            anyhow::bail!("unsupported file type at {}", path.display());
+        };
+        if kind != Kind::Directory && meta.nlink() > 1 {
+            inodes
+                .entry((meta.dev(), meta.ino()))
+                .or_default()
+                .push(name.clone());
+        }
+        let (xattrs, acl) = tree_metadata::read(&path, kind == Kind::Directory)
+            .with_context(|| format!("read attributes of {}", path.display()))?;
+        tree.insert(
+            name,
+            Node {
+                kind,
+                content,
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid(),
+                xattrs,
+                acl,
+                target,
+                links: Vec::new(),
+                mtime: (meta.mtime(), meta.mtime_nsec()),
+                rdev,
+            },
+        );
+    }
+    for mut paths in inodes.into_values().filter(|paths| paths.len() > 1) {
+        paths.sort_unstable();
+        for name in &paths {
+            tree.get_mut(name).unwrap().links.clone_from(&paths);
+        }
+    }
+    Ok(tree)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Difference<'a> {
+    path: &'a str,
+    fields: Vec<&'static str>,
+}
+
+fn diff<'a>(before: &'a Tree, after: &'a Tree) -> Vec<Difference<'a>> {
+    before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|path| {
+            let fields = match (before.get(path), after.get(path)) {
+                (Some(_), None) => vec!["missing"],
+                (None, Some(_)) => vec!["added"],
+                (Some(a), Some(b)) => [
+                    ("type", a.kind != b.kind),
+                    ("content", a.content != b.content),
+                    ("mode", a.mode != b.mode),
+                    ("uid", a.uid != b.uid),
+                    ("gid", a.gid != b.gid),
+                    ("xattrs", a.xattrs != b.xattrs),
+                    ("acl", a.acl != b.acl),
+                    ("target", a.target != b.target),
+                    ("link-group", a.links != b.links),
+                    ("mtime", a.mtime != b.mtime),
+                    ("rdev", a.rdev != b.rdev),
+                ]
+                .into_iter()
+                .filter_map(|(field, changed)| changed.then_some(field))
+                .collect(),
+                (None, None) => unreachable!(),
+            };
+            (!fields.is_empty()).then_some(Difference { path, fields })
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Exact,
+    Refused,
+    Wrong,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    outcome: Outcome,
+    undo_status: u8,
+    command_changes: Vec<Difference<'a>>,
+    before_to_after: Vec<Difference<'a>>,
+    post_to_after: Vec<Difference<'a>>,
+}
+
+fn classify<'a>(
+    before: &'a Tree,
+    post: &'a Tree,
+    after: &'a Tree,
+    status: u8,
+    undo_log: &str,
+) -> Report<'a> {
+    let before_to_after = diff(before, after);
+    let post_to_after = diff(post, after);
+    let outcome = match status {
+        0 if before_to_after.is_empty() => Outcome::Exact,
+        0 => Outcome::Wrong,
+        _ if post_to_after.is_empty() && !undo_log.trim().is_empty() => Outcome::Refused,
+        _ => Outcome::Wrong,
+    };
+    Report {
+        outcome,
+        undo_status: status,
+        command_changes: diff(before, post),
+        before_to_after,
+        post_to_after,
+    }
+}
+
+fn read_tree(path: &Path) -> Result<Tree> {
+    serde_json::from_reader(BufReader::new(File::open(path)?))
+        .with_context(|| format!("read snapshot {}", path.display()))
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(io::stdout().lock(), value)?;
+    println!();
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    match Args::parse().command {
+        Command::Snapshot { root } => print_json(&snapshot(&root)?),
+        Command::Diff { before, after } => {
+            print_json(&diff(&read_tree(&before)?, &read_tree(&after)?))
+        }
+        Command::Classify {
+            before,
+            post,
+            after,
+            status,
+            undo_log,
+        } => print_json(&classify(
+            &read_tree(&before)?,
+            &read_tree(&post)?,
+            &read_tree(&after)?,
+            status,
+            &fs::read_to_string(undo_log)?,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn diff_reports_each_metadata_field() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("file"), b"baseline")?;
+        let tree = snapshot(root)?;
+        let path = hex(b"file");
+        type FieldEdit = (&'static str, fn(&mut Node));
+        let fields: &[FieldEdit] = &[
+            ("type", |n| n.kind = Kind::Symlink),
+            ("content", |n| n.content = None),
+            ("mode", |n| n.mode ^= 0o100),
+            ("uid", |n| n.uid ^= 1),
+            ("gid", |n| n.gid ^= 1),
+            ("xattrs", |n| {
+                n.xattrs.insert(hex(b"user.a"), hex(b"b"));
+            }),
+            ("acl", |n| {
+                n.acl.insert(hex(b"access"), hex(b"acl"));
+            }),
+            ("target", |n| n.target = Some(hex(b"\xff"))),
+            ("link-group", |n| n.links = vec![hex(b"file"), hex(b"link")]),
+            ("mtime", |n| n.mtime.1 ^= 1),
+            ("rdev", |n| n.rdev = Some(1)),
+        ];
+        for (field, mutate) in fields {
+            let mut changed = snapshot(root)?;
+            mutate(changed.get_mut(&path).unwrap());
+            assert_eq!(
+                diff(&tree, &changed),
+                vec![Difference {
+                    path: &path,
+                    fields: vec![field]
+                }]
+            );
+        }
+        let mut changed = snapshot(root)?;
+        changed.remove(&path);
+        assert_eq!(diff(&tree, &changed)[0].fields, ["missing"]);
+        assert_eq!(diff(&changed, &tree)[0].fields, ["added"]);
+        assert!(diff(&tree, &tree).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_bytes_and_link_topology() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let unusual = root.join(OsStr::from_bytes(b"\xff"));
+        let link = root.join("link");
+        fs::write(&unusual, b"bytes")?;
+        fs::hard_link(&unusual, &link)?;
+        std::os::unix::fs::symlink(OsStr::from_bytes(b"\xff"), root.join("symlink"))?;
+        let tree = snapshot(root)?;
+        assert_eq!(tree[&hex(b"\xff")].links, [hex(b"link"), hex(b"\xff")]);
+        assert_eq!(tree[&hex(b"symlink")].target, Some(hex(b"\xff")));
+        fs::remove_file(&link)?;
+        fs::write(&link, b"bytes")?;
+        let after = snapshot(root)?;
+        assert!(after[&hex(b"\xff")].links.is_empty());
+        assert_eq!(tree[&hex(b"link")].content, after[&hex(b"link")].content);
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_success_and_nonzero_by_observed_tree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let before = snapshot(temp.path())?;
+        fs::write(temp.path().join("file"), b"new")?;
+        let post = snapshot(temp.path())?;
+        for (after, status, reason, outcome) in [
+            (&before, 0, "", Outcome::Exact),
+            (&post, 0, "refused one operation", Outcome::Wrong),
+            (&post, 1, "capture incomplete", Outcome::Refused),
+            (&before, 1, "capture incomplete", Outcome::Wrong),
+            (&post, 1, "", Outcome::Wrong),
+        ] {
+            assert_eq!(
+                classify(&before, &post, after, status, reason).outcome,
+                outcome
+            );
+        }
+        Ok(())
+    }
+}
