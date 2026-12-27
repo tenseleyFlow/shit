@@ -1399,33 +1399,43 @@ mod policy {
         }
     }
 
-    // macOS create-only wrappers use `notify_create_resolved` so they can
-    // preserve the dirfd-resolved path and its structured AU10 failure.
-    // Linux/BSD still call this canonicalizing form.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn notify_create(syscall: &'static str, path: &str) {
-        if should_skip_path(path) {
-            return;
+    /// Resolve a path-taking `*at` create's target against its dirfd, before
+    /// the syscall, through the shared `*at` resolver (M3, #231): the
+    /// existing parent is canonicalized and the final name is appended
+    /// lexically. Resolving the final name after success would introduce a
+    /// race: another thread could replace it with a symlink before
+    /// `canonicalize`, misattributing the Create.
+    ///
+    /// A relative name under a real dirfd that the shim cannot resolve
+    /// fails closed with AU10's marker, as does any other resolution failure:
+    /// the daemon then journals the partial Create and a refusal instead of
+    /// silently losing a successful mutation. A missing parent means the
+    /// call should fail; if it succeeds anyway the parent appeared in
+    /// between, and the Create is reported with the marker.
+    pub(super) fn resolve_created_path_at(
+        dirfd: libc::c_int,
+        path: &str,
+    ) -> (String, Option<shit_proto::ShimFailure>) {
+        match resolve_leaf_at_for_notify(dirfd, path, "path") {
+            AtResolution::Resolved(abs) => (abs, None),
+            AtResolution::Failed(raw, failure) => (raw, Some(failure)),
+            AtResolution::Nothing => {
+                // Keep the dirfd base: the joined path, not the bare name.
+                let joined = join_at_path(dirfd, path);
+                (
+                    joined.clone(),
+                    Some(shit_proto::ShimFailure::CanonicalizeFailed {
+                        which_arg: "path".to_string(),
+                        attempted_path: joined,
+                        error_chain: "parent directory did not exist before the call".to_string(),
+                    }),
+                )
+            }
         }
-        // AU10 — canonicalize_or_raw returns the raw user-passed
-        // path on Err so the syscall keeps flowing; the failure is
-        // surfaced over the wire so the daemon can journal the
-        // capture incompleteness instead of silently mis-attributing
-        // the future unlink-inverse to a relative path.
-        let (abs, failure) = canonicalize_or_raw(path, "path");
-        if should_skip_path(&abs) {
-            return;
-        }
-        notify_inner_with_failure(syscall, &abs, None, failure, false);
     }
 
-    /// macOS create-only interposers resolve the canonical parent + lexical
-    /// basename before calling libc, then notify only after libc succeeds.
-    /// Trust that already-absolute destination here: canonicalizing the final
-    /// name post-syscall could follow a replacement raced in by another thread
-    /// and journal an inverse for the wrong path.
-    /// The Linux `mkdir`/`mkdirat` interposers (L5) use it the same way.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// The parent was resolved before creation. Keep the final component
+    /// lexical even if another thread has since replaced it with a symlink.
     pub(super) fn notify_create_resolved(
         syscall: &'static str,
         path: &str,
@@ -2753,6 +2763,25 @@ mod interposers {
         rc
     }
 
+    fn create_path(
+        syscall: &'static str,
+        dirfd: c_int,
+        path: *const c_char,
+        call: impl FnOnce() -> c_int,
+    ) -> c_int {
+        let path = cstr_to_string(path);
+        if policy::idle(&path) {
+            return call();
+        }
+        let (path, failure) =
+            policy::with_saved_errno(|| policy::resolve_created_path_at(dirfd, &path));
+        let rc = call();
+        if rc == 0 {
+            policy::with_saved_errno(|| policy::notify_create_resolved(syscall, &path, failure));
+        }
+        rc
+    }
+
     /// W09.10.1 — `mkfifo(2)` interposer. FreeBSD's kqueue
     /// `NOTE_WRITE` on the parent directory does NOT fire for FIFO
     /// (or special-file) creation — the kernel distinguishes
@@ -2767,12 +2796,14 @@ mod interposers {
     /// `path` must be a valid C string.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
-        policy::notify_create("mkfifo", &cstr_to_string(path));
-        let real = next::real_mkfifo();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::mkfifo(path, mode) };
-        }
-        unsafe { real(path, mode) }
+        create_path("mkfifo", libc::AT_FDCWD, path, || {
+            let real = next::real_mkfifo();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::mkfifo(path, mode) }
+            } else {
+                unsafe { real(path, mode) }
+            }
+        })
     }
 
     /// W09.10.1 — `mkfifoat(2)` interposer. Dirfd-relative variant.
@@ -2782,12 +2813,14 @@ mod interposers {
     /// `path` must be a valid C string.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
-        policy::notify_create("mkfifoat", &cstr_to_string(path));
-        let real = next::real_mkfifoat();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::mkfifoat(dirfd, path, mode) };
-        }
-        unsafe { real(dirfd, path, mode) }
+        create_path("mkfifoat", dirfd, path, || {
+            let real = next::real_mkfifoat();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::mkfifoat(dirfd, path, mode) }
+            } else {
+                unsafe { real(dirfd, path, mode) }
+            }
+        })
     }
 
     /// `link(2)` interposer — creates a new hardlink `new` pointing
@@ -2803,16 +2836,14 @@ mod interposers {
     /// `old` and `new` must be valid C strings.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
-        // Notify with the NEW path — that's what the daemon's
-        // shim_listener TreeOp::Create handler expects (see
-        // shim_listener.rs::"link" | "linkat" arm). The old path
-        // is unchanged; we don't need to journal it.
-        policy::notify_create("link", &cstr_to_string(new));
-        let real = next::real_link();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::link(old, new) };
-        }
-        unsafe { real(old, new) }
+        create_path("link", libc::AT_FDCWD, new, || {
+            let real = next::real_link();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::link(old, new) }
+            } else {
+                unsafe { real(old, new) }
+            }
+        })
     }
 
     /// `linkat(2)` interposer — dirfd-relative variant of `link(2)`.
@@ -2821,15 +2852,6 @@ mod interposers {
     /// is identical regardless of symlink-following semantics on
     /// the source: the destination is still a new directory entry
     /// whose inverse is `unlink(new)`.
-    ///
-    /// `newpath` may be relative to `newdirfd`. We pass it through
-    /// to `notify_create`, which canonicalizes via `realpath(3)`;
-    /// `realpath` fails on a not-yet-existing path so it falls
-    /// back to the raw string. For the common `newdirfd=AT_FDCWD`
-    /// case this yields a CWD-relative path that the daemon resolves
-    /// the same way; for the rare per-dirfd case the daemon's
-    /// `inode_of` falls through to the sentinel and the executor's
-    /// `unlink` reverse handles the missing-inode case fine.
     ///
     /// # Safety
     /// `oldpath` and `newpath` must be valid C strings.
@@ -2841,12 +2863,14 @@ mod interposers {
         newpath: *const c_char,
         flags: c_int,
     ) -> c_int {
-        policy::notify_create("linkat", &cstr_to_string(newpath));
-        let real = next::real_linkat();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::linkat(olddirfd, oldpath, newdirfd, newpath, flags) };
-        }
-        unsafe { real(olddirfd, oldpath, newdirfd, newpath, flags) }
+        create_path("linkat", newdirfd, newpath, || {
+            let real = next::real_linkat();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::linkat(olddirfd, oldpath, newdirfd, newpath, flags) }
+            } else {
+                unsafe { real(olddirfd, oldpath, newdirfd, newpath, flags) }
+            }
+        })
     }
 
     // B10 — FreeBSD `extattr_*` xattr-mutation interposers. Mirrors
@@ -3202,6 +3226,35 @@ mod interposers {
 ))]
 mod tests {
     use std::ffi::CString;
+
+    #[test]
+    fn existing_regular_file_does_not_emit_fifo_create() {
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        std::fs::write(&keep, b"original").unwrap();
+        let absolute = CString::new(keep.to_str().unwrap()).unwrap();
+        let relative = CString::new("keep").unwrap();
+        let dir = std::fs::File::open(tmp.path()).unwrap();
+        let notes = super::policy::test_capture::capture(|| {
+            let rc = unsafe { super::interposers::mkfifo(absolute.as_ptr(), 0o600) };
+            assert_eq!(rc, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EEXIST)
+            );
+            let rc =
+                unsafe { super::interposers::mkfifoat(dir.as_raw_fd(), relative.as_ptr(), 0o600) };
+            assert_eq!(rc, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EEXIST)
+            );
+        });
+        assert!(notes.is_empty(), "{notes:#?}");
+        assert_eq!(std::fs::read(keep).unwrap(), b"original");
+    }
 
     /// `unlink` (the real interposed symbol) on a nonexistent path
     /// returns -1 with errno = ENOENT. This proves both that the
