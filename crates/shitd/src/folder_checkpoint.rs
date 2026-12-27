@@ -220,13 +220,23 @@ impl Checkpoints {
         self.publish(index, marker, &events) || marker.is_some()
     }
 
-    pub fn close_session(&self, session: uuid::Uuid, index: &Index, ts: TimePoint) {
+    pub fn close_session(
+        &self,
+        session: uuid::Uuid,
+        index: &Index,
+        ts: TimePoint,
+        closing: &[CommandId],
+    ) {
         let Ok(commands) = index.open_checkpoint_commands(session).inspect_err(|err| {
             tracing::error!(%session, %err, "could not read open checkpoint commands");
         }) else {
             return;
         };
         for command in commands {
+            if closing.contains(&command) {
+                // PostExec owns this close until the helper has flushed.
+                continue;
+            }
             if let Some(checkpoint) = self.pending.lock().unwrap().remove(&command) {
                 let _ = checkpoint.cleanup();
             }
@@ -1181,7 +1191,6 @@ fn has_acl(file: &File) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shit_planner::events::CommandRecord;
     use shit_planner::{
         ConflictPolicy, FileExecutor, InMemoryBlobReader, LiveStateProbe, Orchestrator, OutcomeKind,
     };
@@ -1194,6 +1203,49 @@ mod tests {
         fs::create_dir(&state).unwrap();
         let parent = stat_id(&stat(&root).unwrap());
         (scratch, root, state, parent)
+    }
+
+    #[test]
+    fn session_close_leaves_a_pending_post_exec_barrier_in_charge() {
+        let (_scratch, root, state_dir, _) = scratch_tree();
+        let index = Index::open(state_dir.join("index.sqlite")).unwrap();
+        let checkpoints = Checkpoints {
+            roots: vec![root.clone()],
+            state_dir,
+            limits: Limits::default(),
+            pending: Mutex::default(),
+        };
+        let command = CommandId {
+            session: uuid::Uuid::now_v7(),
+            seq: 1,
+        };
+        index
+            .put_command_with_checkpoint(
+                &CommandRecord {
+                    command,
+                    cmd_string: None,
+                    cwd: root.clone(),
+                    pid: 1,
+                    shell_kind: shit_proto::ShellKind::Bash,
+                    started_at: TimePoint::new(1, 1),
+                    ended_at: None,
+                    exit_code: None,
+                    event_ids: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        let refusal = gap_event(command, &root, "checkpoint-deadline: late hook".into());
+        index.put_event(&refusal).unwrap();
+
+        let end = TimePoint::new(2, 2);
+        checkpoints.close_session(command.session, &index, end, &[command]);
+        assert_eq!(index.command_by_id(command).unwrap().ended_at, None);
+        checkpoints.close_session(command.session, &index, end, &[]);
+        assert_eq!(index.command_by_id(command).unwrap().ended_at, Some(end));
+        let evidence = index.checked_events_for_command(command).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].kind, refusal.kind);
     }
 
     #[test]

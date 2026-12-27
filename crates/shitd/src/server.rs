@@ -713,7 +713,7 @@ fn handle(
             close_ctx.live_baseline.close_session_watches(session, ts);
             #[cfg(target_os = "macos")]
             if let Some((checkpoints, _)) = &close_ctx.checkpoint {
-                checkpoints.close_session(session, index, ts);
+                checkpoints.close_session(session, index, ts, &close_ctx.closing.snapshot());
             }
             if let Err(e) = index.close_session(session, ts) {
                 warn!(err = %e, "close_session failed");
