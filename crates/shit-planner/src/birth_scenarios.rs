@@ -902,6 +902,72 @@ fn staged_replace_restores_the_earliest_timed_destination_image() {
 }
 
 #[test]
+fn staged_replace_keeps_the_image_before_proved_destination_recreations() {
+    for have_unlink_image in [true, false] {
+        let mut sim = Sim::new();
+        sim.seed_file("dest", b"original", 0o640);
+        let before = sim.snapshot();
+        let dest = sim.p("dest");
+        let mut held = Vec::new();
+        for bytes in [b"first".as_slice(), b"second"] {
+            held.push(std::fs::File::open(&dest).unwrap());
+            let image = sim.recorded_image(&dest, Clock::KernelMonotonic);
+            let stamp = sim.events[image].ts;
+            sim.rm_uncaptured("dest");
+            sim.events.last_mut().unwrap().ts = stamp;
+            sim.recorded_write("dest", bytes);
+        }
+        if !have_unlink_image {
+            sim.events.remove(1);
+        }
+        sim.recorded_image(&dest, Clock::KernelMonotonic);
+        std::fs::write(dest, b"intermediate").unwrap();
+        sim.recorded_write("scratch", b"final");
+        sim.recorded_move("scratch", "dest", RenameImage::Shim);
+        check_birth_request(&sim, None, &before, have_unlink_image);
+    }
+}
+
+#[test]
+fn staged_replacement_chain_binds_each_use_of_the_same_source_name() {
+    for complete in [true, false] {
+        let mut sim = Sim::new();
+        sim.seed_file("dest", b"original", 0o640);
+        let before = sim.snapshot();
+        let held = std::fs::File::open(sim.p("dest")).unwrap();
+        sim.recorded_write("scratch", b"first");
+        sim.recorded_move("scratch", "dest", RenameImage::Shim);
+        let second = sim.events.len();
+        sim.recorded_write("scratch", b"second");
+        sim.recorded_move("scratch", "dest", RenameImage::Shim);
+        if complete {
+            // Linux can reuse the displaced inode number after the first
+            // replacement removed its only name.
+            let fixture_meta = held.metadata().unwrap();
+            let recycled = InodeRef::new(fixture_meta.dev(), fixture_meta.ino());
+            let current = Sim::inode_of(&sim.p("dest"));
+            for row in &mut sim.events[..second] {
+                // Keep the probed final inode real while modeling reuse.
+                if let CaptureEventKind::FilePreImage { inode, .. } = &mut row.kind
+                    && *inode == recycled
+                {
+                    *inode = current;
+                }
+                if let CaptureEventKind::EntryEvidence(Fact::Transfer { obs }) = &mut row.kind
+                    && let State::Present(identity) = &mut obs.to.as_mut().unwrap().before
+                    && identity.id == Some(id(recycled))
+                {
+                    identity.id = Some(id(current));
+                }
+            }
+        } else {
+            sim.events.pop();
+        }
+        check_birth_request(&sim, None, &before, complete);
+    }
+}
+
+#[test]
 fn cargo_relinks_a_build_output_before_the_staged_install() {
     for survivor_outside in [false, true] {
         let mut sim = Sim::new();
