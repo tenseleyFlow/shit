@@ -142,16 +142,27 @@ pub fn plan(
     let mut class = classify_replace_paths(&live, probe);
     // Relinking a surviving alias preserves identity. Recreating a
     // regular file or restoring bytes over a replacement would fork it.
-    if let Some(path) = live.iter().find_map(|ev| match &ev.kind {
+    if let Some(reason) = live.iter().find_map(|ev| match &ev.kind {
         CaptureEventKind::FilePreImage {
             path,
+            blob,
             source: FilePreImageSource::ZfsSnapshotLinkedUnlink,
             ..
-        } if !class.hardlink_dead_to_source.contains_key(path)
-            && !class.hardlink_live_paths.contains(path) =>
-        {
-            Some(path)
-        }
+        } => {
+            let alias = class.hardlink_dead_to_source.get(path).or_else(|| {
+                class.hardlink_live_paths.contains(path).then_some(path)
+            });
+            match alias {
+                None => Some(format!(
+                    "cannot restore {} without a surviving hard-link alias", path.display()
+                )),
+                Some(alias) if probe.content_hash(alias) != Some(*blob) => Some(format!(
+                    "cannot restore {}: surviving hard-link alias {} could not be verified against the ZFS snapshot",
+                    path.display(), alias.display()
+                )),
+                Some(_) => None,
+            }
+        },
         _ => None,
     }) {
         return UndoPlan {
@@ -159,10 +170,7 @@ pub fn plan(
             nodes: vec![PlanNode {
                 op: InverseOp::Refuse {
                     class: "zfs-hard-links".to_string(),
-                    reason: format!(
-                        "cannot restore {} without a surviving hard-link alias",
-                        path.display()
-                    ),
+                    reason,
                     remediation: None,
                 },
                 cohort: 0,
@@ -3312,6 +3320,82 @@ mod tests {
                 .iter()
                 .any(|n| matches!(n.op, InverseOp::RestoreFlags { .. }))
         );
+    }
+
+    #[test]
+    fn zfs_linked_unlink_requires_the_survivors_snapshot_bytes() {
+        let cmd = dummy_command();
+        let inode = InodeRef::new(1, 27);
+        let removed = PathBuf::from("/tmp/link-a");
+        let survivor = PathBuf::from("/tmp/link-b");
+        let before = BlobHash::from_bytes([1; 32]);
+        let edited = BlobHash::from_bytes([2; 32]);
+        let event = |id, kind| CaptureEvent {
+            id: EventId(id),
+            command: cmd.command,
+            ts: TimePoint::new(id, 0),
+            partial: false,
+            kind,
+        };
+        let mut events = Vec::new();
+        for (i, path) in [removed.clone(), survivor.clone()].into_iter().enumerate() {
+            let id = (i * 2 + 1) as u64;
+            events.push(event(
+                id,
+                CaptureEventKind::FilePreImage {
+                    inode,
+                    path: path.clone(),
+                    blob: before,
+                    meta: meta(6),
+                    post_content_hash: None,
+                    source: FilePreImageSource::ZfsSnapshotLinkedUnlink,
+                },
+            ));
+            events.push(event(
+                id + 1,
+                CaptureEventKind::TreeOp(TreeOp::Unlink {
+                    inode,
+                    path,
+                    kind: crate::FileKind::Regular,
+                    mode: 0o100644,
+                }),
+            ));
+        }
+        let mut store = InMemoryStore::new();
+        store.put_blob(before, 6);
+        for hash in [Some(edited), None, Some(before)] {
+            let mut probe = InMemoryProbe::new();
+            probe.insert(
+                survivor.clone(),
+                ProbeStat {
+                    inode,
+                    meta: meta(6),
+                },
+                hash,
+            );
+            let result = plan(cmd.clone(), &events, &probe, &store);
+            if hash == Some(before) {
+                assert!(
+                    matches!(
+                        result.nodes.as_slice(),
+                        [PlanNode { op: InverseOp::CreateHardlink { source, target }, .. }]
+                            if source == &survivor && target == &removed
+                    ),
+                    "{:?}",
+                    result.nodes
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result.nodes.as_slice(),
+                        [PlanNode { op: InverseOp::Refuse { reason, .. }, .. }]
+                            if reason.contains("could not be verified")
+                    ),
+                    "{:?}",
+                    result.nodes
+                );
+            }
+        }
     }
 
     #[test]

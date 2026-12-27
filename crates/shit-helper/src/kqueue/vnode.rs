@@ -34,6 +34,7 @@ use super::init::KqueueFd;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VnodeEventKind {
     Delete,
+    WriteDelete,
     Write,
     Extend,
     Attrib,
@@ -49,7 +50,9 @@ impl VnodeEventKind {
     /// signal (Delete > Rename > Revoke > Write > Extend > Attrib >
     /// Link) so the drain loop has a single canonical event to route.
     pub fn from_fflags(fflags: u32) -> Option<Self> {
-        if fflags & libc::NOTE_DELETE != 0 {
+        if fflags & libc::NOTE_DELETE != 0 && fflags & (libc::NOTE_WRITE | libc::NOTE_EXTEND) != 0 {
+            Some(Self::WriteDelete)
+        } else if fflags & libc::NOTE_DELETE != 0 {
             Some(Self::Delete)
         } else if fflags & libc::NOTE_RENAME != 0 {
             Some(Self::Rename)
@@ -493,10 +496,10 @@ mod tests {
             VnodeEventKind::from_fflags(libc::NOTE_WRITE | libc::NOTE_EXTEND),
             Some(VnodeEventKind::Write)
         );
-        // NOTE_DELETE outranks NOTE_WRITE.
+        // Preserve the write when both notifications arrive together.
         assert_eq!(
             VnodeEventKind::from_fflags(libc::NOTE_DELETE | libc::NOTE_WRITE),
-            Some(VnodeEventKind::Delete)
+            Some(VnodeEventKind::WriteDelete)
         );
         assert_eq!(VnodeEventKind::from_fflags(0), None);
     }

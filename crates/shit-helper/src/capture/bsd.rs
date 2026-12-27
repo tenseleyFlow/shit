@@ -470,12 +470,12 @@ impl PumpState {
         // Only Write/Extend/Delete trigger pre-image capture; other
         // kinds (Link, Rename, Revoke) get a trace log for now —
         // future S29.x sub-sprints land them.
-        let is_delete = matches!(kind, VnodeEventKind::Delete);
-        let triggers = matches!(
+        let is_delete = matches!(kind, VnodeEventKind::Delete | VnodeEventKind::WriteDelete);
+        let is_write = matches!(
             kind,
-            VnodeEventKind::Write | VnodeEventKind::Extend | VnodeEventKind::Delete
+            VnodeEventKind::Write | VnodeEventKind::Extend | VnodeEventKind::WriteDelete
         );
-        if !triggers {
+        if !is_write && !is_delete {
             tracing::trace!(fd, ?kind, "vnode event ignored (not a capture trigger)");
             return;
         }
@@ -551,8 +551,10 @@ impl PumpState {
                 path: path_to_string(p),
                 is_delete,
             };
-            if !is_delete {
+            if is_write {
                 ws.acct.note_written((dev, inode));
+            }
+            if !is_delete {
                 ws.snapshot_writes.insert((dev, inode), fd);
             }
             if let Err(e) = self.conn.send_response(&resp) {
@@ -580,7 +582,7 @@ impl PumpState {
         // R3 slice B — kqueue fires after the write, so a pre-existing
         // file's only pre-write content is its live-baseline pre-image.
         // A tracked file absent from the attach listing was born.
-        if !is_delete {
+        if is_write {
             ws.acct.note_written((dev, inode));
         }
         if !is_delete && !ws.baselined.contains(&(dev, inode)) {
