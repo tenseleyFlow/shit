@@ -207,11 +207,15 @@ removes the capabilities after a run.
 
 A case whose outcome varies on one build lists in `known-failures.json` the
 outcomes that were observed and the fingerprint of each wrong result. Anything
-else fails the gate. To compare two builds, run
+else fails the gate. To decide on a change, compare its build with that of the
+base commit:
 
 ```sh
-tests/diff/compare.py --run --tier ebpf-lsm --output OUT \
+git show BASE_SHA:tests/diff/known-failures.json > base-catalog.json
+git show BASE_SHA:tests/diff/trunk-runs.json > base-runs.json
+tests/diff/compare.py --run --tier ebpf-lsm --suite review --config hook --output OUT \
   --gate --base-commit BASE_SHA --head-commit HEAD_SHA \
+  --base-catalog base-catalog.json --base-runs base-runs.json \
   --allow tests/diff/accepted-changes.json BASE_BIN_DIR HEAD_BIN_DIR
 ```
 
@@ -219,13 +223,37 @@ or pass two finished result directories without `--run`. The mutator and tree
 tools come from the base; when the base predates the sequences, take them from
 a newer build with `--tools DIR`.
 
-A new kind of result fails at once: a wrong result whose fingerprint no base run
-shows, or any other result of a case that was restored in every base run. A case
-that the base restored only sometimes may be refused more often.
+Without `--suite` and `--config`, all sequences run in all configurations. Use
+that as a report, not as a gate: most of its cases have about ten saved runs of
+trunk, too few to know what trunk does, and trunk compared with itself often
+fails there. In a simulation from saved runs, trunk against itself failed in
+about 2% of comparisons with the 29 cases of the command above, and in at least
+42% with all 179 eBPF cases.
+
+What the base does is known from its runs in the comparison, of any stage, and
+from its catalog and the counts of its saved runs. Both files have to come from
+the base commit, so that a change cannot list its own results. `--gate` does not
+run without them, checks them against the base commit on GitHub, and prints their
+git blob ids. The base has to be a commit that has both files.
+
+The head fails at once with
+
+- a class of wrong result (exit 0, partly applied, or failed without a change)
+  that is not known for the case;
+- a wrong result with an unknown fingerprint in a closed case;
+- a refusal of a case that every base run restored. A case that the base restored
+  only sometimes may be refused more often.
+
+A case is closed when the saved runs of trunk are enough to say that they show
+every result it has: 100 runs or more, and an estimate of 0.2% or less per run,
+2% over the ten head runs of stage 1, for a result not seen in them. The
+[CI set](#ci-set) uses the same estimate. Every other case is open. That includes
+a case with few runs that all ended the same way, as they do not show that
+nothing else happens. `trunk-runs.json` has the counts.
 
 Some cases go wrong in a share of the runs of any build, so a higher count of a
-kind that the base also shows is decided by repeats. Counts are taken by
-fingerprint and over all fingerprints of a class.
+known result is decided by repeats. Counts are taken by fingerprint and over all
+fingerprints of a class.
 
 | Stage | Runs of each build | Cases | Goes on, or fails in the last stage, when the head's count is higher |
 | --- | ---: | --- | --- |
@@ -233,12 +261,22 @@ fingerprint and over all fingerprints of a class.
 | 2 | 30 | flagged in stage 1 | with p < 0.05 |
 | 3 | 100 | still higher in stage 2 | with p < 0.05 |
 
-p is that of Fisher's one-sided exact test on the runs of that stage alone. A
-fingerprint that the head first shows in stage 2 or 3 fails when no base run of
-that stage has it. The exit status is 0 for not worse, 1 for worse, 2 when
-`--gate` or `--first` refuses the input, and 3 when flagged cases still need
-repeats. Finished directories cannot be repeated, so they can end in 3, which is
-not a pass; continue with `--run --first BASE_RESULTS HEAD_RESULTS`.
+p is that of Fisher's one-sided exact test on the runs of that stage alone.
+
+An unknown fingerprint in an open case also goes to repeats, where the count of
+its class decides. The report lists it under "Unlisted results in open cases"
+with the trunk runs of the case and its difference from the nearest known
+result. Someone has to read it; until then the comparison is not a pass.
+`--read FILE` names the ones that were read, by issue or decision:
+
+```json
+{"331": {"note": "Known reordering.", "fingerprints": {"CASE": ["FINGERPRINT"]}}}
+```
+
+The exit status is 0 for not worse, 1 for worse, 2 when the input is refused, and
+3 when flagged cases still need repeats or results still have to be read. Finished
+directories cannot be repeated, so they can end in 3, which is not a pass;
+continue with `--run --first BASE_RESULTS HEAD_RESULTS`.
 
 `accepted-changes.json` can accept one thing, by open issue number: a named case
 that was restored and is now refused with the tree unchanged. `--gate` also
@@ -248,18 +286,18 @@ issues. With fewer than ten runs in stage 1 the comparison prints a warning.
 #### CI set
 
 The CI set runs every case once per push, so it holds only cases whose result is
-stable. A case leaves it when its saved runs give more than a 2% chance per run
+stable. A case is unstable when its saved runs give more than a 2% chance per run
 of a result that `known-failures.json` does not list. `tests/diff/stability.py
 RESULTS...` computes the estimate: the runs whose result was seen in no other
-run, as a share of all runs of the case. The cases it moves are named in
-`UNSTABLE` in `scoreboard.py`. The full set (`--suite all`) and the comparison of
-two builds (`--suite compare`, the sequences and all moved cases) still run them.
+run, as a share of all runs of the case. `--write trunk-runs.json` saves the
+counts of every gated case, given all saved results of one trunk build. The full
+set (`--suite all`) and the comparison of two builds (`--suite compare`, the
+sequences and all unstable cases) still run the unstable ones.
 
-| Moved case, all eBPF | Runs | Results | Seen once | Estimate |
+| Case left out of the CI set, all eBPF | Runs | Results | Seen once | Estimate |
 | --- | ---: | ---: | ---: | ---: |
 | `mixed/hook/off/19` | 10 | 2 | 1 | 10.0% |
 | `mixed/static/off/19` | 10 | 4 | 3 | 30.0% |
-| `pip-shape/hook/off/0` | 191 | 11 | 6 | 3.1% |
 | `dir-churn/hook/off/19` | 31 | 9 | 5 | 16.1% |
 | `repeat-path/hook/off/19` | 31 | 5 | 3 | 9.7% |
 | `uncaptured-step/hook/off/19` | 31 | 14 | 9 | 29.0% |
