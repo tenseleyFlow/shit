@@ -906,6 +906,23 @@ fn split_transfer_partial_does_not_recreate_a_dependent_directory() {
 }
 
 #[test]
+fn removed_temporary_transfer_with_a_removed_destination_stays_transient() {
+    let mut sim = Sim::new();
+    sim.seed_dir("wheel-cache", 0o755);
+    let before = sim.snapshot();
+    sim.recorded_mkdir("wheel-cache/temp");
+    sim.recorded_write("wheel-cache/temp/wheel", b"new wheel");
+    sim.recorded_move(
+        "wheel-cache/temp/wheel",
+        "wheel-cache/wheel",
+        RenameImage::Shim,
+    );
+    sim.rm_rf("wheel-cache/temp");
+    sim.rm_rf("wheel-cache/wheel");
+    check_birth_request(&sim, None, &before, true);
+}
+
+#[test]
 fn conflicting_births_refuse_before_unlinking() {
     for conflict in ["object", "parent", "invalid", "unmatched"] {
         let mut sim = Sim::new();
