@@ -195,24 +195,44 @@ The set also has sequences whose steps depend on each other: 22 named ones from
 reviews of the planner, and seeded variations on moved and recreated
 directories, steps that capture does not see, repeated changes to one path,
 access removed by the command, and names that differ by case or normalization.
-Some run as several captured commands. Their labels end in `.3` for three
-commands, and in `.last` when only the last command is undone. Part of them is
+Some run as several captured commands. Seeded labels end in `.3` for three
+commands; a named sequence has the same number of commands in every run. Labels
+end in `.last` when only the last command is undone. Part of them is
 in the CI set. Run all of them with `--suite sequences --repeat 10`. The name
 cases need a case-insensitive directory and count as unsupported without one;
 `tests/diff/casefold.sh WORK_DIR COMMAND...` provides it. Snapshots of the
-access cases use `shit-tree-dac`, which needs `cap_dac_read_search`.
+access cases use `shit-tree-dac`, which needs `cap_dac_read_search` and reads
+only a directory that `run.sh` made and marked. `tests/diff/clear-caps.sh`
+removes the capabilities after a run.
 
-A case whose outcome varies on one build lists its allowed outcomes in
-`known-failures.json`. To compare two builds, run
+A case whose outcome varies on one build lists in `known-failures.json` the
+outcomes that were observed and the fingerprint of each wrong result. Anything
+else fails the gate. To compare two builds, run
 
 ```sh
 tests/diff/compare.py --run --tier ebpf-lsm --output OUT \
+  --gate --base-commit BASE_SHA --head-commit HEAD_SHA \
   --allow tests/diff/accepted-changes.json BASE_BIN_DIR HEAD_BIN_DIR
 ```
 
-or pass two finished result directories without `--run`. It fails when the head
-loses an exact restore, has more wrong results, or leaves a tree further from
-the original. `accepted-changes.json` lists accepted changes by issue number.
+or pass two finished result directories without `--run`. The mutator and tree
+tools come from the base; when the base predates the sequences, take them from
+a newer build with `--tools DIR`. The comparison fails when
+
+- a case that was restored in every base run is not restored in every head run.
+  A case that the base restored only sometimes may be refused more often;
+- more runs exit 0 with a wrong tree, or do so further from the original. This
+  has no tolerance;
+- more runs leave a wrong tree at or past any distance from the original. In
+  cases that vary, `--tolerance` (20%) of the runs, rounded down, may do so if
+  they exit non-zero and the base had a wrong run as well. All cases together
+  may use the same share of the partly applied base runs;
+- more runs fail without having changed the tree.
+
+`accepted-changes.json` can accept one thing, by open issue number: a named case
+that was restored and is now refused with the tree unchanged. `--gate` also
+requires two different builds of the commits given, complete results, and open
+issues. Use ten repeats or more; below that the comparison prints a warning.
 
 <details>
 <summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
