@@ -203,7 +203,7 @@ Gaps where coverage is plausible but not shipped, or shipped without CI evidence
 ### All platforms
 
 - No install path. There is no tagged release and no package. Tracked in #192.
-- When the undo plan identifies a capture gap, undo reports the refusal and exits non-zero before applying any inverse, including for a multi-command undo or a dry-run. Strict capture remains opt-in and can detect additional gaps.
+- When the undo plan identifies a capture gap, undo reports the refusal and exits non-zero before applying any inverse, including for a multi-command undo or a dry-run. Strict capture remains opt-in and can detect additional gaps. Use `shit undo --allow-partial` to apply available inverses around the refusals. The command lists what stays undone and exits non-zero if any refusal remains.
 - Windows is not supported. [docs/windows-exploration.md](docs/windows-exploration.md) is a feasibility study (WSL 2 first, native behind a minifilter proof). There is no code.
 - No `power-state` refuse-list smoke. The other six refuse classes have one.
 
