@@ -17,8 +17,7 @@ helper reply cannot release the hook. A checkpoint-only daemon can answer
 the same request. A completed pass whose readiness was never observed
 cannot supply start evidence. A timeout or failed pass releases the hook
 with a recorded gap. Capture the end manifest on the hook consumer at
-PostExec, before processing the next PreExec. Use the hook sender's actual
-cwd at PostExec to detect shell cwd changes, independently of shell-state
+PostExec, before processing the next PreExec. Use the shell process's actual cwd at PostExec to detect shell cwd changes, independently of shell-state
 tracking. Check the original directory's identity again. A mismatch or
 unavailable cwd is a `checkpoint-cwd` gap.
 
@@ -67,23 +66,15 @@ gaps. Publish a complete batch or a command gap before marking the command
 ended. Mutations from other processes in the folder during the command
 are attributed to that command.
 
-## Guarantees a flat checkpoint cannot establish
+## Observed limits on nomad
 
-An in-place write to `sub/f` can preserve every field in the direct-child
-record for `sub`. A checkpoint that only enumerates direct children cannot
-distinguish that command from one that leaves `sub` alone. A recursive
-observation or a gap for every populated subtree is required. FSEvents is
-asynchronous and the absence of an event is insufficient proof. A child
-process can also leave the root and mutate another folder while the
-parent shell's cwd remains the same at both hooks. A shell cwd report
-detects a persistent shell cwd change only. An exact folder-scoped
-contract can restrict the claim to the observed tree.
-
-The current metadata restore carries mtime only. macOS can restore
-access, modification and creation times with an executor extension, but
-the filesystem assigns ctime when an inode changes. Even a restored
-`/bin/rm` fixture cannot regain its original ctime with ordinary per-file
-operations. The contract must treat ctime as observation evidence or
-require a different restore mechanism.
-
-The implementation is blocked on those scope and timestamp decisions.
+- Rewriting `sub/f` left all twelve direct-child stat fields for `sub`
+  unchanged. Refuse populated direct-child directories at either boundary.
+  Empty directories are covered and a populated tree requires M8b.
+- A child `/bin/sh` changed its cwd and wrote in a sibling while the shell
+  boundary and direct-child manifest stayed the same. State the direct-child
+  scope and visibility limit in both `shit show` and `shit undo`.
+- After `/bin/rm` and recreation, `utime` restored atime and mtime.
+  `setattrlist(ATTR_CMN_CHGTIME)` returned success and left ctime unchanged.
+  Keep ctime as observation evidence. The existing macOS executor restores
+  mtime. The smoke checks mtime.
