@@ -1139,6 +1139,22 @@ impl shit_planner::executor::InverseOpExecutor for MultiTierExecutor<'_> {
         self.file_executor.verify_sources(op)
     }
 
+    fn execute_with_inode(
+        &self,
+        op: &shit_planner::InverseOp,
+        dry_run: bool,
+        policy: shit_planner::ConflictPolicy,
+    ) -> (
+        shit_planner::ExecutionOutcome,
+        Option<shit_planner::InodeRef>,
+    ) {
+        if self.file_executor.supports(op) {
+            self.file_executor.execute_with_inode(op, dry_run, policy)
+        } else {
+            (self.execute(op, dry_run, policy), None)
+        }
+    }
+
     fn execute(
         &self,
         op: &shit_planner::InverseOp,

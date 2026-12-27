@@ -496,9 +496,7 @@ impl LiveBirths {
                     out.consumed.extend(creates.iter().copied().skip(1));
                     if obs.tier != Tier::Lsm
                         && obs.op == Operation::Create
-                        && probe
-                            .stat(&to.path.0)
-                            .is_some_and(|stat| stat.inode == object)
+                        && probe.checked_captured_inode(&to.path.0).ok().flatten() == Some(object)
                         && probe.checked_parent_identity(&to.path.0).ok().flatten() == Some(parent)
                     {
                         let entries = &rows[to.path.0.as_path()];

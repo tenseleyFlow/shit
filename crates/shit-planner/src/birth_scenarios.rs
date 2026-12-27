@@ -525,19 +525,34 @@ fn check_birth_request(
     expected: &BTreeMap<PathBuf, Entry>,
     exact: bool,
 ) {
+    let splits: Vec<_> = split.into_iter().collect();
+    check_birth_requests(sim, &splits, expected, exact);
+}
+
+fn check_birth_requests(
+    sim: &Sim,
+    splits: &[usize],
+    expected: &BTreeMap<PathBuf, Entry>,
+    exact: bool,
+) {
     let post = sim.snapshot();
-    let mut record = command_record();
-    let commands = if let Some(split) = split {
-        let old = record.clone();
-        record.command.seq += 1;
-        let mut newer = sim.events[split..].to_vec();
-        for row in &mut newer {
-            row.command = record.command;
-        }
-        vec![(record, newer), (old, sim.events[..split].to_vec())]
-    } else {
-        vec![(record, sim.events.clone())]
-    };
+    let mut boundaries = vec![0];
+    boundaries.extend_from_slice(splits);
+    boundaries.push(sim.events.len());
+    let commands: Vec<_> = boundaries
+        .windows(2)
+        .enumerate()
+        .rev()
+        .map(|(index, range)| {
+            let mut command = command_record();
+            command.command.seq += index as u64;
+            let mut events = sim.events[range[0]..range[1]].to_vec();
+            for event in &mut events {
+                event.command = command.command;
+            }
+            (command, events)
+        })
+        .collect();
     for dry_run in [true, false] {
         let reports = run_undo_request(
             commands.clone(),
@@ -566,6 +581,40 @@ fn check_birth_request(
             &sim.snapshot(),
             if dry_run || !exact { &post } else { expected }
         );
+    }
+}
+
+#[test]
+fn undo_chain_checks_the_generation_restored_by_the_newer_command() {
+    for (atomic, count, drift) in [
+        (false, 2, false),
+        (true, 2, false),
+        (true, 3, false),
+        (false, 3, true),
+    ] {
+        let mut sim = Sim::new();
+        if atomic {
+            sim.seed_file("f", b"original", 0o640);
+        }
+        let before = sim.snapshot();
+        if atomic {
+            sim.recorded_write("temp", b"first");
+            sim.recorded_move("temp", "f", RenameImage::Shim);
+        } else {
+            sim.recorded_write("f", b"first");
+        }
+        let mut splits = Vec::new();
+        for index in 1..count {
+            splits.push(sim.events.len());
+            sim.recorded_image(&sim.p("f"), Clock::KernelMonotonic);
+            std::fs::write(sim.p("f"), [index]).unwrap();
+        }
+        if drift {
+            // Same bytes, different live object.
+            sim.seed_file("outside", &[count - 1], 0o640);
+            std::fs::rename(sim.p("outside"), sim.p("f")).unwrap();
+        }
+        check_birth_requests(&sim, &splits, &before, !drift);
     }
 }
 

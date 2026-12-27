@@ -18,6 +18,7 @@
 //! - **Single tier (Files).** A real tier-router lands once the
 //!   package / env / network executors exist (S14+).
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use crate::events::{CaptureEvent, CommandRecord};
@@ -25,6 +26,7 @@ use crate::executor::{
     ConflictPolicy, ExecutionOutcome, ExecutionRecord, ExecutionReport, InverseOpExecutor,
     OutcomeKind, PlanSummary,
 };
+use crate::inode::InodeRef;
 use crate::inverse::{
     Conflict, EntryBinding, EntryGuard, InverseOp, InverseTier, PlanNode, UndoPlan,
 };
@@ -143,11 +145,18 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     }
 
     let mut reports = Vec::new();
+    let restored = Mutex::new(HashMap::new());
     let mut prepared = prepared.into_iter();
     while let Some((plan, executor, preflight)) = prepared.next() {
         let orch =
             Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
-        let report = orch.run_prepared(&plan, &preflight, options.dry_run, options.policy);
+        let report = orch.run_prepared(
+            &plan,
+            &preflight,
+            &restored,
+            options.dry_run,
+            options.policy,
+        );
         // If a file operation diverged from its projection, an older plan
         // can no longer assume the stated starting tree.
         let diverged = !options.dry_run && preflight.diverged(&report);
@@ -167,6 +176,8 @@ struct Preflight {
     records: Vec<Option<ExecutionRecord>>,
     conflicts: Vec<Option<Conflict>>,
     file_effects: Vec<usize>,
+    restored_by_op: BTreeMap<usize, InodeRef>,
+    restores_required_by_guard: BTreeMap<(usize, usize), InodeRef>,
 }
 
 #[derive(Clone, Copy)]
@@ -341,7 +352,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         let mut preflight = Preflight {
             records: vec![None; plan.nodes.len()],
             conflicts: vec![None; plan.nodes.len()],
-            file_effects: Vec::new(),
+            ..Preflight::default()
         };
         let mut abort_at = plan.nodes.len();
         for (op_index, node) in plan.nodes.iter().enumerate() {
@@ -406,6 +417,21 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                     None,
                 ));
                 continue;
+            }
+            for (guard_index, guard) in plan
+                .entry_guards
+                .get(&op_index)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if !matches!(guard.expected, EntryBinding::Absent)
+                    && let Ok(Some(projected)) = state.content_restore_inode(&guard.path)
+                {
+                    preflight
+                        .restores_required_by_guard
+                        .insert((op_index, guard_index), projected);
+                }
             }
             if let Err(reason) = self.executor.verify_sources(op) {
                 preflight.records[op_index] = Some(refusal_record(
@@ -553,6 +579,11 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 continue;
             }
             preflight.file_effects.push(op_index);
+            if let InverseOp::RestoreContent { path, .. } = op
+                && let Ok(Some(projected)) = state.content_restore_inode(path)
+            {
+                preflight.restored_by_op.insert(op_index, projected);
+            }
         }
         preflight
     }
@@ -598,7 +629,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<Option<ExecutionRecord>> = vec![None; plan.nodes.len()];
         let mut aborted = false;
-        let restored = Mutex::new(std::collections::HashMap::new());
+        let restored = Mutex::new(HashMap::new());
 
         // Group node indices by cohort. We rely on the planner's
         // topological order: cohorts appear in non-decreasing order
@@ -695,7 +726,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         plan: &UndoPlan,
         op_index: usize,
         preflight: &Preflight,
-        restored: &Mutex<std::collections::HashMap<std::path::PathBuf, crate::InodeRef>>,
+        restored: &Mutex<HashMap<InodeRef, InodeRef>>,
         dry_run: bool,
         policy: ConflictPolicy,
     ) -> ExecutionRecord {
@@ -724,17 +755,28 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             };
         }
         if !dry_run
-            && let Some(reason) = entry_guards.iter().find_map(|guard| {
-                let actual = restored.lock().unwrap().get(&guard.path).copied();
-                if matches!(guard.expected, EntryBinding::Restored { .. }) && actual.is_none() {
-                    Some(format!(
-                        "{}: corresponding content restore did not create an entry",
-                        guard.path.display()
-                    ))
-                } else {
-                    verify_entry_guard(self.probe, guard, actual).err()
-                }
-            })
+            && let Some(reason) =
+                entry_guards
+                    .iter()
+                    .enumerate()
+                    .find_map(|(guard_index, guard)| {
+                        let actual = if let Some(projected) = preflight
+                            .restores_required_by_guard
+                            .get(&(op_index, guard_index))
+                        {
+                            let Some(actual) = restored.lock().unwrap().get(projected).copied()
+                            else {
+                                return Some(format!(
+                                    "{}: corresponding content restore did not create an entry",
+                                    guard.path.display()
+                                ));
+                            };
+                            Some(actual)
+                        } else {
+                            None
+                        };
+                        verify_entry_guard(self.probe, guard, actual).err()
+                    })
         {
             return ExecutionRecord {
                 op_index,
@@ -749,21 +791,24 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         } else {
             conflict_for(self.probe, node)
         };
-        let outcome = match (conflict, policy) {
-            (None, _) => self.executor.execute(op, dry_run, policy),
-            (Some(_), ConflictPolicy::Force) => self.executor.execute(op, dry_run, policy),
-            (Some(c), ConflictPolicy::Skip) => ExecutionOutcome::Skipped {
-                reason: format!("conflict: {c:?}"),
-            },
-            (Some(c), ConflictPolicy::Abort) => ExecutionOutcome::Conflict { kind: c.clone() },
+        let (outcome, installed_inode) = match (conflict, policy) {
+            (None, _) | (Some(_), ConflictPolicy::Force) => {
+                self.executor.execute_with_inode(op, dry_run, policy)
+            }
+            (Some(c), ConflictPolicy::Skip) => (
+                ExecutionOutcome::Skipped {
+                    reason: format!("conflict: {c:?}"),
+                },
+                None,
+            ),
+            (Some(c), ConflictPolicy::Abort) => (ExecutionOutcome::Conflict { kind: c }, None),
         };
         let outcome_kind = OutcomeKind::from_outcome(&outcome);
         if outcome_kind == OutcomeKind::Applied
-            && !entry_guards.is_empty()
-            && let InverseOp::RestoreContent { path, .. } = op
-            && let Ok(Some(stat)) = self.probe.checked_stat(path)
+            && let Some(actual) = installed_inode
+            && let Some(&projected) = preflight.restored_by_op.get(&op_index)
         {
-            restored.lock().unwrap().insert(path.clone(), stat.inode);
+            restored.lock().unwrap().insert(projected, actual);
         }
         let detail = match &outcome {
             ExecutionOutcome::AppliedWithNote { note }
@@ -793,27 +838,33 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }
-        self.run_prepared(plan, &preflight, dry_run, policy)
+        self.run_prepared(
+            plan,
+            &preflight,
+            &Mutex::new(HashMap::new()),
+            dry_run,
+            policy,
+        )
     }
 
     fn run_prepared(
         &self,
         plan: &UndoPlan,
         preflight: &Preflight,
+        restored: &Mutex<HashMap<InodeRef, InodeRef>>,
         dry_run: bool,
         policy: ConflictPolicy,
     ) -> ExecutionReport {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<ExecutionRecord> = Vec::with_capacity(plan.nodes.len());
 
-        let restored = Mutex::new(std::collections::HashMap::new());
         for op_index in 0..plan.nodes.len() {
             // DR-64 fault-injection: crash between serial ops. On
             // restart, the exec log is the source of truth for what
             // was already applied; the recovery path re-runs the
             // plan starting after the last recorded record.
             shit_proto::fault_inject::maybe_inject("orchestrator.run.before_op");
-            let record = self.execute_one(plan, op_index, preflight, &restored, dry_run, policy);
+            let record = self.execute_one(plan, op_index, preflight, restored, dry_run, policy);
             shit_proto::fault_inject::maybe_inject("orchestrator.run.after_op");
             let outcome_kind = record.outcome_kind;
             records.push(record);
@@ -861,9 +912,16 @@ fn verify_entry_guard(
         let entry = probe.checked_stat(path)?;
         Ok(match guard.expected {
             EntryBinding::Absent => entry.is_none(),
-            EntryBinding::Present { inode, kind } => entry.is_some_and(|stat| {
-                stat.inode == inode && crate::FileKind::from_mode(stat.meta.mode) == Some(kind)
-            }),
+            EntryBinding::Present { inode, kind } => {
+                let matches_kind = entry
+                    .as_ref()
+                    .is_some_and(|stat| crate::FileKind::from_mode(stat.meta.mode) == Some(kind));
+                matches_kind
+                    && match restored {
+                        Some(actual) => entry.is_some_and(|stat| stat.inode == actual),
+                        None => probe.checked_captured_inode(path)? == Some(inode),
+                    }
+            }
             EntryBinding::Restored { blob } => {
                 entry.is_some_and(|stat| {
                     crate::FileKind::from_mode(stat.meta.mode) == Some(crate::FileKind::Regular)

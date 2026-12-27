@@ -22,6 +22,12 @@ pub trait StateProbe {
         Ok(self.stat(path))
     }
 
+    /// Captured identity of the file represented by this entry, even when
+    /// a projected content restore gives that file a new inode.
+    fn checked_captured_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        Ok(self.checked_stat(path)?.map(|stat| stat.inode))
+    }
+
     /// Identity of the directory through which the final component resolves.
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
         match path.parent() {

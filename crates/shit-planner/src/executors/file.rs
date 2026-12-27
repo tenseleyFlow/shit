@@ -25,13 +25,14 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::executor::{
     BlobReader, ConflictPolicy, ExecutionOutcome, InverseOpExecutor, NoOpPrivilegedOpRouter,
     PrivilegedOpOutcome, PrivilegedOpRouter,
 };
-use crate::inode::BlobHash;
+use crate::inode::{BlobHash, InodeRef};
 use crate::inverse::{InverseOp, InverseTier};
 
 /// File-tier executor. Cheap to construct; holds a reference to the
@@ -82,11 +83,23 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         Some(self.blob_reader)
     }
 
-    fn execute(&self, op: &InverseOp, dry_run: bool, _policy: ConflictPolicy) -> ExecutionOutcome {
+    fn execute(&self, op: &InverseOp, dry_run: bool, policy: ConflictPolicy) -> ExecutionOutcome {
+        self.execute_with_inode(op, dry_run, policy).0
+    }
+
+    fn execute_with_inode(
+        &self,
+        op: &InverseOp,
+        dry_run: bool,
+        _policy: ConflictPolicy,
+    ) -> (ExecutionOutcome, Option<InodeRef>) {
         if !self.supports(op) {
-            return ExecutionOutcome::Failed {
-                err: format!("FileExecutor cannot execute op of tier {:?}", op.tier()),
-            };
+            return (
+                ExecutionOutcome::Failed {
+                    err: format!("FileExecutor cannot execute op of tier {:?}", op.tier()),
+                },
+                None,
+            );
         }
         // #214: a parent directory that is missing and whose mode no
         // journaled op restores is made 0700, which cannot widen access,
@@ -109,7 +122,7 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         if dry_run {
             // A dry run applies nothing, so an earlier step that would
             // recreate the parent has not run; say both.
-            return match missing.first() {
+            let outcome = match missing.first() {
                 Some(top) => ExecutionOutcome::WouldApplyWithNote {
                     note: format!(
                         "{} is missing now; unless an earlier step recreates it, \
@@ -119,12 +132,20 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
                 },
                 None => ExecutionOutcome::WouldApply,
             };
+            return (outcome, None);
         }
         if let Err(err) = make_private_dirs(&missing) {
-            return ExecutionOutcome::Failed { err };
+            return (ExecutionOutcome::Failed { err }, None);
         }
-        let outcome = self.dispatch(op);
-        match (note, outcome) {
+        let (outcome, inode) = if let InverseOp::RestoreContent { path, blob, .. } = op {
+            match self.restore_content_inner(path, blob) {
+                Ok(inode) => (ExecutionOutcome::Applied, Some(inode)),
+                Err(err) => (ExecutionOutcome::Failed { err }, None),
+            }
+        } else {
+            (self.dispatch(op), None)
+        };
+        let outcome = match (note, outcome) {
             (Some(note), ExecutionOutcome::Applied) => ExecutionOutcome::AppliedWithNote { note },
             (Some(note), ExecutionOutcome::AppliedWithNote { note: more }) => {
                 ExecutionOutcome::AppliedWithNote {
@@ -132,14 +153,14 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
                 }
             }
             (_, outcome) => outcome,
-        }
+        };
+        (outcome, inode)
     }
 }
 
 impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
     fn dispatch(&self, op: &InverseOp) -> ExecutionOutcome {
         match op {
-            InverseOp::RestoreContent { .. } => self.apply_restore_content(op),
             InverseOp::RestoreMetadata { .. } => self.apply_restore_metadata(op),
             InverseOp::RestoreFlags { .. } => self.apply_restore_flags(op),
             InverseOp::Unlink { .. } => self.apply_unlink(op),
@@ -162,25 +183,13 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
 }
 
 impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
-    fn apply_restore_content(&self, op: &InverseOp) -> ExecutionOutcome {
-        let InverseOp::RestoreContent { path, blob, .. } = op else {
-            return ExecutionOutcome::Failed {
-                err: "apply_restore_content: wrong variant".into(),
-            };
-        };
-        match self.restore_content_inner(path, blob) {
-            Ok(()) => ExecutionOutcome::Applied,
-            Err(e) => ExecutionOutcome::Failed { err: e },
-        }
-    }
-
     /// Atomic write: read blob → tmpfile in same dir → fsync → rename.
     ///
     /// Not yet hardlink-aware: when the target has `nlink > 1` the
     /// rename breaks the hardlink relationship. Stage 1 documents that
     /// limitation; the hardlink path lands in stage 2 (gated on
     /// integration with the live state probe — S11.6/11.7).
-    fn restore_content_inner(&self, path: &Path, blob: &BlobHash) -> Result<(), String> {
+    fn restore_content_inner(&self, path: &Path, blob: &BlobHash) -> Result<InodeRef, String> {
         let bytes = self
             .blob_reader
             .read(blob)
@@ -202,17 +211,21 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
         let tmp_path: PathBuf = parent.join(tmp_name);
 
         // Write + fsync the tmpfile.
-        let write_result = (|| -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp_path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("create tmpfile {tmp_path:?}: {e}"))?;
+        let write_result = (|| -> std::io::Result<InodeRef> {
             f.write_all(&bytes)?;
             f.sync_all()?;
-            Ok(())
+            let meta = f.metadata()?;
+            Ok(InodeRef::new(meta.dev(), meta.ino()))
         })();
-        if let Err(e) = write_result {
-            // Best-effort cleanup of partial tmpfile.
+        let inode = write_result.map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("tmpfile write {tmp_path:?}: {e}"));
-        }
+            format!("tmpfile write {tmp_path:?}: {e}")
+        })?;
 
         // Atomic rename. On the same filesystem this overwrites the
         // target atomically. Cross-filesystem rename returns EXDEV and
@@ -221,7 +234,7 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("rename {tmp_path:?} -> {path:?}: {e}"));
         }
-        Ok(())
+        Ok(inode)
     }
 
     fn apply_restore_metadata(&self, op: &InverseOp) -> ExecutionOutcome {

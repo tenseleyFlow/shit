@@ -429,6 +429,16 @@ pub trait InverseOpExecutor {
     /// - returning `WouldApply` when `dry_run = true`,
     /// - returning `Applied` or `Failed { err }` after the mutate.
     fn execute(&self, op: &InverseOp, dry_run: bool, policy: ConflictPolicy) -> ExecutionOutcome;
+
+    /// Also return the installed inode when a content restore succeeds.
+    fn execute_with_inode(
+        &self,
+        op: &InverseOp,
+        dry_run: bool,
+        policy: ConflictPolicy,
+    ) -> (ExecutionOutcome, Option<crate::InodeRef>) {
+        (self.execute(op, dry_run, policy), None)
+    }
 }
 
 #[cfg(test)]

@@ -126,6 +126,14 @@ impl StateProbe for PlanningProbe<'_> {
         self.probe.checked_parent_identity(path)
     }
 
+    fn checked_captured_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        self.probe.checked_captured_inode(path).inspect_err(|err| {
+            self.failures
+                .borrow_mut()
+                .insert(path.to_path_buf(), err.to_string());
+        })
+    }
+
     fn content_hash(&self, path: &Path) -> Option<crate::BlobHash> {
         self.probe.content_hash(path)
     }
@@ -1795,6 +1803,13 @@ fn emit_for_event(
             } else {
                 file_path_conflict(path, *inode, probe)
             };
+            if matches!(source, FilePreImageSource::ShimPreMutation)
+                && let Some(Conflict::Phantom { detail }) = &conflict
+            {
+                conflict = Some(Conflict::Hard {
+                    detail: detail.clone(),
+                });
+            }
             if conflict.is_none() && store.blob_size_hint(*blob).is_none() {
                 conflict = Some(Conflict::Missing {
                     detail: format!("blob {blob} no longer in store (GC'd or evicted)"),
@@ -2788,15 +2803,15 @@ fn file_path_conflict(
     expected_inode: InodeRef,
     probe: &dyn StateProbe,
 ) -> Option<Conflict> {
-    match probe.stat(path) {
+    match probe.checked_captured_inode(path).ok().flatten() {
         None => Some(Conflict::Missing {
             detail: format!("{} no longer exists", path.display()),
         }),
-        Some(s) if s.inode != expected_inode => Some(Conflict::Phantom {
+        Some(inode) if inode != expected_inode => Some(Conflict::Phantom {
             detail: format!(
                 "{} now points at inode {} (was {})",
                 path.display(),
-                s.inode,
+                inode,
                 expected_inode
             ),
         }),

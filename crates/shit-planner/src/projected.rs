@@ -260,6 +260,12 @@ impl<'a> ProjectedState<'a> {
         self.entry_at_key(&self.key(path)?)
     }
 
+    pub(crate) fn content_restore_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        Ok(self
+            .entry(path)?
+            .and_then(|entry| entry.restored_content.map(|_| entry.stat.inode)))
+    }
+
     fn entry_at_key(&self, path: &Path) -> io::Result<Option<Entry>> {
         let mut backing = path.to_path_buf();
         for ancestor in path.ancestors() {
@@ -588,6 +594,14 @@ impl StateProbe for ProjectedState<'_> {
             }
         }
         Ok(Some(stat))
+    }
+
+    fn checked_captured_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        Ok(self.entry(path)?.map(|entry| {
+            entry
+                .restored_content
+                .map_or(entry.stat.inode, |(captured, _)| captured)
+        }))
     }
 
     fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
