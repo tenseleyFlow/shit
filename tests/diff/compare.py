@@ -17,7 +17,8 @@ could then list its own results. The head fails at once with
   - a wrong result with an unknown fingerprint in a closed case: one with 100
     saved trunk runs or more, and a chance of a result not seen in them of 0.2%
     per run or less,
-  - a refusal of a case that every base run restored. --allow can accept it.
+  - a refusal, in any stage, of a case that every base run so far restored.
+    --allow can accept it.
 
 Some cases go wrong in a share of the runs of any build. When the head has more
 runs of a known result, or of a class, the case is flagged and decided by
@@ -330,6 +331,7 @@ class CaseResult:
     def __init__(self, case, record, base_rows, head_rows):
         self.case, self.record = case, record
         self.stages, self.failures, self.accepted = [], [], ""
+        self.always_restored, self.refused = True, 0  # the base runs so far, and the head runs
         self.shown = set()  # by the base runs
         self.found = {}  # on the head: {(kind, signature): runs}
         self.observed = {}
@@ -356,8 +358,10 @@ class CaseResult:
             self.found[key] = self.found.get(key, 0) + count
         self.observed.update((row["signature"], row["observed"]) for rows in wrong for row in rows)
 
-        if len(self.stages) == 1 and head["refused"] and runs == sum(base[name] for name in RIGHT):
-            message = f"restored in every base run, refused in {head['refused']} head run(s)"
+        self.always_restored &= runs == sum(base[name] for name in RIGHT)
+        self.refused += head["refused"]
+        if head["refused"] and self.always_restored:
+            message = f"restored in every base run, refused in {self.refused} head run(s)"
             if self.case in self.record.allowed:
                 self.accepted = f"{message}, #{self.record.allowed[self.case]}"
             else:

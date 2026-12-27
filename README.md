@@ -241,8 +241,8 @@ The head fails at once with
 - a class of wrong result (exit 0, partly applied, or failed without a change)
   that is not known for the case;
 - a wrong result with an unknown fingerprint in a closed case;
-- a refusal of a case that every base run restored. A case that the base restored
-  only sometimes may be refused more often.
+- a refusal, in any stage, of a case that every base run so far restored. A case
+  that the base restored only sometimes may be refused more often.
 
 A case is closed when the saved runs of trunk are enough to say that they show
 every result it has: 100 runs or more, and an estimate of 0.2% or less per run,

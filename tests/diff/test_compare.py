@@ -479,6 +479,31 @@ class AllowFileTest(unittest.TestCase):
             with self.subTest(content=content), self.assertRaises(ValueError):
                 self.load(content)
 
+    def test_a_refusal_first_seen_in_repeats_fails_there(self):
+        # One silent result that the catalog lists sends the case to repeats.
+        def flagged(base, **options):
+            return judge(base, mix(SILENT, 1), rules=varying(SILENT), **options)
+        for earlier, runs in (([], 30), ([(rows("exact", 30), mix(SILENT, 6, 30))], 100)):
+            with self.subTest(runs=runs):
+                for options in ({}, {"allowed": {CASE: 320}}):
+                    result = flagged(rows("exact", 10), **options)
+                    for stage in earlier:
+                        result.add(*stage)
+                    self.assertTrue(result.undecided)
+                    result.add(rows("exact", runs), rows("refused", runs))
+                    message = f"restored in every base run, refused in {runs} head run(s)"
+                    if options:
+                        self.assertEqual((result.problems, result.verdict), ([], f"accepted: {message}, #320"))
+                    else:
+                        self.assertEqual(result.problems, [message])
+        # A single base run of any stage that was not a restore lifts the rule.
+        for first, repeats in ((rows("exact", 10), mix(SILENT, 1, 30)), (
+            rows("exact", 9) + rows("refused", 1), rows("exact", 30),
+        )):
+            result = flagged(first)
+            result.add(repeats, rows("refused", 30))
+            self.assertEqual(result.problems, [])
+
     def test_the_repository_file_only_accepts_refusals_without_the_preload_library(self):
         allowed = load_allowed(HERE / "accepted-changes.json")
         self.assertIn("ebpf-lsm/carried-replace/hook/off/0", allowed)
