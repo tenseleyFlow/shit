@@ -413,21 +413,18 @@ async fn run(cfg: config::ResolvedConfig) -> anyhow::Result<()> {
         })
     };
 
-    // S24.D.2 — accept loop for the LD_PRELOAD shim's per-process UDS.
-    // W06.A.3 plumbs `Arc<Index>` + `Arc<ActiveCommands>` through so
-    // each notification can be resolved to a `CommandId` and
-    // journaled.
+    let shim_state = Arc::new(shim_listener::ShimState::new(
+        Arc::clone(&index),
+        Arc::clone(&blob_store),
+        Arc::clone(&active),
+        Arc::clone(&live_baseline),
+    ));
+    let (shim_drain, drain_requests) = shim_listener::ShimDrain::new(Arc::clone(&shim_state));
     let shim_handle = {
         let cfg = cfg.clone();
         let shutdown = Arc::clone(&shutdown);
-        let index = Arc::clone(&index);
-        let blob_store = Arc::clone(&blob_store);
-        let active = Arc::clone(&active);
-        let live_baseline = Arc::clone(&live_baseline);
         tokio::spawn(async move {
-            if let Err(e) =
-                shim_listener::serve(&cfg, shutdown, index, blob_store, active, live_baseline).await
-            {
+            if let Err(e) = shim_listener::serve(&cfg, shutdown, shim_state, drain_requests).await {
                 tracing::error!(err = %e, "shim listener exited");
             }
         })
@@ -461,6 +458,7 @@ async fn run(cfg: config::ResolvedConfig) -> anyhow::Result<()> {
             watch_ready_for_server,
             live_baseline_for_server,
             Arc::clone(&closing),
+            shim_drain,
             hook_tx,
             hook_rx,
         ) => r,

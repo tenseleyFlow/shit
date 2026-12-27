@@ -4,6 +4,7 @@ use crate::active_commands::ActiveCommands;
 use crate::config::ResolvedConfig;
 use crate::env_track::{self, EnvPreStash};
 use crate::helper_link::HelperLink;
+use crate::shim_listener::ShimDrain;
 use crate::stats::Stats;
 use shit_planner::{CommandId, CommandRecord, TimePoint};
 use shit_proto::{HookMessage, MAX_FRAME_SIZE, decode_frame};
@@ -35,7 +36,7 @@ const IDLE_TICK_MIN: Duration = Duration::from_millis(100);
 pub const UNWATCH_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Commands whose PostExec arrived but whose close barrier has not
-/// finished (helper flush pending, or finalization still running).
+/// finished (shim drain, helper flush or finalization still running).
 /// ctl handlers that read recent commands wait on this so a command
 /// that just ended is not missing from `shit undo` / `shit show`.
 #[derive(Default)]
@@ -151,6 +152,7 @@ pub async fn serve(
     watch_ready: Option<Arc<crate::watch_ready::WatchReadyMap>>,
     live_baseline: Arc<crate::baseline::LiveBaseline>,
     closing: Arc<ClosingCommands>,
+    shim_drain: ShimDrain,
     hook_tx: tokio::sync::mpsc::UnboundedSender<HookEnvelope>,
     mut hook_rx: tokio::sync::mpsc::UnboundedReceiver<HookEnvelope>,
 ) -> anyhow::Result<()> {
@@ -198,7 +200,7 @@ pub async fn serve(
     // One consumer for both transports (datagram socket and
     // `CtlRequest::Hook` via `hook_rx`), so every frame is handled by
     // `handle` on this task, in arrival order, with the same stats.
-    let dispatch = |msg: HookMessage, attempt: u8| {
+    let dispatch = async |msg: HookMessage, attempt: u8| {
         let started = std::time::Instant::now();
         if let Some(id) = needs_command_row(&msg)
             && !matches!(index.command_exists(id), Ok(true))
@@ -228,7 +230,9 @@ pub async fn serve(
             &active,
             helper_link.as_deref(),
             &close_ctx,
-        );
+            Some(&shim_drain),
+        )
+        .await;
         stats.note_hook_latency_us(started.elapsed().as_micros() as u64);
     };
 
@@ -237,7 +241,7 @@ pub async fn serve(
             res = sock.recv_from(&mut buf) => {
                 match res {
                     Ok((n, _peer)) => match decode_frame::<HookMessage>(&buf[..n]) {
-                        Ok(msg) => dispatch(msg, 0),
+                        Ok(msg) => dispatch(msg, 0).await,
                         Err(e) => {
                             stats.note_decode_error();
                             warn!(err = %e, len = n, "decode failed");
@@ -246,7 +250,7 @@ pub async fn serve(
                     Err(e) => warn!(err = %e, "recv_from failed"),
                 }
             }
-            Some((msg, attempt)) = hook_rx.recv() => dispatch(msg, attempt),
+            Some((msg, attempt)) = hook_rx.recv() => dispatch(msg, attempt).await,
             _ = tokio::time::sleep(tick) => {
                 if idle_disabled { continue; }
                 let idle = stats.idle_for();
@@ -405,7 +409,7 @@ fn needs_command_row(msg: &HookMessage) -> Option<CommandId> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle(
+async fn handle(
     msg: HookMessage,
     index: &Index,
     env_stash: &EnvPreStash,
@@ -414,6 +418,7 @@ fn handle(
     active: &ActiveCommands,
     helper_link: Option<&HelperLink>,
     close_ctx: &CloseCtx,
+    shim_drain: Option<&ShimDrain>,
 ) {
     let session = msg.session();
     let kind = msg.kind();
@@ -510,19 +515,20 @@ fn handle(
                     || link.send_request(&req),
                 );
             }
+            if let Some(shim) = shim_drain {
+                shim.pre_exec(command).await;
+            }
         }
         HookMessage::PostExec { seq, exit_code, .. } => {
             info!(%session, kind, seq, exit_code, "post-exec");
             let command = CommandId { session, seq: *seq };
-            // L5 (review round 5, item 2): shim notes timestamped before
-            // this frame were written under the watch, however late they
-            // are ingested.
-            close_ctx.live_baseline.close_command_watch(command, ts);
             // A replayed PostExec must not rewrite a finalized command or
             // judge its capture again.
-            let finalized = <Index as shit_planner::PlannerStore>::command_by_id(index, command)
-                .is_some_and(|existing| existing.ended_at.is_some());
-            if finalized {
+            let existing = <Index as shit_planner::PlannerStore>::command_by_id(index, command);
+            if existing
+                .as_ref()
+                .is_some_and(|record| record.ended_at.is_some())
+            {
                 warn!(%command, "ignoring PostExec for a command that already closed");
                 return;
             }
@@ -530,11 +536,20 @@ fn handle(
                 warn!(%command, "ignoring duplicate PostExec while close is pending");
                 return;
             }
-            // DR-25: drain the active map entry now that the command is
-            // closed. Tier events that arrive later no longer attribute.
-            if let Some(existing) =
-                <Index as shit_planner::PlannerStore>::command_by_id(index, command)
-            {
+            // Keep the active entry and kernel watch available until queued
+            // shim notes have resolved and journaled. A subsequent PreExec
+            // remains in the hook queue while this drain runs.
+            if let Some(shim) = shim_drain {
+                shim.drain().await;
+            }
+            let shim_cut = next_ts();
+            close_ctx
+                .live_baseline
+                .close_command_watch(command, shim_cut);
+            if let Some(existing) = existing {
+                if let Some(shim) = shim_drain {
+                    shim.seal(command, shim_cut);
+                }
                 active.remove(existing.pid, command);
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
                 // can't observe xattr changes under cap_enter
@@ -648,7 +663,18 @@ fn handle(
         }
         HookMessage::SessionClose { .. } => {
             info!(%session, kind, "session close");
-            close_ctx.live_baseline.close_session_watches(session, ts);
+            if let Some(shim) = shim_drain {
+                shim.drain().await;
+            }
+            let shim_cut = next_ts();
+            close_ctx
+                .live_baseline
+                .close_session_watches(session, shim_cut);
+            for command in active.remove_session(session) {
+                if let Some(shim) = shim_drain {
+                    shim.seal(command, shim_cut);
+                }
+            }
             if let Err(e) = index.close_session(session, ts) {
                 warn!(err = %e, "close_session failed");
             }
@@ -791,7 +817,9 @@ mod close_barrier_tests {
             &ActiveCommands::new(),
             Some(link.as_ref()),
             &ctx,
-        );
+            None,
+        )
+        .await;
         let swept = <Index as shit_planner::PlannerStore>::events_for_command(&index, cmd(30))
             .into_iter()
             .filter(|ev| {
@@ -812,7 +840,7 @@ mod close_barrier_tests {
         let dir = tempfile::tempdir().unwrap();
         let index = index_with(dir.path(), &[cmd(31)]);
         let ctx = ctx_with(&index, None, None, true);
-        let post_exec = |exit_code| {
+        let post_exec = async |exit_code| {
             handle(
                 HookMessage::PostExec {
                     session: Uuid::nil(),
@@ -827,13 +855,15 @@ mod close_barrier_tests {
                 &ActiveCommands::new(),
                 None,
                 &ctx,
-            );
+                None,
+            )
+            .await;
         };
-        post_exec(3);
+        post_exec(3).await;
         let first =
             <Index as shit_planner::PlannerStore>::command_by_id(index.as_ref(), cmd(31)).unwrap();
         std::thread::sleep(Duration::from_millis(2));
-        post_exec(99);
+        post_exec(99).await;
         let second =
             <Index as shit_planner::PlannerStore>::command_by_id(index.as_ref(), cmd(31)).unwrap();
         assert_eq!(second.exit_code, Some(3));

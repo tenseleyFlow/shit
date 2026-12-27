@@ -38,18 +38,21 @@
 use crate::active_commands::ActiveCommands;
 use crate::baseline::LiveBaseline;
 use crate::config::ResolvedConfig;
-use shit_planner::TreeOp;
 use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
 use shit_planner::inode::InodeRef;
 use shit_planner::metadata::{FileKind, FileMetadata};
+use shit_planner::{CommandId, TimePoint, TreeOp};
 use shit_proto::{ShimAck, ShimNotification, ShimPreImage, decode_shim_notification, encode_frame};
 use shit_store::{BlobStore, Index};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Hard ceiling on per-connection allocation. Matches
@@ -60,6 +63,212 @@ use tracing::{debug, info, warn};
 /// small. Connections claiming a length above this ceiling are
 /// rejected before allocation.
 const SHIM_BUF_MAX: usize = shit_proto::MAX_LARGE_FRAME_SIZE;
+const MAX_CONNECTIONS: usize = 256;
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const PENDING_PRE_EXEC_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) struct ShimState {
+    index: Arc<Index>,
+    blob_store: Arc<BlobStore>,
+    active: Arc<ActiveCommands>,
+    live_baseline: Arc<LiveBaseline>,
+    pending_pre_exec: Mutex<BTreeMap<CommandId, PendingPreExec>>,
+    ingesting: Mutex<BTreeMap<CommandId, usize>>,
+}
+
+struct ReceivedNote {
+    note: ShimNotification,
+    ts: TimePoint,
+    unlink_stat: Option<UnlinkStat>,
+    frame_size: usize,
+}
+
+struct PendingPreExec {
+    deadline: Instant,
+    notes: Vec<ReceivedNote>,
+    overflow: bool,
+}
+
+impl ShimState {
+    pub(crate) fn new(
+        index: Arc<Index>,
+        blob_store: Arc<BlobStore>,
+        active: Arc<ActiveCommands>,
+        live_baseline: Arc<LiveBaseline>,
+    ) -> Self {
+        Self {
+            index,
+            blob_store,
+            active,
+            live_baseline,
+            pending_pre_exec: Mutex::default(),
+            ingesting: Mutex::default(),
+        }
+    }
+
+    fn hold_for_pre_exec(&self, command: CommandId, received: ReceivedNote) {
+        let mut pending = self
+            .pending_pre_exec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pending.retain(|_, batch| batch.deadline > now);
+        if pending.len() >= MAX_CONNECTIONS && !pending.contains_key(&command) {
+            warn!(%command, "too many pending shim command keys; dropping note");
+            return;
+        }
+        let notes = pending.values().flat_map(|batch| &batch.notes);
+        let (count, bytes) = notes.fold((0, 0), |(count, bytes), n| {
+            (count + 1, bytes + n.frame_size)
+        });
+        let batch = pending.entry(command).or_insert_with(|| PendingPreExec {
+            deadline: now + PENDING_PRE_EXEC_TIMEOUT,
+            notes: Vec::new(),
+            overflow: false,
+        });
+        if count >= MAX_CONNECTIONS || bytes + received.frame_size > SHIM_BUF_MAX {
+            batch.overflow = true;
+        } else {
+            batch.notes.push(received);
+        }
+        drop(pending);
+        // PreExec consumes the batch after inserting its row. If the row
+        // appeared before we enqueued this note, consume the batch here.
+        if self.index.command_exists(command).unwrap_or(false)
+            && let Some(batch) = self.take_pending(command)
+        {
+            self.ingest_pending(command, batch);
+        }
+    }
+
+    fn take_pending(&self, command: CommandId) -> Option<PendingPreExec> {
+        self.pending_pre_exec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&command)
+    }
+
+    fn ingest_pending(&self, command: CommandId, batch: PendingPreExec) {
+        for received in batch.notes {
+            self.ingest(received, Resolution::Command(command));
+        }
+        if batch.overflow {
+            journal_gap_once(&self.index, command, GapCause::PendingOverflow, || {
+                "the shim could not hold every notification until the command started".into()
+            });
+        }
+    }
+
+    fn ingest(&self, received: ReceivedNote, resolution: Resolution) {
+        let command = match resolution {
+            Resolution::Command(command) => {
+                let mut ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
+                if closed_key_cached(command, std::time::SystemTime::now()) == Some(true) {
+                    drop(ingesting);
+                    return ingest_late_note(
+                        &received.note,
+                        command,
+                        received.ts,
+                        &self.index,
+                        &self.live_baseline,
+                    );
+                }
+                *ingesting.entry(command).or_default() += 1;
+                Some(command)
+            }
+            Resolution::Closed(command) => {
+                return ingest_late_note(
+                    &received.note,
+                    command,
+                    received.ts,
+                    &self.index,
+                    &self.live_baseline,
+                );
+            }
+            Resolution::Pending(command) => return self.hold_for_pre_exec(command, received),
+            Resolution::Unattributed => None,
+        };
+        ingest_notification(
+            &received.note,
+            command,
+            received.ts,
+            received.unlink_stat,
+            &self.index,
+            &self.blob_store,
+            &self.live_baseline,
+        );
+        if let Some(command) = command {
+            let mut ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                ingesting.entry(command)
+            {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    fn seal(&self, command: CommandId, at: TimePoint) {
+        let still_writing = {
+            let ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
+            cache_closed_key(command, at.wallclock_unix_nanos);
+            ingesting.contains_key(&command)
+        };
+        if still_writing {
+            journal_gap_once(&self.index, command, GapCause::CloseDrain, || {
+                "a shim notification was still being journaled when the command finished".into()
+            });
+        }
+    }
+}
+
+pub(crate) struct ShimDrain {
+    requests: mpsc::Sender<DrainRequest>,
+    state: Arc<ShimState>,
+}
+
+pub(crate) struct DrainRequest {
+    deadline: Instant,
+    done: oneshot::Sender<()>,
+}
+
+impl ShimDrain {
+    pub(crate) fn new(state: Arc<ShimState>) -> (Self, mpsc::Receiver<DrainRequest>) {
+        let (requests, receiver) = mpsc::channel(1);
+        (Self { requests, state }, receiver)
+    }
+
+    pub(crate) async fn pre_exec(&self, command: CommandId) {
+        if let Some(batch) = self.state.take_pending(command)
+            && let Err(e) = tokio::task::spawn_blocking({
+                let state = Arc::clone(&self.state);
+                move || state.ingest_pending(command, batch)
+            })
+            .await
+        {
+            warn!(%command, err = %e, "processing shim notes held for PreExec failed");
+        }
+    }
+
+    pub(crate) async fn drain(&self) {
+        let (done, finished) = oneshot::channel();
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        if let Ok(Ok(())) = tokio::time::timeout_at(
+            deadline,
+            self.requests.send(DrainRequest { deadline, done }),
+        )
+        .await
+        {
+            let _ = tokio::time::timeout_at(deadline, finished).await;
+        }
+    }
+
+    pub(crate) fn seal(&self, command: CommandId, at: TimePoint) {
+        self.state.seal(command, at);
+    }
+}
 
 /// Listen on the shim socket inside `$XDG_RUNTIME_DIR/shit/shim.sock`,
 /// serving each accepted connection on its own tokio task. Returns when
@@ -67,10 +276,8 @@ const SHIM_BUF_MAX: usize = shit_proto::MAX_LARGE_FRAME_SIZE;
 pub async fn serve(
     cfg: &ResolvedConfig,
     shutdown: Arc<Notify>,
-    index: Arc<Index>,
-    blob_store: Arc<BlobStore>,
-    active: Arc<ActiveCommands>,
-    live_baseline: Arc<LiveBaseline>,
+    state: Arc<ShimState>,
+    mut requests: mpsc::Receiver<DrainRequest>,
 ) -> anyhow::Result<()> {
     let sock_path = shim_socket_path(cfg);
     if let Some(parent) = sock_path.parent() {
@@ -79,27 +286,23 @@ pub async fn serve(
     if Path::new(&sock_path).exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
-    let listener = UnixListener::bind(&sock_path)?;
+    let raw_listener = UnixListener::bind(&sock_path)?.into_std()?;
+    let listener = UnixListener::from_std(raw_listener.try_clone()?)?;
     use std::os::unix::fs::PermissionsExt;
     // 0o600 — only the daemon's user (the only user that should be
     // running their LD_PRELOAD shim'd commands) can write here.
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     info!(path = %sock_path.display(), "shim listener listening");
 
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            res = listener.accept() => match res {
-                Ok((stream, _addr)) => {
-                    let index = Arc::clone(&index);
-                    let blob_store = Arc::clone(&blob_store);
-                    let active = Arc::clone(&active);
-                    let live_baseline = Arc::clone(&live_baseline);
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_one(stream, index, blob_store, active, live_baseline).await {
-                            debug!(err = %e, "shim client errored");
-                        }
-                    });
-                }
+            Some(request) = requests.recv() => drain_listener(&raw_listener, &state, &mut connections, request).await,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                report_connection_result(result);
+            }
+            res = listener.accept(), if connections.len() < MAX_CONNECTIONS => match res {
+                Ok((stream, _addr)) => start_connection(&mut connections, stream, &state),
                 Err(e) => {
                     warn!(err = %e, "shim accept failed");
                 }
@@ -113,15 +316,62 @@ pub async fn serve(
     }
 }
 
+fn start_connection(
+    connections: &mut JoinSet<anyhow::Result<()>>,
+    stream: UnixStream,
+    state: &Arc<ShimState>,
+) {
+    connections.spawn(handle_one(stream, Arc::clone(state)));
+}
+
+fn report_connection_result(result: Result<anyhow::Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => debug!(err = %e, "shim client errored"),
+        Err(e) => warn!(err = %e, "shim connection task failed"),
+    }
+}
+
+async fn drain_listener(
+    listener: &std::os::unix::net::UnixListener,
+    state: &Arc<ShimState>,
+    connections: &mut JoinSet<anyhow::Result<()>>,
+    request: DrainRequest,
+) {
+    while let Some(result) = connections.try_join_next() {
+        report_connection_result(result);
+    }
+    // Consult the kernel accept queue directly. The Tokio reactor may have
+    // received the hook wakeup before it sees readiness on the shim socket.
+    while connections.len() < MAX_CONNECTIONS && Instant::now() < request.deadline {
+        match listener.accept() {
+            Ok((stream, _)) => match stream
+                .set_nonblocking(true)
+                .and_then(|()| UnixStream::from_std(stream))
+            {
+                Ok(stream) => start_connection(connections, stream, state),
+                Err(e) => warn!(err = %e, "could not register queued shim connection"),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => {
+                warn!(err = %e, "shim accept failed during drain");
+                break;
+            }
+        }
+    }
+    // Already accepted streams may still be reading or writing to the journal.
+    // On timeout, leave the tasks alive so they can ACK and classify late frames.
+    while let Ok(Some(result)) =
+        tokio::time::timeout_at(request.deadline, connections.join_next()).await
+    {
+        report_connection_result(result);
+    }
+    let _ = request.done.send(());
+}
+
 /// Per-connection handler. One notification → resolve/reserve order →
 /// ack → best-effort ingest → close.
-async fn handle_one(
-    mut stream: UnixStream,
-    index: Arc<Index>,
-    blob_store: Arc<BlobStore>,
-    active: Arc<ActiveCommands>,
-    live_baseline: Arc<LiveBaseline>,
-) -> anyhow::Result<()> {
+async fn handle_one(mut stream: UnixStream, state: Arc<ShimState>) -> anyhow::Result<()> {
     // W06.A.4.1: dynamic-allocation buffer. Read the 4-byte u32 BE
     // length prefix exactly, then allocate a buffer sized to the
     // declared frame and `read_exact` the body. Wire format:
@@ -185,12 +435,32 @@ async fn handle_one(
             return Ok(());
         }
     }
-    let total = frame_total;
-    if total == 0 {
-        return Ok(());
-    }
-    let note: ShimNotification = match decode_shim_notification(&buf[..total]) {
-        Ok(n) => n,
+    // Stamp a complete frame before dispatching potentially slow file and
+    // index operations to the blocking pool, and before any ACK.
+    let ts = crate::server::next_ts();
+    let prepared = tokio::task::spawn_blocking({
+        let state = Arc::clone(&state);
+        move || {
+            let note = decode_shim_notification(&buf)?;
+            let unlink_stat = pre_syscall_unlink_stat(&note);
+            // Resolve before ACK so that unkeyed senders are still alive
+            // for the ancestry walk, and lstat before the real unlink runs.
+            let key = trusted_key(&note, peer_uid);
+            let resolution = resolve_command(note.pid, key, &state.active, &state.index);
+            Ok((
+                ReceivedNote {
+                    note,
+                    ts,
+                    unlink_stat,
+                    frame_size: frame_total,
+                },
+                resolution,
+            ))
+        }
+    })
+    .await?;
+    let (received, resolution) = match prepared {
+        Ok(prepared) => prepared,
         // L5: a shell started before an upgrade still has the old shim
         // loaded. Say so by name; its notifications cannot be read.
         Err(shit_proto::DecodeError::UnsupportedVersion(got)) => {
@@ -205,14 +475,21 @@ async fn handle_one(
             // command before acking (the caller may exit right after),
             // then ack Allow. Acks are version-1 frames, which every shim
             // reads, so the old shim does not wait out its timeout.
-            let command = peer_pid.and_then(|p| active.resolve_by_descendant(p));
+            let command = tokio::task::spawn_blocking({
+                let state = Arc::clone(&state);
+                move || peer_pid.and_then(|p| state.active.resolve_by_descendant(p))
+            })
+            .await?;
             if let Ok(frame) = encode_frame(&ShimAck::Allow) {
                 let _ = stream.write_all(&frame).await;
             }
             if let Some(command) = command {
-                journal_gap_once(&index, command, GapCause::OtherShimWire, || {
-                    other_wire_gap_detail(got)
-                });
+                tokio::task::spawn_blocking(move || {
+                    journal_gap_once(&state.index, command, GapCause::OtherShimWire, || {
+                        other_wire_gap_detail(got)
+                    });
+                })
+                .await?;
             }
             return Ok(());
         }
@@ -221,80 +498,17 @@ async fn handle_one(
             return Ok(());
         }
     };
-    debug!(
-        pid = note.pid,
-        syscall = %note.syscall,
-        arg = %note.arg,
-        has_pre_image = note.pre_image.is_some(),
-        command_key = ?note.command_key,
-        "shim pre-mutation"
-    );
-
-    // The shim notifies before the real unlink runs, so the path still
-    // exists here. Stat it first: a slow `resolve_by_descendant` below
-    // (a deep chain on a loaded host) can outlast the shim's 50 ms ack
-    // timeout, after which the syscall has run and the path is gone. By
-    // ingest time only the wire's Regular default would be left.
-    let unlink_stat = pre_syscall_unlink_stat(&note);
-
-    // Resolve the command BEFORE acking. The shim returns to the
-    // calling process immediately after we ack, the real syscall
-    // fires, and the process (e.g. `install` invoked by `make`) often
-    // terminates within milliseconds. A note with a command key does
-    // not need the sender alive (R8, #210). One without a key falls
-    // back to the pid walk, which needs every ancestor alive, so it
-    // runs here while the shim is still waiting for the ack.
-    //
-    // Reserve journal order before allowing the intercepted syscall to
-    // run. Ingestion itself remains fail-open and happens after the ACK,
-    // but later helper/shim events can no longer overtake this pre-
-    // mutation snapshot in the planner's logical clock. L5 (review round
-    // 5, item 2): reserved before the pid resolution. The watch check
-    // compares it with the command's PostExec: a note stamped earlier was
-    // sent while the kernel tier watched, however late it is ingested.
-    let ingest_ts = crate::server::next_ts();
-    let key = trusted_key(&note, peer_uid);
-    // R8 review, item 6: the key check reads SQLite and the pid walk
-    // reads /proc or libproc. Neither runs on a runtime worker.
-    let resolution = {
-        let (active, index, pid) = (Arc::clone(&active), Arc::clone(&index), note.pid);
-        tokio::task::spawn_blocking(move || resolve_command(pid, key, &active, &index))
-            .await
-            .unwrap_or_else(|e| {
-                warn!(err = %e, pid = note.pid, "shim note resolution task failed");
-                Resolution::Unattributed
-            })
-    };
-
-    let mut ingest = Some(|| match resolution {
-        Resolution::Closed(command) => {
-            ingest_late_note(&note, command, ingest_ts, &index, &live_baseline);
-        }
-        Resolution::Command(command) => ingest_notification(
-            &note,
-            Some(command),
-            ingest_ts,
-            unlink_stat,
-            &index,
-            &blob_store,
-            &live_baseline,
-        ),
-        Resolution::Unattributed => ingest_notification(
-            &note,
-            None,
-            ingest_ts,
-            unlink_stat,
-            &index,
-            &blob_store,
-            &live_baseline,
-        ),
-    });
+    let pid = received.note.pid;
+    let evidence = received.note.obs.is_some();
+    debug!(pid, syscall = %received.note.syscall, arg = %received.note.arg,
+        has_pre_image = received.note.pre_image.is_some(), command_key = ?received.note.command_key,
+        "shim pre-mutation");
+    let mut received = Some(received);
     // A caller can issue PostExec as soon as its last syscall returns.
     // Journal an evidence note before acknowledging it to that caller.
-    if note.obs.is_some()
-        && let Some(ingest) = ingest.take()
-    {
-        ingest();
+    if evidence && let Some(received) = received.take() {
+        let state = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || state.ingest(received, resolution)).await?;
     }
     // Ack ordinary notes before ingesting their pre-images.
     let ack = ShimAck::Allow;
@@ -305,11 +519,11 @@ async fn handle_one(
     // early would silently drop the event (macOS create/overwrite
     // smokes regressed on this under slow pid resolution).
     if let Err(e) = stream.write_all(&frame).await {
-        debug!(err = %e, pid = note.pid, "shim ack write failed; ingesting anyway");
+        debug!(err = %e, pid, "shim ack write failed; ingesting anyway");
     }
 
-    if let Some(ingest) = ingest {
-        ingest();
+    if let Some(received) = received {
+        tokio::task::spawn_blocking(move || state.ingest(received, resolution)).await?;
     }
     Ok(())
 }
@@ -323,6 +537,8 @@ pub(crate) enum Resolution {
     /// superseded by a newer command of its session, when the note
     /// arrived. See [`ingest_late_note`].
     Closed(shit_planner::events::CommandId),
+    /// A trusted key belongs to a newer command whose PreExec has not run yet.
+    Pending(CommandId),
     /// Neither the key nor the pid ancestry names a command.
     Unattributed,
 }
@@ -365,7 +581,8 @@ fn trusted_key(
 /// - A key for a command that closed, or that a newer command of its
 ///   session superseded, less than [`LATE_KEY_WINDOW`] ago is
 ///   [`Resolution::Closed`].
-/// - Any other key (unknown, too old, a dead shell's open command) is
+/// - A key for a future command of a known session waits for its PreExec.
+/// - Any other key (unrecognized session, too old, a dead shell's open command) is
 ///   ignored and the note falls back to the pid walk.
 /// - A live sender whose ancestry reaches another session's shell
 ///   (tmux started from a hooked shell, then used from another) goes to
@@ -408,6 +625,7 @@ pub(crate) fn resolve_command(
             }
             Resolution::Closed(command)
         }
+        KeyState::AwaitingPreExec => Resolution::Pending(command),
         KeyState::Unusable => unusable(),
     }
 }
@@ -462,6 +680,7 @@ enum KeyState {
     /// It closed, or was superseded, within [`LATE_KEY_WINDOW`], at
     /// this wall time when known.
     RecentlyClosed(Option<u64>),
+    AwaitingPreExec,
     /// Unknown, closed too long ago, or open on a shell that is gone.
     Unusable,
 }
@@ -475,6 +694,12 @@ fn judge_key(
 ) -> KeyState {
     use shit_planner::PlannerStore;
     let Some(record) = index.command_by_id(command) else {
+        if index
+            .latest_command_for_session(command.session)
+            .is_some_and(|latest| latest.command.seq < command.seq)
+        {
+            return KeyState::AwaitingPreExec;
+        }
         return KeyState::Unusable;
     };
     let closed_recently = |closed_unix_nanos: u64| {
@@ -653,6 +878,10 @@ enum GapCause {
     LateNote,
     /// A shim of another wire version wrote for the command.
     OtherShimWire,
+    /// A fully received note could not be journaled before the close cutoff.
+    CloseDrain,
+    /// Some notifications waiting for PreExec exceeded the queue budget.
+    PendingOverflow,
 }
 
 type GapSet = std::collections::HashSet<(shit_planner::events::CommandId, GapCause)>;
@@ -2244,10 +2473,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             handle_one(
                 stream,
-                index,
-                blob_store,
-                active,
-                Arc::new(LiveBaseline::new()),
+                Arc::new(ShimState::new(
+                    index,
+                    blob_store,
+                    active,
+                    Arc::new(LiveBaseline::new()),
+                )),
             )
             .await
             .unwrap();
@@ -2263,6 +2494,110 @@ mod tests {
         .await
         .unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_journals_queued_note_and_holds_the_next_command_key() {
+        use std::io::Write;
+
+        let (tmp, index, command) = keyed_fixture(false);
+        let pid = std::process::id();
+        let active = Arc::new(ActiveCommands::new());
+        active.insert(pid, command);
+        let state = Arc::new(ShimState::new(
+            Arc::clone(&index),
+            fresh_blob_store(tmp.path()),
+            active,
+            Arc::new(LiveBaseline::new()),
+        ));
+        let next = CommandId {
+            seq: command.seq + 1,
+            ..command
+        };
+        let sock = tmp.path().join("drain.sock");
+        let listener = UnixListener::bind(&sock).unwrap().into_std().unwrap();
+        let paths = [tmp.path().join("current"), tmp.path().join("next")];
+        for (key, path) in [command, next].into_iter().zip(&paths) {
+            let mut note = mkfifo_note(pid, path.to_str().unwrap());
+            note.command_key = Some(key_of(key));
+            StdUnixStream::connect(&sock)
+                .unwrap()
+                .write_all(&shit_proto::encode_shim_frame(&note).unwrap())
+                .unwrap();
+        }
+        let (done, finished) = oneshot::channel();
+        drain_listener(
+            &listener,
+            &state,
+            &mut JoinSet::new(),
+            DrainRequest {
+                deadline: Instant::now() + Duration::from_secs(2),
+                done,
+            },
+        )
+        .await;
+        finished.await.unwrap();
+        let current = kinds_of(&index, command);
+        assert!(
+            matches!(current.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path, .. })] if path == &paths[0]),
+            "{current:?}"
+        );
+
+        put_keyed_command(&index, next, pid, now_nanos(), None);
+        let (shim, _requests) = ShimDrain::new(state);
+        shim.pre_exec(next).await;
+        let later = kinds_of(&index, next);
+        assert!(
+            matches!(later.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path, .. })] if path == &paths[1]),
+            "{later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_leaves_a_partial_frame_to_be_acked_and_classified_late() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (tmp, index, command) = keyed_fixture(false);
+        let state = Arc::new(ShimState::new(
+            Arc::clone(&index),
+            fresh_blob_store(tmp.path()),
+            Arc::new(ActiveCommands::new()),
+            Arc::new(LiveBaseline::new()),
+        ));
+        let sock = tmp.path().join("partial.sock");
+        let listener = UnixListener::bind(&sock).unwrap().into_std().unwrap();
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let mut note = mkfifo_note(exited_pid(), tmp.path().join("late").to_str().unwrap());
+        note.command_key = Some(key_of(command));
+        let frame = shit_proto::encode_shim_frame(&note).unwrap();
+        client.write_all(&frame[..4]).await.unwrap();
+
+        let (done, _) = oneshot::channel();
+        let mut connections = JoinSet::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            drain_listener(
+                &listener,
+                &state,
+                &mut connections,
+                DrainRequest {
+                    deadline: Instant::now() + DRAIN_TIMEOUT,
+                    done,
+                },
+            ),
+        )
+        .await
+        .expect("an incomplete frame delayed the close");
+        assert_eq!(connections.len(), 1);
+        state.seal(command, crate::server::next_ts());
+        client.write_all(&frame[4..]).await.unwrap();
+        connections.join_next().await.unwrap().unwrap().unwrap();
+        let mut ack = Vec::new();
+        client.read_to_end(&mut ack).await.unwrap();
+        assert!(matches!(decode_frame(&ack).unwrap(), ShimAck::Allow));
+        let kinds = kinds_of(&index, command);
+        assert!(has_gap(&kinds), "{kinds:?}");
+        assert_eq!(kinds.len(), 1);
     }
 
     /// R8 (#251): the peer's uid is readable after the peer hung up, as a
@@ -2751,9 +3086,12 @@ mod tests {
         let live_baseline = Arc::new(LiveBaseline::new());
         let _accept = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_one(stream, index, blob_store, active, live_baseline)
-                .await
-                .unwrap();
+            handle_one(
+                stream,
+                Arc::new(ShimState::new(index, blob_store, active, live_baseline)),
+            )
+            .await
+            .unwrap();
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3707,10 +4045,12 @@ mod tests {
             let theirs = UnixStream::from_std(theirs).unwrap();
             rt.spawn(handle_one(
                 theirs,
-                index,
-                blobs,
-                active,
-                Arc::new(LiveBaseline::new()),
+                Arc::new(ShimState::new(
+                    index,
+                    blobs,
+                    active,
+                    Arc::new(LiveBaseline::new()),
+                )),
             ))
         };
         let mut ours = ours;
