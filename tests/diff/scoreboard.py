@@ -30,6 +30,7 @@ PROFILES = (
 )
 CONFIGS = tuple(itertools.product(("hook", "preload", "static"), ("off", "on")))
 OUTCOMES = ("exact", "dir-mtime", "refused", "wrong")
+WRONG_KINDS = ("silent", "partial", "unchanged")
 
 
 def fixtures(profile):
@@ -227,10 +228,18 @@ class OutcomeResult:
 
 @dataclass(frozen=True)
 class VaryingResult:
-    """A case whose outcome class differs between runs of one build."""
+    """A case whose outcome differs between runs of one build: what was
+    observed, with the kind and the fingerprint of every wrong result."""
     issue: int
     outcomes: frozenset[str]
+    fingerprints: frozenset[str]
     note: str
+
+
+def are_fingerprints(values):
+    return isinstance(values, list) and bool(values) and all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in values
+    )
 
 
 def one_line(note):
@@ -245,20 +254,25 @@ def load_known(path):
         for case, rule in cases.items():
             if isinstance(rule, dict) and "outcomes" in rule:
                 outcomes = rule["outcomes"]
+                right = set(OUTCOMES) - {"wrong"}
                 if (
-                    set(rule) != {"outcomes", "note"}
+                    set(rule) != {"outcomes", "fingerprints", "note"}
                     or not isinstance(outcomes, list)
                     or len(set(outcomes)) != len(outcomes)
-                    or len(outcomes) < 2
-                    or "wrong" not in outcomes
-                    or not set(outcomes) <= set(OUTCOMES)
+                    or not set(outcomes) & right
+                    or not set(outcomes) & set(WRONG_KINDS)
+                    or not set(outcomes) <= right | set(WRONG_KINDS)
+                    or not are_fingerprints(rule["fingerprints"])
+                    or len(set(rule["fingerprints"])) != len(rule["fingerprints"])
                     or case not in CASE_IDS
                     or not one_line(rule["note"])
                 ):
                     raise ValueError(f"invalid varying outcomes for {case!r}")
                 if case in known:
                     raise ValueError(f"duplicate known failure for {case!r}")
-                known[case] = VaryingResult(int(issue), frozenset(outcomes), rule["note"].strip())
+                known[case] = VaryingResult(
+                    int(issue), frozenset(outcomes), frozenset(rule["fingerprints"]), rule["note"].strip(),
+                )
                 continue
 
             if isinstance(rule, dict) and "outcome" in rule:
@@ -286,10 +300,7 @@ def load_known(path):
                     raise ValueError(f"invalid exact fingerprint note for {case!r}")
                 metadata["note"] = rule["note"]
                 fingerprints = rule["fingerprints"]
-            if not isinstance(fingerprints, list) or not fingerprints or not all(
-                isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint)
-                for fingerprint in fingerprints
-            ):
+            if not are_fingerprints(fingerprints):
                 raise ValueError(f"invalid known failure fingerprints for {case!r}")
             exact = known.setdefault(case, {})
             if not isinstance(exact, dict):
@@ -307,11 +318,14 @@ def gate_result(case, report, after, known, fixture):
     if isinstance(rule, VaryingResult):
         entry = {"issue": rule.issue, "note": rule.note}
         if outcome == "wrong":
+            outcome = wrong_kind(report)
             observed = observation(report, after, fixture)
             entry.update(signature=digest(observed), observed=observed)
-        if outcome in rule.outcomes:
-            return entry, None
-        return entry, f"expected {' or '.join(sorted(rule.outcomes))} for #{rule.issue}, observed {outcome}"
+        if outcome not in rule.outcomes:
+            return entry, f"expected {' or '.join(sorted(rule.outcomes))} for #{rule.issue}, observed {outcome}"
+        if "signature" in entry and entry["signature"] not in rule.fingerprints:
+            return {**entry, "issue": None}, f"unrecognized wrong result {entry['signature']}"
+        return entry, None
     if outcome != "wrong":
         if rule is None:
             return {}, None
@@ -332,9 +346,6 @@ def gate_result(case, report, after, known, fixture):
         entry.update(rule[fingerprint])
         return entry, None
     return entry, f"unrecognized wrong result {fingerprint}"
-
-
-WRONG_KINDS = ("silent", "partial", "unchanged")
 
 
 def wrong_kind(report):
@@ -492,7 +503,7 @@ def main():
     finally:
         batch.close()
         lines = table(batch.rows)
-        by_class = sum(isinstance(known.get(case.id), (OutcomeResult, VaryingResult)) for case in cases)
+        by_class = sum(isinstance(known.get(case.id), OutcomeResult) for case in cases)
         lines += [
             "", f"The gate checks only the outcome class for {by_class} cases.",
             f"{len(batch.rows)} runs in {batch.seconds:.0f} s, load average {batch.info['load']}.",

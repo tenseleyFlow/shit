@@ -312,7 +312,8 @@ def report(results, allowed, tolerance):
     inside = [r for r in results if r.wrong]
     if inside:
         lines += [
-            "", "Wrong on both builds, with other damage or in other numbers. The entries are those of the worst run of each build. "
+            "", "Wrong on both builds, with other damage or in other numbers. "
+            "The entries are those of the worst run of each build. "
             "A distance is missing entries / wrong entries / wrong fields.", "",
             "| Case | Further from the original | Wrong only in head | Wrong only in base "
             "| Base runs by distance | Head runs by distance |",

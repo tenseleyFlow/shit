@@ -18,7 +18,7 @@ from scoreboard import VaryingResult, digest, load_known
 
 CASE = "ebpf-lsm/implicit/hook/off/0"
 RENAME_OVER = "ebpf-lsm/rename-over/preload/off/19"
-VARYING = {CASE: VaryingResult(318, frozenset({"exact", "wrong"}), "Varies on hasu.")}
+VARYING = {CASE: VaryingResult(318, frozenset({"exact", "partial"}), frozenset(), "Varies on hasu.")}
 
 
 def path(name):

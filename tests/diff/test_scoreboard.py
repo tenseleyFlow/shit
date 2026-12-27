@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from scoreboard import (
-    GATED_TIERS, REVIEW_SEQUENCES, SUITES, FixtureIdentities, OutcomeResult, VaryingResult, damage,
+    GATED_TIERS, HERE, REVIEW_SEQUENCES, SUITES, FixtureIdentities, OutcomeResult, VaryingResult, damage,
     digest, gate_result, load_known, observation, observed_values, table, wrong_kind,
 )
 
@@ -15,6 +15,7 @@ FIXTURE = FixtureIdentities(1000, 100, 1, frozenset({2049}))
 HOSTED = FixtureIdentities(1001, 1001, 4, frozenset({4097}))
 VARIABLE_CASE = "ebpf-lsm/mixed/preload/off/19"
 NOTE = "Two hasu runs recorded different partial restores."
+SHIPPED = load_known(HERE / "known-failures.json")
 OUTCOME_RULE = {"outcome": "wrong", "note": NOTE}
 WRONG = {
     "outcome": "wrong",
@@ -171,33 +172,60 @@ class KnownFailuresTest(unittest.TestCase):
 
 class VaryingOutcomesTest(unittest.TestCase):
     CASE = "ebpf-lsm/nested-newer/hook/off/0"
-    RULE = {"outcomes": ["refused", "wrong"], "note": NOTE}
+    AFTER = {"66696c65": {"content": "x"}}
+    SEEN = digest(observation(WRONG, AFTER, FIXTURE))
+    RULE = {"outcomes": ["refused", "silent"], "fingerprints": [SEEN], "note": NOTE}
 
     def load(self, issues):
         return KnownFailuresTest.load(self, issues)
 
-    def test_accepts_only_the_listed_classes(self):
+    def test_accepts_only_what_was_observed(self):
         known = self.load({"318": {self.CASE: self.RULE}})
-        self.assertEqual(known[self.CASE], VaryingResult(318, frozenset({"refused", "wrong"}), NOTE))
-        entry, problem = gate_result(self.CASE, WRONG, {"66696c65": {"content": "x"}}, known, FIXTURE)
+        self.assertEqual(
+            known[self.CASE], VaryingResult(318, frozenset({"refused", "silent"}), frozenset({self.SEEN}), NOTE),
+        )
+        entry, problem = gate_result(self.CASE, WRONG, self.AFTER, known, FIXTURE)
         self.assertIsNone(problem)
-        self.assertEqual(entry["issue"], 318)
-        self.assertIn("signature", entry)
+        self.assertEqual((entry["issue"], entry["signature"]), (318, self.SEEN))
         self.assertIsNone(gate_result(self.CASE, {"outcome": "refused"}, {}, known, None)[1])
         for outcome in ("exact", "dir-mtime"):
             problem = gate_result(self.CASE, {"outcome": outcome}, {}, known, None)[1]
-            self.assertIn("expected refused or wrong", problem)
+            self.assertIn("expected refused or silent", problem)
+        partial = {**WRONG, "undo_status": 1, "post_to_after": WRONG["before_to_after"]}
+        self.assertIn("observed partial", gate_result(self.CASE, partial, self.AFTER, known, FIXTURE)[1])
+
+    def test_an_unrelated_missing_file_is_not_a_known_result(self):
+        for case, change in (
+            ("ebpf-lsm/repeat-path.3/hook/off/19", {"undo_status": 0}),
+            ("ebpf-lsm/implicit/hook/off/0", {"undo_status": 0}),
+            ("ebpf-lsm/implicit/hook/off/0", {"undo_status": 1, "post_to_after": WRONG["before_to_after"]}),
+        ):
+            report = {**WRONG, "before_to_after": [{"path": "666f6f", "fields": ["missing"]}], **change}
+            with self.subTest(case=case, status=report["undo_status"]):
+                self.assertIsNotNone(gate_result(case, report, {}, SHIPPED, FIXTURE)[1])
+
+    def test_shipped_rules_name_what_each_configuration_did(self):
+        restored = {"outcome": "dir-mtime"}
+        self.assertIsNotNone(gate_result("ebpf-lsm/nested/hook/off/0", restored, {}, SHIPPED, None)[1])
+        self.assertIsNone(gate_result("ebpf-lsm/nested/static/off/0", restored, {}, SHIPPED, None)[1])
+        self.assertEqual(len(SHIPPED["ebpf-lsm/nested/hook/off/0"]), 2)
 
     def test_rejects_rules_that_name_no_variation_or_no_evidence(self):
         for rule in (
-            {**self.RULE, "outcomes": ["wrong"]},
+            {**self.RULE, "outcomes": ["silent"]},
+            {**self.RULE, "outcomes": ["silent", "partial"]},
             {**self.RULE, "outcomes": ["exact", "refused"]},
-            {**self.RULE, "outcomes": ["wrong", "wrong"]},
-            {**self.RULE, "outcomes": ["wrong", "error"]},
-            {**self.RULE, "outcomes": "wrong"},
+            {**self.RULE, "outcomes": ["silent", "silent"]},
+            {**self.RULE, "outcomes": ["refused", "wrong"]},
+            {**self.RULE, "outcomes": ["refused", "silent", "error"]},
+            {**self.RULE, "outcomes": "silent"},
+            {**self.RULE, "fingerprints": []},
+            {**self.RULE, "fingerprints": ["*"]},
+            {**self.RULE, "fingerprints": [self.SEEN, self.SEEN]},
             {**self.RULE, "note": ""},
             {**self.RULE, "extra": 1},
-            {"outcomes": ["refused", "wrong"]},
+            {"outcomes": ["refused", "silent"], "note": NOTE},
+            {"outcomes": ["refused", "silent"], "fingerprints": [self.SEEN]},
         ):
             with self.subTest(rule=rule), self.assertRaises(ValueError):
                 self.load({"318": {self.CASE: rule}})
