@@ -19,7 +19,7 @@ struct Entry {
     stat: ProbeStat,
     // The live spelling of an existing entry, including a renamed subtree.
     backing: Option<PathBuf>,
-    hash: Option<BlobHash>,
+    restored_content: Option<(InodeRef, BlobHash)>,
     link: Option<PathBuf>,
 }
 
@@ -82,17 +82,43 @@ impl<'a> ProjectedState<'a> {
     }
 
     fn key_with_leaf(&self, path: &Path, follow_leaf: bool) -> io::Result<PathBuf> {
+        self.resolve_key(path, follow_leaf, false)
+    }
+
+    pub(crate) fn verify_parent_links(&self, path: &Path) -> io::Result<()> {
+        // Implicit parent creation hits the symlink itself, so its target
+        // must already be a directory in the projected tree.
+        self.resolve_key(path, false, true).map(|_| ())
+    }
+
+    fn resolve_key(
+        &self,
+        path: &Path,
+        follow_leaf: bool,
+        require_directory_links: bool,
+    ) -> io::Result<PathBuf> {
         if !self.live.may_alias_paths() {
             return Ok(path.to_path_buf());
         }
         if path.is_absolute() {
-            self.resolve(path, follow_leaf, 0)
+            self.resolve(path, follow_leaf, require_directory_links, 0)
         } else {
-            self.resolve(&std::env::current_dir()?.join(path), follow_leaf, 0)
+            self.resolve(
+                &std::env::current_dir()?.join(path),
+                follow_leaf,
+                require_directory_links,
+                0,
+            )
         }
     }
 
-    fn resolve(&self, path: &Path, follow_leaf: bool, depth: u8) -> io::Result<PathBuf> {
+    fn resolve(
+        &self,
+        path: &Path,
+        follow_leaf: bool,
+        require_directory_links: bool,
+        depth: u8,
+    ) -> io::Result<PathBuf> {
         if depth >= 40 {
             return Err(io::Error::other("too many symbolic links"));
         }
@@ -114,8 +140,21 @@ impl<'a> ProjectedState<'a> {
                                 return Err(io::Error::other("unknown projected symlink target"));
                             }
                         };
-                        key.pop();
-                        key = self.resolve(&key.join(target), true, depth + 1)?;
+                        let through_link = key.parent().unwrap().join(target);
+                        let resolved =
+                            self.resolve(&through_link, true, require_directory_links, depth + 1)?;
+                        if require_directory_links
+                            && parts.peek().is_some()
+                            && !self
+                                .entry_at_key(&resolved)?
+                                .is_some_and(|entry| is_dir(&entry.stat))
+                        {
+                            return Err(io::Error::other(format!(
+                                "parent symlink {} does not resolve to a directory",
+                                key.display()
+                            )));
+                        }
+                        key = resolved;
                         self.followed_alias.set(true);
                     }
                 }
@@ -211,6 +250,12 @@ impl<'a> ProjectedState<'a> {
         self.followed_alias.get()
     }
 
+    pub(crate) fn has_live_replacement(&self, path: &Path, inode: InodeRef) -> bool {
+        self.entry(path).is_ok_and(|entry| {
+            entry.is_some_and(|entry| entry.backing.is_some() && entry.stat.inode != inode)
+        })
+    }
+
     fn entry(&self, path: &Path) -> io::Result<Option<Entry>> {
         self.entry_at_key(&self.key(path)?)
     }
@@ -238,7 +283,7 @@ impl<'a> ProjectedState<'a> {
         Ok(self.backing_stat(&backing)?.map(|stat| Entry {
             stat,
             backing: Some(backing),
-            hash: None,
+            restored_content: None,
             link: None,
         }))
     }
@@ -298,7 +343,7 @@ impl<'a> ProjectedState<'a> {
             .collect()
     }
 
-    fn create(&mut self, path: &Path, mode: u32, hash: Option<BlobHash>) {
+    fn create(&mut self, path: &Path, mode: u32, restored_content: Option<(InodeRef, BlobHash)>) {
         self.next_inode += 1;
         let device = path
             .parent()
@@ -324,7 +369,7 @@ impl<'a> ProjectedState<'a> {
             Some(Entry {
                 stat,
                 backing: None,
-                hash,
+                restored_content,
                 link: None,
             }),
         );
@@ -405,11 +450,17 @@ impl<'a> ProjectedState<'a> {
                     self.create(&path, kind.mode_bits() | (mode & 0o7777), None);
                 }
             }
-            InverseOp::RestoreContent { path, blob, .. } => {
+            InverseOp::RestoreContent {
+                path, blob, inode, ..
+            } => {
                 let path = self.key(path)?;
                 self.ensure_parents(&path);
                 if self.stat(&path).is_none_or(|stat| !is_dir(&stat)) {
-                    self.create(&path, FileKind::Regular.mode_bits() | 0o600, Some(*blob));
+                    self.create(
+                        &path,
+                        FileKind::Regular.mode_bits() | 0o600,
+                        Some((*inode, *blob)),
+                    );
                 }
             }
             InverseOp::RestoreMetadata { path, target, .. } => {
@@ -420,7 +471,10 @@ impl<'a> ProjectedState<'a> {
             InverseOp::RestoreFlags { inode, flags, .. } => {
                 self.inodes.entry(*inode).or_default().flags = Some(*flags);
             }
-            InverseOp::FileExtend { path, truncate_to } => {
+            InverseOp::FileExtend { path, truncate_to }
+            | InverseOp::FileExtendWithInode {
+                path, truncate_to, ..
+            } => {
                 if let Some(entry) = self.entry_following_leaf(path)? {
                     self.inodes.entry(entry.stat.inode).or_default().size = Some(*truncate_to);
                 }
@@ -456,21 +510,39 @@ impl<'a> ProjectedState<'a> {
             .map(|name| dir.join(name)))
     }
 
-    pub(crate) fn file_size(&self, path: &Path) -> io::Result<Option<u64>> {
+    pub(crate) fn append_source_size(
+        &self,
+        path: &Path,
+        expected_inode: Option<InodeRef>,
+    ) -> io::Result<u64> {
         let Some(entry) = self.entry_following_leaf(path)? else {
-            return Ok(None);
+            return Err(io::Error::other("append source is missing"));
         };
+        if FileKind::from_mode(entry.stat.meta.mode) != Some(FileKind::Regular) {
+            return Err(io::Error::other("append source is not a regular file"));
+        }
+        // A blob restore creates a new inode with bytes from a captured inode.
+        let source_inode = entry
+            .restored_content
+            .map_or(entry.stat.inode, |(inode, _)| inode);
+        if let Some(expected_inode) = expected_inode
+            && source_inode != expected_inode
+        {
+            return Err(io::Error::other(format!(
+                "append source now points at inode {source_inode} (was {expected_inode})"
+            )));
+        }
         if let Some(size) = self
             .inodes
             .get(&entry.stat.inode)
             .and_then(|changes| changes.size)
         {
-            return Ok(Some(size));
+            return Ok(size);
         }
-        if let Some(hash) = entry.hash {
-            return Ok(Some(self.read_blob(&hash)?.len() as u64));
+        if let Some((_, hash)) = entry.restored_content {
+            return Ok(self.read_blob(&hash)?.len() as u64);
         }
-        Ok(Some(entry.stat.meta.size))
+        Ok(entry.stat.meta.size)
     }
 
     fn entry_following_leaf(&self, path: &Path) -> io::Result<Option<Entry>> {
@@ -536,7 +608,7 @@ impl StateProbe for ProjectedState<'_> {
             if let Some(backing) = &entry.backing {
                 return self.live.checked_content_hash_prefix(backing, size);
             }
-            let Some(hash) = entry.hash else {
+            let Some((_, hash)) = entry.restored_content else {
                 return Ok(None);
             };
             let content = self.read_blob(&hash)?;
@@ -545,8 +617,8 @@ impl StateProbe for ProjectedState<'_> {
                 .and_then(|size| content.get(..size));
             return Ok(prefix.map(|bytes| BlobHash::from_bytes(*blake3::hash(bytes).as_bytes())));
         }
-        match (entry.hash, entry.backing) {
-            (Some(hash), _) => Ok(Some(hash)),
+        match (entry.restored_content, entry.backing) {
+            (Some((_, hash)), _) => Ok(Some(hash)),
             (None, Some(backing)) => self.live.checked_content_hash(&backing),
             (None, None) => Ok(None),
         }
@@ -554,7 +626,7 @@ impl StateProbe for ProjectedState<'_> {
 
     fn has_projected_content_change(&self, path: &Path) -> bool {
         self.entry(path).ok().flatten().is_some_and(|entry| {
-            entry.hash.is_some()
+            entry.restored_content.is_some()
                 || self
                     .inodes
                     .get(&entry.stat.inode)

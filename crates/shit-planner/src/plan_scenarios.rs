@@ -2825,3 +2825,162 @@ fn short_append_source_refuses_before_the_newer_command_runs() {
         assert_eq!(s.snapshot(), post);
     }
 }
+
+#[test]
+fn excluded_unreadable_path_does_not_block_the_selected_undo() {
+    use crate::orchestrator::{UndoOptions, compile_paths_filter, run_undo_request};
+
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.write("d/unrelated", b"x");
+    s.write("chosen", b"y");
+    let dir = s.p("d");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::symlink_metadata(s.p("d/unrelated")).is_ok() {
+        return; // Requires an unprivileged filesystem probe.
+    }
+
+    let run = |patterns: &[String], dry_run| {
+        run_undo_request(
+            [(command_record(), s.events.clone())],
+            &s.store,
+            &s.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&s.blobs),
+            &UndoOptions {
+                dry_run,
+                paths_filter: compile_paths_filter(patterns).unwrap(),
+                ..Default::default()
+            },
+        )
+    };
+
+    for dry_run in [true, false] {
+        let all_paths = run(&[], dry_run);
+        assert_request_refused(&all_paths, "path-unverified");
+        assert!(s.p("chosen").exists());
+
+        let reports = run(&["**/chosen".into()], dry_run);
+        assert_eq!(s.p("chosen").exists(), dry_run);
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(reports[0].fully_applied(), "{reports:#?}");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(std::fs::read(s.p("d/unrelated")).unwrap(), b"x");
+}
+
+fn replace_outside_journal(s: &mut Sim, bytes: &[u8]) {
+    s.seed_file("temp", bytes, 0o644);
+    std::fs::rename(s.p("temp"), s.p("f")).unwrap();
+}
+
+#[test]
+fn renamed_replacement_with_different_content_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"original", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"drift");
+    s.mv("f", "out");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "post-content-mismatch");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn unreadable_replacement_refuses_before_restoring_permissions() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"original", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"drift");
+    change_mode(&mut s, "f", 0);
+    let path = s.p("f");
+    let access = std::fs::read(&path);
+    if access.is_ok() {
+        return; // Requires an unprivileged filesystem probe.
+    }
+    assert_eq!(
+        access.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    for dry_run in [true, false] {
+        let reports = undo_two(&s, split, dry_run);
+        let mode = std::fs::metadata(&path).unwrap().mode() & 0o7777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_request_refused(&reports, "path-unverified");
+        assert_eq!(mode, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"drift");
+        if dry_run {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+    }
+}
+
+fn assert_append_replacement_refused(directory: bool) {
+    let mut s = Sim::new();
+    s.seed_file("f", b"x", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    s.write("newer", b"x");
+    if directory {
+        std::fs::remove_file(s.p("f")).unwrap();
+        s.seed_dir("f", 0o755);
+    } else {
+        replace_outside_journal(&mut s, b"unrelated");
+    }
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn append_target_replaced_with_a_directory_refuses_before_dispatch() {
+    assert_append_replacement_refused(true);
+}
+
+#[test]
+fn append_target_replaced_with_another_inode_refuses_before_dispatch() {
+    assert_append_replacement_refused(false);
+}
+
+#[test]
+fn projected_append_source_from_an_unrelated_inode_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"x", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"unrelated");
+    s.write("f", b"newer write");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn dangling_symlink_parent_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.seed_file("d/f", b"x", 0o644);
+    std::os::unix::fs::symlink("d", s.p("link")).unwrap();
+    s.mv("link/f", "out");
+    let split = s.events.len();
+    s.write("newer", b"x");
+    std::fs::remove_dir(s.p("d")).unwrap();
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "path-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}

@@ -29,6 +29,7 @@ use crate::inverse::{
     Conflict, ContainerOp, EntryBinding, EntryGuard, InverseOp, NativeDelegation, PlanNode,
     PlanWarning, UndoPlan,
 };
+use crate::metadata::FileKind;
 use crate::probe::StateProbe;
 use crate::store::PlannerStore;
 use std::cell::RefCell;
@@ -53,12 +54,42 @@ pub fn plan(
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
 ) -> UndoPlan {
+    plan_for_paths(command, events, probe, store, None)
+}
+
+pub(crate) fn plan_for_paths(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+    paths: Option<&globset::GlobSet>,
+) -> UndoPlan {
     let probe = PlanningProbe {
         probe,
         failures: RefCell::default(),
     };
     let mut plan = plan_inner(command, events, &probe, store);
     for (path, err) in probe.failures.into_inner() {
+        // A selected inverse can depend on a path the glob excludes, such
+        // as the source of a rename selected by its destination.
+        if let Some(paths) = paths
+            && !paths.is_match(&path)
+            && !plan.nodes.iter().any(|node| {
+                node.op.primary_path().is_some_and(|primary| {
+                    paths.is_match(primary)
+                        && (paths_overlap(primary, &path)
+                            || match &node.op {
+                                InverseOp::Rename { from, .. } => paths_overlap(from, &path),
+                                InverseOp::CreateHardlink { source, .. } => {
+                                    paths_overlap(source, &path)
+                                }
+                                _ => false,
+                            })
+                })
+            })
+        {
+            continue;
+        }
         plan.nodes.push(PlanNode {
             op: InverseOp::Refuse {
                 class: "path-unverified".into(),
@@ -72,15 +103,21 @@ pub fn plan(
     plan
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 struct PlanningProbe<'a> {
     probe: &'a dyn StateProbe,
-    failures: RefCell<BTreeMap<PathBuf, io::Error>>,
+    failures: RefCell<BTreeMap<PathBuf, String>>,
 }
 
 impl StateProbe for PlanningProbe<'_> {
     fn stat(&self, path: &Path) -> Option<crate::ProbeStat> {
         self.probe.checked_stat(path).unwrap_or_else(|err| {
-            self.failures.borrow_mut().insert(path.to_path_buf(), err);
+            self.failures
+                .borrow_mut()
+                .insert(path.to_path_buf(), err.to_string());
             None
         })
     }
@@ -90,11 +127,24 @@ impl StateProbe for PlanningProbe<'_> {
     }
 
     fn checked_content_hash(&self, path: &Path) -> io::Result<Option<crate::BlobHash>> {
-        self.probe.checked_content_hash(path)
-    }
-
-    fn has_projected_content_change(&self, path: &Path) -> bool {
-        self.probe.has_projected_content_change(path)
+        self.probe
+            .checked_content_hash(path)
+            .and_then(|hash| {
+                if hash.is_none()
+                    && (self.probe.has_projected_content_change(path)
+                        || self.stat(path).is_some_and(|stat| {
+                            FileKind::from_mode(stat.meta.mode) == Some(FileKind::Regular)
+                        }))
+                {
+                    return Err(io::Error::other("cannot verify post-command content"));
+                }
+                Ok(hash)
+            })
+            .inspect_err(|err| {
+                self.failures
+                    .borrow_mut()
+                    .insert(path.to_path_buf(), err.to_string());
+            })
     }
 }
 
@@ -1867,19 +1917,8 @@ fn emit_for_event(
             // content hash and the current content doesn't match, the user has
             // edited the file since our command — applying the restore would
             // clobber those edits. Surface as Hard so the user must opt in.
-            let projected_content = probe.has_projected_content_change(path);
-            if (conflict.is_none() || projected_content)
-                && let Some(expected_post) = post_content_hash
-            {
-                let current = probe.checked_content_hash(path).and_then(|current| {
-                    if current.is_none() && projected_content {
-                        return Err(io::Error::other(
-                            "cannot verify projected post-command content",
-                        ));
-                    }
-                    Ok(current)
-                });
-                match current {
+            if let Some(expected_post) = post_content_hash {
+                match probe.checked_content_hash(path) {
                     Ok(Some(current)) if &current != expected_post => {
                         conflict = Some(Conflict::Hard {
                             detail: format!(
@@ -1889,18 +1928,8 @@ fn emit_for_event(
                             ),
                         });
                     }
-                    Err(err) => {
-                        nodes.push(PlanNode {
-                            op: InverseOp::Refuse {
-                                class: "path-unverified".into(),
-                                reason: format!("{}: {err}", path.display()),
-                                remediation: None,
-                            },
-                            cohort: 0,
-                            conflict: None,
-                        });
-                        return;
-                    }
+                    // The planning probe records the failure with its path.
+                    Err(_) => return,
                     _ => {}
                 }
             }
@@ -1974,7 +2003,8 @@ fn emit_for_event(
             // rather than silently growing.
             let conflict = file_path_conflict(path, *inode, probe);
             nodes.push(PlanNode {
-                op: InverseOp::FileExtend {
+                op: InverseOp::FileExtendWithInode {
+                    inode: *inode,
                     path: path.clone(),
                     truncate_to: *pre_size,
                 },
@@ -5498,7 +5528,7 @@ mod tests {
     }
 
     /// AU27 — FileAppendPreStash event with `pre_size = 100`
-    /// emits exactly one `InverseOp::FileExtend { truncate_to:
+    /// emits exactly one `InverseOp::FileExtendWithInode { truncate_to:
     /// 100 }` plan node, with no Conflict when the inode at
     /// undo time matches the captured one.
     #[test]
@@ -5533,14 +5563,16 @@ mod tests {
         let p = plan(dummy_command(), &[ev], &probe, &store);
         assert_eq!(p.nodes.len(), 1, "expected exactly one plan node");
         match &p.nodes[0].op {
-            InverseOp::FileExtend {
+            InverseOp::FileExtendWithInode {
+                inode: captured,
                 path: p,
                 truncate_to,
             } => {
+                assert_eq!(*captured, inode);
                 assert_eq!(*p, path);
                 assert_eq!(*truncate_to, 100);
             }
-            other => panic!("expected FileExtend, got {other:?}"),
+            other => panic!("expected FileExtendWithInode, got {other:?}"),
         }
         assert!(
             p.nodes[0].conflict.is_none(),

@@ -147,7 +147,9 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
             InverseOp::Rename { .. } => self.apply_rename(op),
             InverseOp::CreateSymlink { .. } => self.apply_create_symlink(op),
             InverseOp::CreateHardlink { .. } => self.apply_create_hardlink(op),
-            InverseOp::FileExtend { .. } => self.apply_file_extend(op),
+            InverseOp::FileExtend { .. } | InverseOp::FileExtendWithInode { .. } => {
+                self.apply_file_extend(op)
+            }
             InverseOp::EnsureDir { path, mode } => outcome(ensure_dir(path, *mode)),
             InverseOp::RemoveBornDir { path } => remove_born_dir(path),
             other => ExecutionOutcome::Failed {
@@ -498,7 +500,11 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
     /// Append-only ops are the common case (logs, command output
     /// captured via `>>`).
     fn apply_file_extend(&self, op: &InverseOp) -> ExecutionOutcome {
-        let InverseOp::FileExtend { path, truncate_to } = op else {
+        let (InverseOp::FileExtend { path, truncate_to }
+        | InverseOp::FileExtendWithInode {
+            path, truncate_to, ..
+        }) = op
+        else {
             return ExecutionOutcome::Failed {
                 err: "apply_file_extend: wrong variant".into(),
             };
@@ -510,6 +516,11 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
         // truncating UP would write zero bytes the user never put
         // there.
         match fs::metadata(path) {
+            Ok(m) if !m.is_file() => {
+                return ExecutionOutcome::Failed {
+                    err: format!("FileExtend: {path:?} is not a regular file"),
+                };
+            }
             Ok(m) if m.len() < *truncate_to => {
                 return ExecutionOutcome::Failed {
                     err: format!(

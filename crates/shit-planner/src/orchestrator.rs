@@ -117,7 +117,13 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     let mut prepared = Vec::new();
     for (command, events) in commands {
         let executor = executor_for(&command);
-        let plan = crate::plan(command, &events, &state, store);
+        let plan = crate::plan::plan_for_paths(
+            command,
+            &events,
+            &state,
+            store,
+            options.paths_filter.as_ref(),
+        );
         let orch =
             Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
         let preflight = orch.prepare(&plan, &mut state, options.policy, Dispatch::Serial);
@@ -415,6 +421,23 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 }
             }
             let conflict = conflict_for(state, node);
+            // An outside replacement can be visible only after projecting a
+            // newer rename. Refuse before that rename changes the live tree.
+            if let (
+                ConflictPolicy::Abort,
+                Some(Conflict::Hard { detail }),
+                InverseOp::RestoreContent { path, inode, .. },
+            ) = (policy, &conflict, op)
+                && state.has_live_replacement(path, *inode)
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "post-content-mismatch",
+                    detail.clone(),
+                    None,
+                ));
+                continue;
+            }
             let applies =
                 op_index < abort_at && (conflict.is_none() || policy == ConflictPolicy::Force);
             if policy == ConflictPolicy::Abort
@@ -427,6 +450,22 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             }
             preflight.conflicts[op_index] = conflict;
             if !applies || op.tier() != InverseTier::Files {
+                continue;
+            }
+            if let InverseOp::Rename { to: path, .. }
+            | InverseOp::CreateHardlink { target: path, .. }
+            | InverseOp::CreateSymlink { path, .. }
+            | InverseOp::EnsureDir { path, .. }
+            | InverseOp::RecreatePath { path, .. }
+            | InverseOp::RestoreContent { path, .. } = op
+                && let Err(err) = state.verify_parent_links(path)
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "path-unverified",
+                    format!("{}: {err}", path.display()),
+                    None,
+                ));
                 continue;
             }
             match op {
@@ -465,17 +504,19 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                         }
                     }
                 }
-                InverseOp::FileExtend { path, truncate_to } => {
-                    let short = match state.file_size(path) {
-                        Ok(Some(size)) if size < *truncate_to => Some(format!(
+                InverseOp::FileExtend { path, truncate_to }
+                | InverseOp::FileExtendWithInode {
+                    path, truncate_to, ..
+                } => {
+                    let problem = match state.append_source_size(path, op.primary_inode()) {
+                        Ok(size) if size < *truncate_to => Some(format!(
                             "{} is {size} bytes, shorter than the recorded pre-append size of {truncate_to} bytes",
                             path.display()
                         )),
-                        Err(err) => Some(format!("{}: cannot verify size: {err}", path.display())),
-                        Ok(None) => Some(format!("{}: append source is missing", path.display())),
+                        Err(err) => Some(format!("{}: {err}", path.display())),
                         _ => None,
                     };
-                    if let Some(reason) = short {
+                    if let Some(reason) = problem {
                         preflight.records[op_index] = Some(refusal_record(
                             op_index,
                             "append-source-unverified",
@@ -859,7 +900,8 @@ fn precondition_conflict(probe: &dyn StateProbe, op: &InverseOp) -> Option<Confl
         InverseOp::EnsureDir { .. } | InverseOp::RemoveBornDir { .. } => None,
         InverseOp::RestoreMetadata { path, .. }
         | InverseOp::Unlink { path }
-        | InverseOp::FileExtend { path, .. } => {
+        | InverseOp::FileExtend { path, .. }
+        | InverseOp::FileExtendWithInode { path, .. } => {
             if probe.exists(path) {
                 None
             } else {
