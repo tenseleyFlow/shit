@@ -50,6 +50,28 @@ pub fn plan(
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
 ) -> UndoPlan {
+    if let Some(detail) = events.iter().find_map(|event| match &event.kind {
+        CaptureEventKind::CaptureRefused { class, detail, .. }
+            if class == crate::events::ZFS_CAPTURE_UNPROVEN =>
+        {
+            Some(detail)
+        }
+        _ => None,
+    }) {
+        return UndoPlan {
+            command,
+            nodes: vec![PlanNode {
+                op: InverseOp::Refuse {
+                    class: crate::events::ZFS_CAPTURE_UNPROVEN.to_string(),
+                    reason: detail.clone(),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            }],
+            warnings: Vec::new(),
+        };
+    }
     // AR07.1: refuse-list short-circuit. If the original command
     // matches a refuse-list entry, the plan is a single Refuse node
     // carrying the catalog reason + remediation. We skip per-event
@@ -118,6 +140,45 @@ pub fn plan(
     //      already-gone file). No user-meaningful change to undo.
     //      Skip all three inverses entirely.
     let mut class = classify_replace_paths(&live, probe);
+    // Relinking a surviving alias preserves identity. Recreating a
+    // regular file or restoring bytes over a replacement would fork it.
+    if let Some(reason) = live.iter().find_map(|ev| match &ev.kind {
+        CaptureEventKind::FilePreImage {
+            path,
+            blob,
+            source: FilePreImageSource::ZfsSnapshotLinkedUnlink,
+            ..
+        } => {
+            let alias = class.hardlink_dead_to_source.get(path).or_else(|| {
+                class.hardlink_live_paths.contains(path).then_some(path)
+            });
+            match alias {
+                None => Some(format!(
+                    "cannot restore {} without a surviving hard-link alias", path.display()
+                )),
+                Some(alias) if probe.content_hash(alias) != Some(*blob) => Some(format!(
+                    "cannot restore {}: surviving hard-link alias {} could not be verified against the ZFS snapshot",
+                    path.display(), alias.display()
+                )),
+                Some(_) => None,
+            }
+        },
+        _ => None,
+    }) {
+        return UndoPlan {
+            command,
+            nodes: vec![PlanNode {
+                op: InverseOp::Refuse {
+                    class: "zfs-hard-links".to_string(),
+                    reason,
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            }],
+            warnings,
+        };
+    }
     // FreeBSD observes an in-watch chflags twice: the shim's pre-state
     // snapshot and kqueue's before/after MetadataChange. Pair each helper
     // event with at most one earlier shim event and drop the shim copy so
@@ -2739,6 +2800,43 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn unproven_zfs_capture_has_no_applicable_inverses() {
+        let cmd = dummy_command();
+        let event = |id, kind| CaptureEvent {
+            id: EventId(id),
+            ts: TimePoint::new(id, 0),
+            partial: false,
+            command: cmd.command,
+            kind,
+        };
+        let path = PathBuf::from("/tmp/x");
+        let events = [
+            event(
+                1,
+                CaptureEventKind::CaptureRefused {
+                    class: crate::events::ZFS_CAPTURE_UNPROVEN.into(),
+                    path: path.clone(),
+                    detail: "ZFS capture timed out".into(),
+                },
+            ),
+            event(
+                2,
+                CaptureEventKind::TreeOp(TreeOp::Create {
+                    inode: InodeRef::new(1, 2),
+                    path,
+                    kind: crate::FileKind::Regular,
+                    mode: 0o100644,
+                }),
+            ),
+        ];
+        let plan = plan(cmd, &events, &InMemoryProbe::new(), &InMemoryStore::new());
+        assert!(matches!(
+            plan.nodes.as_slice(),
+            [PlanNode { op: InverseOp::Refuse { reason, .. }, .. }] if reason == "ZFS capture timed out"
+        ));
+    }
+
     /// Review of #232 medium review, item 6: a command-scoped refusal reads
     /// as one about the command, not about one path's earlier state.
     #[test]
@@ -3222,6 +3320,82 @@ mod tests {
                 .iter()
                 .any(|n| matches!(n.op, InverseOp::RestoreFlags { .. }))
         );
+    }
+
+    #[test]
+    fn zfs_linked_unlink_requires_the_survivors_snapshot_bytes() {
+        let cmd = dummy_command();
+        let inode = InodeRef::new(1, 27);
+        let removed = PathBuf::from("/tmp/link-a");
+        let survivor = PathBuf::from("/tmp/link-b");
+        let before = BlobHash::from_bytes([1; 32]);
+        let edited = BlobHash::from_bytes([2; 32]);
+        let event = |id, kind| CaptureEvent {
+            id: EventId(id),
+            command: cmd.command,
+            ts: TimePoint::new(id, 0),
+            partial: false,
+            kind,
+        };
+        let mut events = Vec::new();
+        for (i, path) in [removed.clone(), survivor.clone()].into_iter().enumerate() {
+            let id = (i * 2 + 1) as u64;
+            events.push(event(
+                id,
+                CaptureEventKind::FilePreImage {
+                    inode,
+                    path: path.clone(),
+                    blob: before,
+                    meta: meta(6),
+                    post_content_hash: None,
+                    source: FilePreImageSource::ZfsSnapshotLinkedUnlink,
+                },
+            ));
+            events.push(event(
+                id + 1,
+                CaptureEventKind::TreeOp(TreeOp::Unlink {
+                    inode,
+                    path,
+                    kind: crate::FileKind::Regular,
+                    mode: 0o100644,
+                }),
+            ));
+        }
+        let mut store = InMemoryStore::new();
+        store.put_blob(before, 6);
+        for hash in [Some(edited), None, Some(before)] {
+            let mut probe = InMemoryProbe::new();
+            probe.insert(
+                survivor.clone(),
+                ProbeStat {
+                    inode,
+                    meta: meta(6),
+                },
+                hash,
+            );
+            let result = plan(cmd.clone(), &events, &probe, &store);
+            if hash == Some(before) {
+                assert!(
+                    matches!(
+                        result.nodes.as_slice(),
+                        [PlanNode { op: InverseOp::CreateHardlink { source, target }, .. }]
+                            if source == &survivor && target == &removed
+                    ),
+                    "{:?}",
+                    result.nodes
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result.nodes.as_slice(),
+                        [PlanNode { op: InverseOp::Refuse { reason, .. }, .. }]
+                            if reason.contains("could not be verified")
+                    ),
+                    "{:?}",
+                    result.nodes
+                );
+            }
+        }
     }
 
     #[test]

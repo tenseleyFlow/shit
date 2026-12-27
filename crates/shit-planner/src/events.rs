@@ -147,6 +147,16 @@ pub enum FilePreImageSource {
     /// placeholder. The planner restores xattrs from it and never
     /// restores bytes.
     ShimXattrPreMutation,
+    /// B6: the bytes were read from a ZFS snapshot the daemon took at
+    /// PreExec, before the command ran, so they are the file's
+    /// pre-command state however late the kernel event arrived. Large
+    /// files are not copied into the blob store; undo reads them back
+    /// from the snapshot, which the daemon keeps until the command is
+    /// pruned.
+    ZfsSnapshot,
+    /// A removed ZFS snapshot name for an inode with several hard links.
+    /// Undo may relink it to a surviving alias.
+    ZfsSnapshotLinkedUnlink,
 }
 
 /// L5: the `CaptureRefused` class for a refusal about a whole command
@@ -154,6 +164,9 @@ pub enum FilePreImageSource {
 /// Creates left to a kernel tier that then stopped watching. Its `path`
 /// is the command's cwd.
 pub const COMMAND_CAPTURE_GAP: &str = "command-capture-gap";
+
+/// The daemon could not prove a ZFS capture window was complete.
+pub const ZFS_CAPTURE_UNPROVEN: &str = "zfs-capture-unproven";
 
 impl FilePreImageSource {
     /// False for records that reuse the FilePreImage wire without
@@ -186,7 +199,10 @@ impl FilePreImageSource {
     pub fn is_trusted_pre_mutation(&self) -> bool {
         matches!(
             self,
-            FilePreImageSource::BaselineCachePromote | FilePreImageSource::EsAuthPreMutation
+            FilePreImageSource::BaselineCachePromote
+                | FilePreImageSource::EsAuthPreMutation
+                | FilePreImageSource::ZfsSnapshot
+                | FilePreImageSource::ZfsSnapshotLinkedUnlink
         )
     }
 }

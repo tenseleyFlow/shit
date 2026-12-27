@@ -282,7 +282,8 @@ impl Index {
         conn.execute(
             "INSERT INTO blobs (hash, size, compressed, refcount, created_logical)
              VALUES (?1, ?2, ?3, 0, ?4)
-             ON CONFLICT(hash) DO NOTHING",
+             ON CONFLICT(hash) DO UPDATE SET size = excluded.size, compressed = excluded.compressed
+             WHERE blobs.size = 0 AND excluded.size > 0",
             params![
                 hash.as_bytes().as_slice(),
                 size as i64,
@@ -290,6 +291,95 @@ impl Index {
                 created.logical as i64,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Repair pre-images captured by builds that recorded the logical
+    /// snapshot file length as the physical blob size. A blob file carries
+    /// a storage flag byte, so its raw stored size is always larger.
+    pub fn repair_snapshot_blob_sizes(
+        &self,
+        blobs: &crate::BlobStore,
+        min_size: u64,
+    ) -> Result<(), IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.payload, b.size FROM blobs b JOIN events e ON e.blob_hash = b.hash
+             WHERE b.size > ?1 AND b.compressed = 0 AND e.discriminant = 'FilePreImage'",
+        )?;
+        let mut rows = stmt.query([min_size as i64])?;
+        let mut repairs = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let size = row.get::<_, i64>(2)? as u64;
+            if let CaptureEventKind::FilePreImage {
+                blob,
+                meta,
+                source: shit_planner::FilePreImageSource::ZfsSnapshot,
+                ..
+            } = decode_event_row(row)?.kind
+                && meta.size == size
+                && !repairs.contains_key(&blob)
+            {
+                match blobs.stat(&blob) {
+                    Ok(stat) => {
+                        repairs.insert(blob, stat);
+                    }
+                    Err(e) => tracing::warn!(%blob, err = %e, "could not stat legacy ZFS blob"),
+                }
+            }
+        }
+        drop(rows);
+        for (blob, stat) in repairs {
+            let (size, compressed) = stat.map_or((0, false), |s| (s.stored_bytes, s.compressed));
+            conn.execute(
+                "UPDATE blobs SET size = ?1, compressed = ?2 WHERE hash = ?3",
+                params![size as i64, compressed, blob.as_bytes().as_slice()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Clear the readiness/completion refusal written before enabling a
+    /// snapshot capture. Refusals carry no blob or path-history changes.
+    pub fn clear_zfs_capture_refusal(&self, id: EventId) -> Result<(), IndexError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM events WHERE id = ?1 AND discriminant = 'CaptureRefused'",
+            [id.0 as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Finalize drift protection without moving these captures later in
+    /// journal order than their related rename or unlink events.
+    pub fn set_zfs_post_hash(&self, ids: &[EventId], hash: BlobHash) -> Result<(), IndexError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for id in ids {
+            let mut event = tx.query_row(
+                "SELECT id, payload FROM events WHERE id = ?1",
+                [id.0 as i64],
+                decode_event_row,
+            )?;
+            let CaptureEventKind::FilePreImage {
+                post_content_hash,
+                source: shit_planner::FilePreImageSource::ZfsSnapshot,
+                ..
+            } = &mut event.kind
+            else {
+                return Err(std::io::Error::other("expected a ZFS snapshot FilePreImage").into());
+            };
+            *post_content_hash = Some(hash);
+            tx.execute(
+                "UPDATE events SET payload = ?1, post_content_hash = ?2 WHERE id = ?3",
+                params![
+                    postcard::to_allocvec(&event)?,
+                    hash.as_bytes().as_slice(),
+                    id.0 as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1682,6 +1772,57 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:#?}");
         assert_eq!(got[0].kind, CaptureEventKind::TreeOp(unlink));
         assert_eq!(got[1].kind, CaptureEventKind::TreeOp(meta));
+    }
+
+    /// B6, D-13: `FilePreImageSource::ZfsSnapshot` is appended, so no
+    /// earlier source changes its encoding and no column or migration
+    /// is needed. A pre-image from a snapshot reads back with its source.
+    #[test]
+    fn zfs_snapshot_source_is_appended_and_round_trips() {
+        use shit_planner::FilePreImageSource as S;
+        use shit_planner::metadata::FileMetadata;
+        let enc = |s: S| postcard::to_allocvec(&s).unwrap();
+        assert_eq!(enc(S::BaselineCachePromote), vec![0]);
+        assert_eq!(enc(S::Other), vec![2]);
+        assert_eq!(enc(S::ShimXattrPreMutation), vec![6]);
+        assert_eq!(enc(S::ZfsSnapshot), vec![7]);
+        assert!(S::ZfsSnapshot.is_trusted_pre_mutation());
+        assert!(S::ZfsSnapshot.has_content());
+
+        let (_dir, idx) = open_index();
+        let session = Uuid::nil();
+        idx.put_session(session, "bash", 1, None, TimePoint::new(0, 0))
+            .unwrap();
+        idx.put_command(&sample_command(session, 1)).unwrap();
+        let command = CommandId { session, seq: 1 };
+        let kind = CaptureEventKind::FilePreImage {
+            inode: InodeRef::new(9, 70),
+            path: PathBuf::from("/tmp/zfs/w/big"),
+            blob: BlobHash::from_bytes([5; 32]),
+            meta: FileMetadata {
+                mode: 0o100644,
+                uid: 1001,
+                gid: 1001,
+                size: 1 << 30,
+                mtime_unix_nanos: 1,
+                xattrs: Default::default(),
+                acl: None,
+                flags: 0,
+            },
+            post_content_hash: Some(BlobHash::from_bytes([6; 32])),
+            source: S::ZfsSnapshot,
+        };
+        idx.put_event(&CaptureEvent {
+            id: EventId(0),
+            command,
+            ts: TimePoint::new(1, 0),
+            partial: false,
+            kind: kind.clone(),
+        })
+        .unwrap();
+        let got = idx.events_for_command(command);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert_eq!(got[0].kind, kind);
     }
 
     /// L5 (PR B), D-13: the call-id rows are new variants appended to

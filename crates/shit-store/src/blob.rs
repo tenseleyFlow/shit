@@ -16,7 +16,7 @@
 
 use shit_planner::BlobHash;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 const COMPRESS_MIN_BYTES: usize = 4096;
@@ -124,6 +124,51 @@ impl BlobStore {
         }
     }
 
+    /// Stream and verify a stored blob. False means that the *source*
+    /// was absent at open. Discard the output if verification fails.
+    pub fn copy_verified(&self, hash: BlobHash, out: &mut dyn Write) -> Result<bool, BlobError> {
+        let path = self.path_for(&hash);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut reader = BufReader::new(file);
+        let mut flag = [0];
+        if let Err(e) = reader.read_exact(&mut flag) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Err(BlobError::Malformed(path))
+            } else {
+                Err(e.into())
+            };
+        }
+        let mut contents: Box<dyn Read> = match flag[0] {
+            FLAG_RAW => Box::new(reader),
+            FLAG_ZSTD => Box::new(zstd::stream::read::Decoder::with_buffer(reader)?),
+            flag => return Err(BlobError::UnknownFlag { path, flag }),
+        };
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            let n = match contents.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            hasher.update(&buffer[..n]);
+            out.write_all(&buffer[..n])?;
+        }
+        let actual = BlobHash::from_bytes(*hasher.finalize().as_bytes());
+        if actual != hash {
+            return Err(BlobError::HashMismatch {
+                expected: hash,
+                actual,
+            });
+        }
+        Ok(true)
+    }
+
     /// Stat without reading the body.
     pub fn stat(&self, hash: &BlobHash) -> Result<Option<BlobStat>, BlobError> {
         let path = self.path_for(hash);
@@ -218,6 +263,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = BlobStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn copy_verified_streams_raw_and_compressed_blobs_and_reports_corruption() {
+        let (_dir, store) = open_store();
+        for bytes in [b"abc".to_vec(), vec![42; 512 * 1024]] {
+            let (hash, _) = store.put(&bytes).unwrap();
+            let mut copy = Vec::new();
+            assert!(store.copy_verified(hash, &mut copy).unwrap());
+            assert_eq!(copy, bytes);
+            std::fs::write(store.path_for(&hash), b"\0corrupt").unwrap();
+            assert!(matches!(
+                store.copy_verified(hash, &mut io::sink()),
+                Err(BlobError::HashMismatch { .. })
+            ));
+            store.delete(&hash).unwrap();
+            assert!(!store.copy_verified(hash, &mut io::sink()).unwrap());
+        }
     }
 
     #[test]

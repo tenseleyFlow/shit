@@ -103,3 +103,80 @@ fn default_engine_picks_zfs_clone_on_zfs_backed_source() {
 
     std::fs::remove_file(&src_path).ok();
 }
+
+#[cfg(target_os = "freebsd")]
+#[test]
+#[ignore = "needs a writable ZFS fixture and permission to mount nullfs"]
+fn snapshot_reader_rejects_nullfs_at_root_and_below_it() {
+    use shit_capture::zfs_snapshot::{
+        SnapshotId, SnapshotReadError, SystemZfs, Taken, ZfsOps, open_in_snapshot,
+    };
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    struct Snapshot(SnapshotId);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            let _ = SystemZfs.destroy(&self.0);
+        }
+    }
+
+    struct Mount<'a>(&'a Path);
+    impl Drop for Mount<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("/sbin/umount").arg(self.0).status();
+        }
+    }
+
+    let zfs_dir = require_env("SHIT_ZFS_TEST_DIR").canonicalize().unwrap();
+    let fixture = tempfile::tempdir_in(&zfs_dir).unwrap();
+    let overlay = tempfile::tempdir().unwrap();
+    std::fs::write(overlay.path().join("sentinel"), b"unrelated").unwrap();
+    let dataset = SystemZfs.dataset_for(fixture.path()).unwrap().unwrap();
+    let live = fixture.path().join("sentinel");
+    std::fs::write(&live, b"snapshotted").unwrap();
+    let id = SnapshotId {
+        dataset: dataset.name,
+        name: format!("shit-nullfs-{}", std::process::id()),
+    };
+    SystemZfs.snapshot(&id).unwrap();
+    let _snapshot = Snapshot(id.clone());
+    let taken = Taken {
+        id,
+        dev: live.metadata().unwrap().dev(),
+        mountpoint: dataset.mountpoint,
+        verify_mount: true,
+    };
+    let snap_root = taken.path_in_snapshot(&taken.mountpoint).unwrap();
+    let snap_subdir = taken.path_in_snapshot(fixture.path()).unwrap();
+    let snap_file = open_in_snapshot(&taken, &live, None).unwrap();
+    assert_eq!(
+        shit_capture::zfs_snapshot::hash_stream(snap_file.file)
+            .unwrap()
+            .1,
+        11
+    );
+
+    for (target, path) in [
+        (snap_subdir.as_path(), live.as_path()),
+        (
+            snap_root.as_path(),
+            taken.mountpoint.join("sentinel").as_path(),
+        ),
+    ] {
+        let status = Command::new("/sbin/mount_nullfs")
+            .args(["-o", "ro"])
+            .arg(overlay.path())
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "nullfs mount on {}", target.display());
+        let _mount = Mount(target);
+        let opened = open_in_snapshot(&taken, path, None);
+        assert!(
+            matches!(opened, Err(SnapshotReadError::MountTransition(_))),
+            "{opened:?}"
+        );
+    }
+}

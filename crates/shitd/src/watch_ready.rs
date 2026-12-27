@@ -29,7 +29,10 @@
 //! Entries are removed when the daemon finalizes the command (after the
 //! UnwatchTree close barrier) to keep the map bounded.
 
-use shit_planner::events::CommandId;
+use shit_planner::{
+    InodeRef,
+    events::{CommandId, EventId},
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
@@ -54,6 +57,10 @@ struct Entry {
     /// cannot erase the fact that readiness was proven before the
     /// command ran.
     wait_observed: bool,
+    hook_confirmed: bool,
+    snapshot_refusal: Option<EventId>,
+    snapshot_lost: bool,
+    snapshot_writes: HashMap<InodeRef, Vec<EventId>>,
 }
 
 impl Entry {
@@ -61,6 +68,10 @@ impl Entry {
         Self {
             state,
             wait_observed: false,
+            hook_confirmed: false,
+            snapshot_refusal: None,
+            snapshot_lost: false,
+            snapshot_writes: HashMap::new(),
         }
     }
 }
@@ -137,6 +148,61 @@ impl WatchReadyMap {
             .unwrap()
             .get(&cmd)
             .is_some_and(|entry| entry.wait_observed)
+    }
+
+    pub fn register_snapshot_capture(&self, cmd: CommandId, refusal: EventId) {
+        self.inner
+            .lock()
+            .unwrap()
+            .entry(cmd)
+            .or_insert_with(|| Entry::new(State::Pending(Vec::new())))
+            .snapshot_refusal = Some(refusal);
+    }
+
+    pub fn note_hook_confirmed(&self, cmd: CommandId) {
+        if let Some(entry) = self.inner.lock().unwrap().get_mut(&cmd)
+            && entry.wait_observed
+            && matches!(entry.state, State::Ready)
+        {
+            entry.hook_confirmed = true;
+        }
+    }
+
+    pub fn note_snapshot_loss(&self, cmd: CommandId) {
+        if let Some(entry) = self.inner.lock().unwrap().get_mut(&cmd)
+            && entry.snapshot_refusal.is_some()
+        {
+            entry.snapshot_lost = true;
+        }
+    }
+
+    pub fn completed_snapshot_capture(&self, cmd: CommandId) -> Option<EventId> {
+        let map = self.inner.lock().unwrap();
+        let entry = map.get(&cmd)?;
+        if entry.hook_confirmed
+            && matches!(entry.state, State::Ready)
+            && !entry.snapshot_lost
+            && entry.snapshot_writes.is_empty()
+        {
+            entry.snapshot_refusal
+        } else {
+            None
+        }
+    }
+
+    pub fn note_snapshot_write(&self, cmd: CommandId, inode: InodeRef, id: EventId) {
+        if let Some(entry) = self.inner.lock().unwrap().get_mut(&cmd) {
+            entry.snapshot_writes.entry(inode).or_default().push(id);
+        }
+    }
+
+    pub fn take_snapshot_writes(&self, cmd: CommandId, inode: InodeRef) -> Vec<EventId> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get_mut(&cmd)
+            .and_then(|entry| entry.snapshot_writes.remove(&inode))
+            .unwrap_or_default()
     }
 
     /// Shell hook is asking to block until readiness. Returns a

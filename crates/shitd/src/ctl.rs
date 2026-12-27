@@ -326,7 +326,9 @@ async fn handle_gc(req: GcRequest, index: Arc<Index>, blob_store: Arc<BlobStore>
         });
     }
     let join = tokio::task::spawn_blocking(move || {
-        shit_store::run_pass(&index, &blob_store, &config, cancel, 1)
+        let report = shit_store::run_pass(&index, &blob_store, &config, cancel, 1)?;
+        crate::zfs_snap::after_prune(&index);
+        Ok::<_, shit_store::GcError>(report)
     })
     .await;
     match join {
@@ -646,16 +648,44 @@ fn handle_cloud_event(
     CtlResponse::CloudEventAck
 }
 
-/// Adapt `BlobStore::get` into the planner's `BlobReader` trait.
+/// Adapt `BlobStore::get` into the planner's `BlobReader` trait. B6: a
+/// pre-image kept only in a ZFS snapshot is streamed from there.
 struct BlobReaderShim<'a> {
     blob_store: &'a BlobStore,
+    snapshots: crate::zfs_snap::SnapshotBlobs,
 }
 
 impl shit_planner::BlobReader for BlobReaderShim<'_> {
     fn read(&self, hash: &shit_planner::BlobHash) -> Result<Vec<u8>, shit_planner::BlobReadError> {
+        if self.snapshots.contains(hash) {
+            let mut out = Vec::new();
+            self.copy_to(hash, &mut out)?;
+            return Ok(out);
+        }
         self.blob_store
             .get(*hash)
             .map_err(|e| shit_planner::BlobReadError::NotFound(format!("{hash:?}: {e}")))
+    }
+
+    fn copy_to(
+        &self,
+        hash: &shit_planner::BlobHash,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), shit_planner::BlobReadError> {
+        if !self.snapshots.contains(hash) {
+            return Ok(out.write_all(&self.read(hash)?)?);
+        }
+        match self.blob_store.copy_verified(*hash, out) {
+            Ok(true) => Ok(()),
+            Ok(false) => self.snapshots.copy_to(hash, out),
+            Err(shit_store::BlobError::HashMismatch { expected, actual }) => {
+                Err(shit_planner::BlobReadError::Integrity {
+                    stored: expected.to_string(),
+                    computed: actual.to_string(),
+                })
+            }
+            Err(e) => Err(std::io::Error::other(e).into()),
+        }
     }
 }
 
@@ -1480,7 +1510,10 @@ fn handle_undo(
     }
 
     let probe = LiveStateProbe::new();
-    let reader = BlobReaderShim { blob_store };
+    let reader = BlobReaderShim {
+        blob_store,
+        snapshots: Default::default(),
+    };
 
     let mut commands_attempted = 0u32;
     let mut ops_applied = 0u32;
@@ -1495,6 +1528,7 @@ fn handle_undo(
     for cmd in commands {
         commands_attempted += 1;
         let events = index.events_for_command(cmd.command);
+        reader.snapshots.note_events(&events);
         let undo_plan = plan(cmd.clone(), &events, &probe, index);
         // AR06.1: per-command executor so the shell-state runner
         // can be wired with the session-specific precmd-queue
@@ -1639,6 +1673,99 @@ fn handle_undo(
 mod cmd_detail_helpers_tests {
     use super::*;
     use shit_planner::events::CaptureEventKind;
+
+    #[test]
+    fn snapshot_restore_rejects_a_readable_corrupt_blob_from_the_baseline() {
+        use shit_planner::events::{CaptureEvent, CommandId, EventId};
+        use shit_planner::{
+            FileExecutor, FilePreImageSource, InodeRef, InverseOp, InverseOpExecutor,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(dir.path().join("index.sqlite")).unwrap();
+        let blobs = BlobStore::open(dir.path().join("store")).unwrap();
+        let file = dir.path().join("f");
+        let staged = dir.path().join("staged");
+        let before = vec![1; 16 * 1024 * 1024];
+        std::fs::write(&file, &before).unwrap();
+        std::fs::write(&staged, &before).unwrap();
+        let stage = std::fs::File::open(staged).unwrap();
+        let baseline = crate::baseline::LiveBaseline::new();
+        let hash = shit_planner::BlobHash::from_bytes(*blake3::hash(&before).as_bytes());
+        let command = CommandId {
+            session: uuid::Uuid::nil(),
+            seq: 1,
+        };
+        let inode = InodeRef::new(1, 2);
+        crate::helper_link::handle_baseline_captured(
+            command.session,
+            dir.path().to_path_buf(),
+            1,
+            2,
+            file.clone(),
+            *hash.as_bytes(),
+            before.len() as u64,
+            stage.into(),
+            &blobs,
+            &index,
+            &baseline,
+        )
+        .unwrap();
+        let reader = BlobReaderShim {
+            blob_store: &blobs,
+            snapshots: Default::default(),
+        };
+        reader.snapshots.note_events(&[CaptureEvent {
+            id: EventId(1),
+            command,
+            ts: shit_planner::TimePoint::new(1, 0),
+            partial: false,
+            kind: CaptureEventKind::FilePreImage {
+                inode,
+                path: file.clone(),
+                blob: hash,
+                meta: shit_planner::FileMetadata {
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    mtime_unix_nanos: 0,
+                    size: before.len() as u64,
+                    acl: None,
+                    flags: 0,
+                    xattrs: Default::default(),
+                },
+                post_content_hash: None,
+                source: FilePreImageSource::ZfsSnapshot,
+            },
+        }]);
+        let op = InverseOp::RestoreContent {
+            inode,
+            path: file.clone(),
+            blob: hash,
+        };
+        let executor = FileExecutor::new(&reader);
+        std::fs::write(&file, b"after").unwrap();
+        assert_eq!(
+            executor.execute(&op, false, Default::default()),
+            shit_planner::ExecutionOutcome::Applied
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        let hex = hash.to_hex();
+        let stored = blobs
+            .root()
+            .join("blobs")
+            .join(&hex[..2])
+            .join(&hex[2..4])
+            .join(&hex);
+        std::fs::write(stored, b"\0readable corrupt contents").unwrap();
+        std::fs::write(&file, b"after").unwrap();
+        let outcome = executor.execute(&op, false, Default::default());
+        assert!(
+            matches!(&outcome, shit_planner::ExecutionOutcome::Failed { err } if err.contains("integrity")),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"after");
+    }
 
     #[test]
     fn time_point_round_trips_under_i64_max() {

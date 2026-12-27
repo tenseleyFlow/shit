@@ -34,6 +34,7 @@ use super::init::KqueueFd;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VnodeEventKind {
     Delete,
+    WriteDelete,
     Write,
     Extend,
     Attrib,
@@ -49,7 +50,9 @@ impl VnodeEventKind {
     /// signal (Delete > Rename > Revoke > Write > Extend > Attrib >
     /// Link) so the drain loop has a single canonical event to route.
     pub fn from_fflags(fflags: u32) -> Option<Self> {
-        if fflags & libc::NOTE_DELETE != 0 {
+        if fflags & libc::NOTE_DELETE != 0 && fflags & (libc::NOTE_WRITE | libc::NOTE_EXTEND) != 0 {
+            Some(Self::WriteDelete)
+        } else if fflags & libc::NOTE_DELETE != 0 {
             Some(Self::Delete)
         } else if fflags & libc::NOTE_RENAME != 0 {
             Some(Self::Rename)
@@ -73,6 +76,25 @@ impl VnodeEventKind {
 /// the S10 design's working limit — deeper trees get lazy expansion
 /// driven by directory NOTE_WRITE events in the drain loop.
 pub const DEFAULT_DEPTH_LIMIT: usize = 8;
+
+const WATCH_OPEN_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+fn watch_is_dir(fd: RawFd) -> std::io::Result<bool> {
+    // SAFETY: fd is held by the caller and st is writable.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => Ok(true),
+        libc::S_IFREG => Ok(false),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vnode watch requires a regular file or directory",
+        )),
+    }
+}
 
 /// Union of fflags every tracked fd subscribes to. Exposed so the
 /// drain loop can re-register with the same set if a child fd needs
@@ -195,11 +217,10 @@ fn register_subtree_with_root_fd(
     // fstat the root to learn if it's a directory. fstat works under
     // cap_enter (operation on an fd we own); avoids a second absolute
     // open via symlink_metadata.
-    let is_dir = unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        libc::fstat(root_fd.as_raw_fd(), &mut st) == 0
-            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-    };
+    let is_dir = watch_is_dir(root_fd.as_raw_fd()).map_err(|source| KqueueError::Open {
+        path: root.to_path_buf(),
+        source,
+    })?;
     let root_raw = root_fd.as_raw_fd();
     let mut entries = vec![TrackedEntry {
         fd: root_fd,
@@ -238,13 +259,9 @@ fn openat_root(root_dirfd: RawFd, abs_root: &Path) -> Result<OwnedFd, KqueueErro
         path: abs_root.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"),
     })?;
-    // No O_NOFOLLOW on the root open — historically the root open is
-    // willing to traverse symlinks (the daemon may hand us a path
-    // that's itself a symlink target). Descendants use O_NOFOLLOW.
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
     // SAFETY: root_dirfd alive per caller contract; cpath is a valid
     // NUL-terminated C string; openat returns -1/errno on failure.
-    let raw = unsafe { libc::openat(root_dirfd, cpath.as_ptr(), flags, 0) };
+    let raw = unsafe { libc::openat(root_dirfd, cpath.as_ptr(), WATCH_OPEN_FLAGS) };
     if raw < 0 {
         return Err(KqueueError::Open {
             path: abs_root.to_path_buf(),
@@ -321,23 +338,36 @@ fn walk_descendants(
         if name_bytes == b"." || name_bytes == b".." {
             continue;
         }
-        // Skip symlinks before we open — O_NOFOLLOW would also catch
-        // them, but a pre-readdir d_type check avoids the openat syscall.
-        if entry.d_type == libc::DT_LNK {
+        if !matches!(entry.d_type, libc::DT_DIR | libc::DT_REG | libc::DT_UNKNOWN) {
             continue;
         }
-        let is_child_dir = entry.d_type == libc::DT_DIR;
         let name_c = match CString::new(name_bytes) {
             Ok(c) => c,
             Err(_) => continue,
         };
+        if entry.d_type == libc::DT_UNKNOWN {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: parent_fd is open, name_c is NUL-terminated, and st is writable.
+            let rc = unsafe {
+                libc::fstatat(
+                    parent_fd,
+                    name_c.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 || !matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+                continue;
+            }
+        }
         // openat with O_NOFOLLOW defends against a DT_REG ↦ symlink
         // race (entry was a file at readdir time, becomes a symlink
         // before our openat).
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // A FIFO without a writer would otherwise stall the watch
+        // and keep the daemon from ever observing readiness.
         // SAFETY: parent_fd is a valid dir fd; name_c is a valid C
         // string for the call; openat returns -1/errno on failure.
-        let child_raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags, 0) };
+        let child_raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), WATCH_OPEN_FLAGS) };
         if child_raw < 0 {
             // Skip this descendant; siblings continue. This matches
             // the original walker's best-effort behavior on permission-
@@ -346,6 +376,9 @@ fn walk_descendants(
         }
         // SAFETY: child_raw is a fresh kernel-allocated fd we now own.
         let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+        let Ok(is_child_dir) = watch_is_dir(child_fd.as_raw_fd()) else {
+            continue;
+        };
         let child_raw_for_recurse = child_fd.as_raw_fd();
         let child_path = parent_path.join(std::ffi::OsStr::from_bytes(name_bytes));
         out.push(TrackedEntry {
@@ -367,10 +400,9 @@ fn open_for_watch(path: &Path) -> Result<OwnedFd, KqueueError> {
         path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"),
     })?;
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
     // SAFETY: cpath is a valid NUL-terminated C string for the call
     // duration; open returns -1 with errno on failure.
-    let raw = unsafe { libc::open(cpath.as_ptr(), flags, 0) };
+    let raw = unsafe { libc::open(cpath.as_ptr(), WATCH_OPEN_FLAGS) };
     if raw < 0 {
         return Err(KqueueError::Open {
             path: path.to_path_buf(),
@@ -444,10 +476,10 @@ impl TrackedSubtree {
             .find(|e| e.path == parent_path)
             .map(|e| e.fd.as_raw_fd())?;
         let name_c = CString::new(basename.as_bytes()).ok()?;
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // The classified entry can be replaced with a FIFO before open.
         // SAFETY: parent_fd is alive in self.entries; name_c is a
         // valid NUL-terminated C string for the call.
-        let raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags, 0) };
+        let raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), WATCH_OPEN_FLAGS) };
         if raw < 0 {
             tracing::trace!(
                 path = %path.display(),
@@ -458,6 +490,7 @@ impl TrackedSubtree {
         }
         // SAFETY: raw is a fresh kernel-allocated fd we now own.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        watch_is_dir(fd.as_raw_fd()).ok()?;
         let raw = fd.as_raw_fd();
         let entry = TrackedEntry {
             fd,
@@ -480,6 +513,19 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn register_subtree_skips_a_preexisting_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        std::fs::write(dir.path().join("file"), b"tracked").unwrap();
+        let kq = init().unwrap();
+        let mut tree = register_subtree(&kq, dir.path(), 1).unwrap();
+        assert_eq!(tree.len(), 2);
+        assert!(tree.add_path(&kq, &fifo).is_none());
+    }
+
+    #[test]
     fn from_fflags_picks_most_specific() {
         assert_eq!(
             VnodeEventKind::from_fflags(libc::NOTE_WRITE),
@@ -490,10 +536,10 @@ mod tests {
             VnodeEventKind::from_fflags(libc::NOTE_WRITE | libc::NOTE_EXTEND),
             Some(VnodeEventKind::Write)
         );
-        // NOTE_DELETE outranks NOTE_WRITE.
+        // Preserve the write when both notifications arrive together.
         assert_eq!(
             VnodeEventKind::from_fflags(libc::NOTE_DELETE | libc::NOTE_WRITE),
-            Some(VnodeEventKind::Delete)
+            Some(VnodeEventKind::WriteDelete)
         );
         assert_eq!(VnodeEventKind::from_fflags(0), None);
     }

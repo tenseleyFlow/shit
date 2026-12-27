@@ -31,14 +31,47 @@ use std::path::Path;
 /// other platforms return empty (Linux daemon never runs this path
 /// because Linux uses fanotify/LSM rather than live-baseline).
 pub fn read_user_xattrs_at_path(path: &Path) -> BTreeMap<String, Vec<u8>> {
+    xattrs_and_metadata(path)
+        .map(|(xattrs, _)| xattrs)
+        .unwrap_or_default()
+}
+
+fn xattrs_and_metadata(path: &Path) -> Option<(BTreeMap<String, Vec<u8>>, std::fs::Metadata)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() && !meta.is_dir() {
+        return None;
+    }
     #[cfg(target_os = "freebsd")]
     {
-        freebsd::read(path)
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let opened = file.metadata().ok()?;
+        if !opened.is_file() && !opened.is_dir() {
+            return None;
+        }
+        Some((read_user_xattrs(&file).ok()?, opened))
     }
     #[cfg(not(target_os = "freebsd"))]
     {
-        let _ = path;
-        BTreeMap::new()
+        Some((BTreeMap::new(), meta))
+    }
+}
+
+/// Read from an already opened pre-image. An empty map proves there
+/// were no user attributes. Errors leave that state unknown.
+pub fn read_user_xattrs(file: &std::fs::File) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd::read(file)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = file;
+        Ok(BTreeMap::new())
     }
 }
 
@@ -46,24 +79,30 @@ pub fn read_user_xattrs_at_path(path: &Path) -> BTreeMap<String, Vec<u8>> {
 mod freebsd {
     use std::collections::BTreeMap;
     use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
     use std::os::fd::AsRawFd;
-    use std::path::Path;
 
-    pub fn read(path: &Path) -> BTreeMap<String, Vec<u8>> {
-        let file = match std::fs::OpenOptions::new().read(true).open(path) {
-            Ok(f) => f,
-            Err(_) => return BTreeMap::new(),
-        };
+    pub fn read(file: &File) -> io::Result<BTreeMap<String, Vec<u8>>> {
         let fd = file.as_raw_fd();
         let ns = libc::EXTATTR_NAMESPACE_USER;
         let list_size = unsafe { libc::extattr_list_fd(fd, ns, std::ptr::null_mut(), 0) };
-        if list_size <= 0 {
-            return BTreeMap::new();
+        if list_size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if list_size == 0 {
+            return Ok(BTreeMap::new());
         }
         let mut buf = vec![0u8; list_size as usize];
         let n = unsafe { libc::extattr_list_fd(fd, ns, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            return BTreeMap::new();
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n > list_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xattr list grew during read",
+            ));
         }
         let mut out = BTreeMap::new();
         let mut i = 0usize;
@@ -73,33 +112,39 @@ mod freebsd {
         while i < end {
             let len = buf[i] as usize;
             i += 1;
-            if i + len > end {
-                break;
+            if len == 0 || i + len > end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete xattr name",
+                ));
             }
             let name_bytes = &buf[i..i + len];
             i += len;
-            let Ok(name) = std::str::from_utf8(name_bytes) else {
-                continue;
-            };
-            let Ok(cname) = CString::new(name) else {
-                continue;
-            };
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let cname = CString::new(name)?;
             let val_size =
                 unsafe { libc::extattr_get_fd(fd, ns, cname.as_ptr(), std::ptr::null_mut(), 0) };
             if val_size < 0 {
-                continue;
+                return Err(io::Error::last_os_error());
             }
             let mut val = vec![0u8; val_size as usize];
             let m = unsafe {
                 libc::extattr_get_fd(fd, ns, cname.as_ptr(), val.as_mut_ptr().cast(), val.len())
             };
             if m < 0 {
-                continue;
+                return Err(io::Error::last_os_error());
+            }
+            if m > val_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "xattr value grew during read",
+                ));
             }
             val.truncate(m as usize);
             out.insert(name.to_string(), val);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -126,17 +171,20 @@ pub fn post_exec_sweep(
     command: shit_planner::events::CommandId,
     live_baseline: &crate::baseline::LiveBaseline,
     index: &shit_store::Index,
-) {
+) -> bool {
     let Some(cache) = live_baseline.get_cwd(cwd) else {
-        return;
+        return true;
     };
     let entries = cache.snapshot_entries();
     if entries.is_empty() {
-        return;
+        return true;
     }
     let mut emitted = 0usize;
+    let mut complete = true;
     for (path, entry) in entries {
-        let current = read_user_xattrs_at_path(&path);
+        let Some((current, live_stat)) = xattrs_and_metadata(&path) else {
+            continue;
+        };
         if current == entry.xattrs {
             continue;
         }
@@ -145,9 +193,6 @@ pub fn post_exec_sweep(
         // the planner's RestoreMetadata inverse doesn't touch them
         // (target equals current ⇒ executor sees mode/uid/gid/mtime
         // unchanged and skips them).
-        let Some(live_stat) = std::fs::metadata(&path).ok() else {
-            continue;
-        };
         use std::os::unix::fs::MetadataExt;
         let live_mode = live_stat.mode();
         let live_uid = live_stat.uid();
@@ -194,6 +239,7 @@ pub fn post_exec_sweep(
             },
         };
         if let Err(e) = index.put_event(&event) {
+            complete = false;
             tracing::warn!(
                 err = %e,
                 path = %path.display(),
@@ -211,6 +257,7 @@ pub fn post_exec_sweep(
             "post-exec xattr sweep emitted MetadataChange events"
         );
     }
+    complete
 }
 
 #[cfg(all(test, target_os = "freebsd"))]
@@ -228,5 +275,43 @@ mod tests {
     fn missing_path_returns_empty() {
         let got = read_user_xattrs_at_path(Path::new("/no/such/path/shit-xattr-test"));
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn post_exec_sweep_skips_a_regular_file_replaced_by_a_fifo() {
+        use shit_planner::{BlobHash, CommandId, InodeRef};
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tracked");
+        std::fs::write(&path, b"before").unwrap();
+        let meta = path.metadata().unwrap();
+        let baseline = crate::baseline::LiveBaseline::new();
+        baseline.entry_for_cwd(dir.path()).insert(
+            path.clone(),
+            crate::baseline::BaselineEntry::new(
+                InodeRef::new(meta.dev(), meta.ino()),
+                BlobHash::from_bytes([1; 32]),
+                meta.len(),
+                BTreeMap::from([("label".to_string(), b"before".to_vec())]),
+            ),
+        );
+        std::fs::remove_file(&path).unwrap();
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sweep = std::thread::spawn(move || {
+            let index = shit_store::Index::open(dir.path().join("index.sqlite")).unwrap();
+            let command = CommandId {
+                session: uuid::Uuid::nil(),
+                seq: 1,
+            };
+            let complete = post_exec_sweep(dir.path(), command, &baseline, &index);
+            tx.send(complete).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("FIFO blocked the sweep")
+        );
+        sweep.join().unwrap();
     }
 }

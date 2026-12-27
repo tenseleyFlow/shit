@@ -70,6 +70,8 @@ enum ControlMsg {
     Attach {
         command: CommandId,
         root_path: PathBuf,
+        /// B6 - the daemon's snapshot of the root's dataset, if any.
+        snapshot: Option<shit_proto::ZfsSnapshotRef>,
     },
     Detach {
         command: CommandId,
@@ -151,6 +153,15 @@ struct WatchState {
     /// Wall clock when the attach began, in ns since the epoch. An entry
     /// whose birth time is later was created after the listing started.
     attached_at_ns: i128,
+    /// B6 - the ZFS snapshot the daemon took before the command ran.
+    /// A file it holds gets its pre-image from there.
+    snapshot: Option<shit_proto::ZfsSnapshotRef>,
+    /// Attach-time names for each regular file on the snapshotted device.
+    snapshot_paths: HashMap<(u64, u64), Vec<PathBuf>>,
+    /// Single-name snapshot inodes whose last unlink was already sent.
+    snapshot_final_deletes: HashSet<(u64, u64)>,
+    /// Held vnode fds whose snapshot writes need a final drift hash.
+    snapshot_writes: HashMap<(u64, u64), RawFd>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +263,7 @@ impl PumpState {
         kq: &KqueueFd,
         command: CommandId,
         root_path: &Path,
+        snapshot: Option<shit_proto::ZfsSnapshotRef>,
     ) -> Result<(), CaptureAttachError> {
         let attached_at_ns = now_unix_nanos();
         let subtree_result = match &self.slash_fd {
@@ -291,13 +303,23 @@ impl PumpState {
         // `register_subtree` (past the depth limit, or its open failed),
         // so nothing under it is in the baseline.
         let mut tracked_ids: HashSet<(u64, u64)> = HashSet::new();
+        let mut snapshot_paths: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
         let mut listed_subdirs: Vec<(u64, u64)> = Vec::new();
         for raw in tracked_fds(&subtree) {
-            let Some((dev, inode, ft)) = fstat_dev_inode_kind(raw) else {
+            let Some((dev, inode, ft, _)) = fstat_vnode(raw) else {
                 continue;
             };
             acct.note_baseline_id((dev, inode));
             tracked_ids.insert((dev, inode));
+            if ft == FileType::Regular
+                && snapshot.as_ref().is_some_and(|snap| snap.dev == dev)
+                && let Some(path) = subtree.path_for_fd(raw)
+            {
+                snapshot_paths
+                    .entry((dev, inode))
+                    .or_default()
+                    .push(path.to_path_buf());
+            }
             if ft != FileType::Directory {
                 continue;
             }
@@ -401,25 +423,52 @@ impl PumpState {
                 baseline_ran,
                 send_failures: 0,
                 attached_at_ns,
+                snapshot,
+                snapshot_paths,
+                snapshot_final_deletes: HashSet::new(),
+                snapshot_writes: HashMap::new(),
             },
         );
         Ok(())
     }
 
-    fn detach(&mut self, command: CommandId) {
-        if let Some(ws) = self.watches.remove(&command) {
+    fn detach(&mut self, command: CommandId) -> bool {
+        if let Some(mut ws) = self.watches.remove(&command) {
+            for ((dev, inode), fd) in std::mem::take(&mut ws.snapshot_writes) {
+                let result = final_snapshot_hash(fd).and_then(|hash| {
+                    self.conn
+                        .send_response(&HelperResponse::SnapshotPostHash {
+                            session: command.session,
+                            seq: command.seq,
+                            dev,
+                            inode,
+                            hash,
+                        })
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = result {
+                    tracing::warn!(fd, error = %e, "snapshot post-write hash unavailable at close");
+                    // A captured pre-image cannot substitute for the
+                    // missing final drift check.
+                    ws.send_failures = ws.send_failures.saturating_add(1);
+                }
+            }
             for raw in tracked_fds(&ws.subtree) {
                 self.fd_to_command.remove(&raw);
             }
             // Before the caller's UnwatchTreeFlushed, so the daemon sees
             // every loss for the command ahead of the close barrier.
-            send_observations(&self.conn, command, ws.acct.close(ws.send_failures, None));
+            let observations = ws.acct.close(ws.send_failures, None);
+            let complete = ws.snapshot.is_none() || observations.is_empty();
+            send_observations(&self.conn, command, observations);
             tracing::info!(
                 %command.session,
                 seq = command.seq,
                 "watch detached",
             );
+            return complete;
         }
+        true
     }
 
     fn handle_vnode(&mut self, fd: RawFd, kind: VnodeEventKind) {
@@ -437,12 +486,12 @@ impl PumpState {
         // Only Write/Extend/Delete trigger pre-image capture; other
         // kinds (Link, Rename, Revoke) get a trace log for now —
         // future S29.x sub-sprints land them.
-        let is_delete = matches!(kind, VnodeEventKind::Delete);
-        let triggers = matches!(
+        let is_delete = matches!(kind, VnodeEventKind::Delete | VnodeEventKind::WriteDelete);
+        let is_write = matches!(
             kind,
-            VnodeEventKind::Write | VnodeEventKind::Extend | VnodeEventKind::Delete
+            VnodeEventKind::Write | VnodeEventKind::Extend | VnodeEventKind::WriteDelete
         );
-        if !triggers {
+        if !is_write && !is_delete {
             tracing::trace!(fd, ?kind, "vnode event ignored (not a capture trigger)");
             return;
         }
@@ -463,7 +512,7 @@ impl PumpState {
         // it just means "someone touched the dir," which we may use
         // later for tree-mutation TreeOps but is not a pre-image
         // capture trigger.
-        let (dev, inode, file_type) = match fstat_dev_inode_kind(fd) {
+        let (dev, inode, file_type, nlink) = match fstat_vnode(fd) {
             Some(t) => t,
             None => {
                 tracing::warn!(fd, "fstat failed; skipping capture");
@@ -502,10 +551,83 @@ impl PumpState {
             return;
         }
         let path = ws.subtree.path_for_fd(fd).map(|p| p.to_path_buf());
+        // B6 - a file that was there when the daemon took the command's
+        // ZFS snapshot: the snapshot holds its pre-command bytes, so
+        // the held fd is needed only for the final post-write hash.
+        if let Some(snap) = &ws.snapshot
+            && snap.dev == dev
+            && ws.acct.is_baseline((dev, inode))
+        {
+            let id = (dev, inode);
+            let original_paths = ws.snapshot_paths.get(&id);
+            let single_name_final_delete =
+                is_delete && nlink == 0 && original_paths.is_some_and(|paths| paths.len() == 1);
+            if single_name_final_delete && ws.snapshot_final_deletes.contains(&id) {
+                return;
+            }
+            let original = original_paths.and_then(|paths| {
+                // A vnode can notify both the original and the newly
+                // registered fd when its last name is removed. With one
+                // attach-time name, both describe loss of the same pre-state
+                // entry. A surviving link or multiple original names still
+                // require an exact delete path.
+                let exact = path.as_ref().filter(|p| paths.contains(p));
+                if !is_delete || single_name_final_delete {
+                    exact.or_else(|| paths.first())
+                } else {
+                    exact
+                }
+            });
+            let Some(original) = original else {
+                ws.acct.note_unkeyed(format!(
+                    "cannot prove a snapshot name for inode {inode} at {:?}",
+                    path.as_deref()
+                ));
+                return;
+            };
+            let resp = HelperResponse::SnapshotPreImage {
+                session: command.session,
+                seq: command.seq,
+                dev,
+                inode,
+                path: path_to_string(original),
+                is_delete,
+            };
+            if is_write {
+                ws.acct.note_written((dev, inode));
+            }
+            if !is_delete {
+                ws.snapshot_writes.insert((dev, inode), fd);
+            }
+            if let Err(e) = self.conn.send_response(&resp) {
+                tracing::warn!(error = %e, "SnapshotPreImage send failed");
+                ws.send_failures = ws.send_failures.saturating_add(1);
+                return;
+            }
+            if single_name_final_delete {
+                ws.snapshot_final_deletes.insert(id);
+            }
+            ws.acct.note_captured((dev, inode));
+            ws.dedupe.insert(
+                (dev, inode),
+                DedupeEntry {
+                    invalidated: is_delete,
+                },
+            );
+            tracing::info!(
+                %command.session,
+                seq = command.seq,
+                dev,
+                inode,
+                ?kind,
+                "SnapshotPreImage sent",
+            );
+            return;
+        }
         // R3 slice B — kqueue fires after the write, so a pre-existing
         // file's only pre-write content is its live-baseline pre-image.
         // A tracked file absent from the attach listing was born.
-        if !is_delete {
+        if is_write {
             ws.acct.note_written((dev, inode));
         }
         if !is_delete && !ws.baselined.contains(&(dev, inode)) {
@@ -1039,7 +1161,7 @@ impl PumpState {
         // attribs for now (the planner doesn't have a MetadataChange
         // executor for dirs that's distinct from regular files, and
         // the chmod-undo smoke targets files).
-        let Some((dev, inode, ft)) = fstat_dev_inode_kind(fd) else {
+        let Some((dev, inode, ft, _)) = fstat_vnode(fd) else {
             tracing::warn!(fd, "fstat failed during attrib handling");
             return;
         };
@@ -1135,7 +1257,7 @@ enum FileType {
 /// capture targets (pread on a directory returns EISDIR).
 // st_dev as u64 is a no-op only under the FreeBSD 12+ ABI (OpenBSD i32, DragonFly u32).
 #[allow(clippy::unnecessary_cast)]
-fn fstat_dev_inode_kind(fd: RawFd) -> Option<(u64, u64, FileType)> {
+fn fstat_vnode(fd: RawFd) -> Option<(u64, u64, FileType, u64)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: fd is expected valid; st is writable.
     let rc = unsafe { libc::fstat(fd, &mut st) };
@@ -1147,7 +1269,7 @@ fn fstat_dev_inode_kind(fd: RawFd) -> Option<(u64, u64, FileType)> {
         libc::S_IFDIR => FileType::Directory,
         _ => FileType::Other,
     };
-    Some((st.st_dev as u64, st.st_ino, kind))
+    Some((st.st_dev as u64, st.st_ino, kind, st.st_nlink as u64))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1230,7 +1352,7 @@ fn baseline_walk_and_emit(
     let mut shipped = HashSet::new();
 
     for (fd, path) in subtree.iter_entries() {
-        let Some((dev, inode, kind)) = fstat_dev_inode_kind(fd) else {
+        let Some((dev, inode, kind, _)) = fstat_vnode(fd) else {
             partial = true;
             continue;
         };
@@ -1319,6 +1441,42 @@ fn baseline_shipped(shipped: HashSet<(u64, u64)>, complete_sent: bool) -> HashSe
     } else {
         HashSet::new()
     }
+}
+
+/// blake3 of the whole file behind `fd`, read with `pread` so the
+/// fd's offset is left alone.
+fn hash_fd(fd: RawFd) -> std::io::Result<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut off: libc::off_t = 0;
+    loop {
+        // SAFETY: `buf` is valid for `buf.len()` bytes; `fd` is a
+        // tracked fd the pump owns.
+        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), off) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n as usize]);
+        off += n as libc::off_t;
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
+fn final_snapshot_hash(fd: RawFd) -> Result<[u8; 32], String> {
+    let before = fstat_meta(fd).ok_or_else(|| "cannot stat snapshot write fd".to_string())?;
+    let hash = hash_fd(fd).map_err(|e| e.to_string())?;
+    let after = fstat_meta(fd).ok_or_else(|| "cannot stat hashed snapshot write fd".to_string())?;
+    if before.mtime_unix_nanos != after.mtime_unix_nanos || before.size != after.size {
+        return Err("file changed while finalizing snapshot write hash".to_string());
+    }
+    Ok(hash)
 }
 
 fn path_to_string(p: &Path) -> String {
@@ -1534,9 +1692,8 @@ fn now_unix_nanos() -> i128 {
 /// `Regular`, and caused S29.2 to treat new dirs as files (missing
 /// every `cp -r` event under dst).
 ///
-/// Errors fall through to `Regular` — the planner only acts on
-/// `Directory`/`Regular`/`Symlink` distinctly, and `Regular` is
-/// the safe default fallback for fifo/socket/block/char/etc.
+/// Recognize special files so they take the directory-diff path
+/// without opening them as content sources.
 fn file_kind_at(dir_fd: RawFd, name: &std::ffi::OsStr) -> shit_proto::FileKindWire {
     use shit_proto::FileKindWire as K;
     let name_c = match std::ffi::CString::new(name.as_bytes()) {
@@ -1553,6 +1710,10 @@ fn file_kind_at(dir_fd: RawFd, name: &std::ffi::OsStr) -> shit_proto::FileKindWi
     match (st.st_mode as libc::mode_t) & libc::S_IFMT {
         libc::S_IFDIR => K::Directory,
         libc::S_IFLNK => K::Symlink,
+        libc::S_IFIFO => K::Fifo,
+        libc::S_IFSOCK => K::Socket,
+        libc::S_IFBLK => K::BlockDevice,
+        libc::S_IFCHR => K::CharDevice,
         _ => K::Regular,
     }
 }
@@ -1575,6 +1736,7 @@ impl CaptureControl {
         command_seq: u64,
         root_pid: u32,
         cwd_path: &str,
+        snapshot: Option<shit_proto::ZfsSnapshotRef>,
     ) -> Result<(), CaptureAttachError> {
         let path = if !cwd_path.is_empty() {
             PathBuf::from(cwd_path)
@@ -1592,6 +1754,7 @@ impl CaptureControl {
                 seq: command_seq,
             },
             root_path: path,
+            snapshot,
         };
         // Enqueue only. The pump performs registration and the baseline
         // walk and then sends WatchTreeReady or WatchTreeFailed itself, so
@@ -1746,8 +1909,12 @@ fn pump(
     loop {
         // Try a control command first (low latency for watch/unwatch).
         match ctrl_rx.try_recv() {
-            Ok(ControlMsg::Attach { command, root_path }) => {
-                let result = state.attach(&kq, command, &root_path);
+            Ok(ControlMsg::Attach {
+                command,
+                root_path,
+                snapshot,
+            }) => {
+                let result = state.attach(&kq, command, &root_path, snapshot);
                 if let Err(e) = &result {
                     // Release anything a partial attach left behind
                     // before reporting failure (no-op when nothing was
@@ -1777,24 +1944,37 @@ fn pump(
                 // mappings still attribute it to this command. detach
                 // clears them, so anything handled later would be lost.
                 flush_token = flush_token.wrapping_add(1) & libc::NOTE_FFLAGSMASK;
-                if let Err(detail) = drain_pending_events(&drain_session, &mut state, flush_token) {
-                    tracing::warn!(
-                        %command.session,
-                        seq = command.seq,
-                        %detail,
-                        "bsd capture flush incomplete at detach"
-                    );
-                    let observation = HelperResponse::CaptureRefused {
-                        session: command.session,
-                        seq: command.seq,
-                        path: None,
-                        detail: format!("capture tail may be missing: {detail}"),
-                    };
-                    if let Err(e) = state.conn.send_response(&observation) {
-                        tracing::warn!(err = %e, "CaptureRefused observation send failed");
+                let snapshot = state
+                    .watches
+                    .get(&command)
+                    .is_some_and(|ws| ws.snapshot.is_some());
+                let drain_ok = match drain_pending_events(&drain_session, &mut state, flush_token) {
+                    Ok(()) => true,
+                    Err(detail) => {
+                        tracing::warn!(
+                            %command.session,
+                            seq = command.seq,
+                            %detail,
+                            "bsd capture flush incomplete at detach"
+                        );
+                        let observation = HelperResponse::CaptureRefused {
+                            session: command.session,
+                            seq: command.seq,
+                            path: None,
+                            detail: format!("capture tail may be missing: {detail}"),
+                        };
+                        if let Err(e) = state.conn.send_response(&observation) {
+                            tracing::warn!(err = %e, "CaptureRefused observation send failed");
+                        }
+                        false
                     }
+                };
+                let detached_complete = state.detach(command);
+                if snapshot && (!drain_ok || !detached_complete) {
+                    // A flush marker would clear the daemon's durable
+                    // refusal. Lost observations must never permit that.
+                    continue;
                 }
-                state.detach(command);
                 // After detach the pump attributes nothing more to this
                 // command, and every response it sent for the command is
                 // already on the wire ahead of this marker.
@@ -1898,6 +2078,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn directory_diff_recognizes_a_fifo_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = std::ffi::CString::new(dir.path().join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let fd = std::fs::File::open(dir.path()).unwrap();
+        assert_eq!(
+            file_kind_at(fd.as_raw_fd(), std::ffi::OsStr::new("pipe")),
+            shit_proto::FileKindWire::Fifo
+        );
+    }
+
     /// R3 slice B review item 3. A directory whose attach-time listing
     /// failed has an empty baseline, so without a birth time a file
     /// found in it later cannot be told apart from one the listing
@@ -1914,7 +2106,7 @@ mod tests {
         let (mut state, kq, daemon) = hand_driven_state(dir.path());
         let cmd = command(78);
         FAIL_LISTING_FOR_TEST.with(|f| *f.borrow_mut() = Some(sub.clone()));
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         FAIL_LISTING_FOR_TEST.with(|f| *f.borrow_mut() = None);
         std::fs::write(sub.join("new"), b"").unwrap();
         state.handle_dir_change(cmd, tracked_fd(&state, cmd, &sub));
@@ -1929,6 +2121,175 @@ mod tests {
         );
     }
 
+    /// B6: a write to a file the command's ZFS snapshot holds (same
+    /// device, there at attach) is answered with `SnapshotPreImage`
+    /// before the final write hash; a snapshot of another device
+    /// leaves the read-time path in charge.
+    #[test]
+    fn write_to_a_snapshotted_file_sends_a_snapshot_pre_image() {
+        use std::os::unix::fs::MetadataExt;
+        for same_dev in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let f = root.join("f");
+            std::fs::write(&f, b"before").unwrap();
+            let dev = std::fs::metadata(&root).unwrap().dev();
+            let (mut state, kq, daemon) = hand_driven_state(dir.path());
+            let cmd = command(90);
+            let snap = shit_proto::ZfsSnapshotRef {
+                dataset: "pool/w".into(),
+                name: "shitd-x".into(),
+                mountpoint: path_to_string(dir.path()),
+                dev: if same_dev { dev } else { dev ^ 1 },
+            };
+            state.attach(&kq, cmd, &root, Some(snap)).unwrap();
+            std::fs::write(&f, b"after").unwrap();
+            let fd = tracked_fd(&state, cmd, &f);
+            state.handle_vnode(fd, VnodeEventKind::Write);
+            std::fs::write(&f, b"final contents").unwrap();
+            state.handle_vnode(fd, VnodeEventKind::Write);
+            assert!(state.detach(cmd));
+            drop(state);
+            let mut snapshot_pre = Vec::new();
+            let mut final_hashes = Vec::new();
+            let mut fd_pre = 0;
+            let mut refusals = Vec::new();
+            while let Ok((resp, _)) = daemon.recv_response_with_fd() {
+                match resp {
+                    HelperResponse::SnapshotPreImage {
+                        path, is_delete, ..
+                    } => snapshot_pre.push((path, is_delete)),
+                    HelperResponse::SnapshotPostHash { hash, .. } => final_hashes.push(hash),
+                    HelperResponse::CapturedPreImage { .. } => fd_pre += 1,
+                    HelperResponse::CaptureRefused { detail, .. } => refusals.push(detail),
+                    _ => {}
+                }
+            }
+            if same_dev {
+                assert_eq!(snapshot_pre, vec![(path_to_string(&f), false)]);
+                assert_eq!(
+                    final_hashes,
+                    vec![*blake3::hash(b"final contents").as_bytes()]
+                );
+                assert_eq!(fd_pre, 0);
+                assert!(refusals.is_empty(), "{refusals:?}");
+            } else {
+                assert!(snapshot_pre.is_empty(), "{snapshot_pre:?}");
+                assert!(final_hashes.is_empty());
+                assert_eq!(fd_pre, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_write_through_a_new_alias_uses_its_original_name() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::write(&a, b"before").unwrap();
+        let dev = a.metadata().unwrap().dev();
+
+        let (mut state, kq, daemon) = hand_driven_state(dir.path());
+        let cmd = command(91);
+        state
+            .attach(
+                &kq,
+                cmd,
+                &root,
+                Some(shit_proto::ZfsSnapshotRef {
+                    dataset: "pool/w".into(),
+                    name: "fixture".into(),
+                    mountpoint: path_to_string(dir.path()),
+                    dev,
+                }),
+            )
+            .unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
+        std::fs::write(&b, b"edited").unwrap();
+        state.handle_vnode(tracked_fd(&state, cmd, &b), VnodeEventKind::Write);
+        assert!(state.detach(cmd));
+        drop(state);
+
+        let mut paths = Vec::new();
+        while let Ok((response, _)) = daemon.recv_response_with_fd() {
+            if let HelperResponse::SnapshotPreImage {
+                path,
+                is_delete: false,
+                ..
+            } = response
+            {
+                paths.push(path);
+            }
+        }
+        assert_eq!(paths, vec![path_to_string(&a)]);
+    }
+
+    #[test]
+    fn snapshot_delete_after_rename_uses_the_original_name_once() {
+        use std::os::unix::fs::MetadataExt;
+        for original_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let original = root.join("original");
+            let renamed = root.join("renamed");
+            std::fs::write(&original, b"before").unwrap();
+            let meta = original.metadata().unwrap();
+            let (mut state, kq, daemon) = hand_driven_state(dir.path());
+            let cmd = command(92);
+            state
+                .attach(
+                    &kq,
+                    cmd,
+                    &root,
+                    Some(shit_proto::ZfsSnapshotRef {
+                        dataset: "pool/w".into(),
+                        name: "fixture".into(),
+                        mountpoint: path_to_string(dir.path()),
+                        dev: meta.dev(),
+                    }),
+                )
+                .unwrap();
+            let original_fd = tracked_fd(&state, cmd, &original);
+            std::fs::rename(&original, &renamed).unwrap();
+            state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
+            let renamed_fd = tracked_fd(&state, cmd, &renamed);
+            std::fs::remove_file(&renamed).unwrap();
+            let fds = if original_first {
+                [original_fd, renamed_fd]
+            } else {
+                [renamed_fd, original_fd]
+            };
+            for fd in fds {
+                state.handle_vnode(fd, VnodeEventKind::Delete);
+            }
+            assert!(
+                state.detach(cmd),
+                "the renamed file has a snapshot pre-image"
+            );
+            drop(state);
+
+            let mut deletes = Vec::new();
+            while let Ok((response, _)) = daemon.recv_response_with_fd() {
+                if let HelperResponse::SnapshotPreImage {
+                    path,
+                    inode,
+                    is_delete: true,
+                    ..
+                } = response
+                {
+                    deletes.push((path, inode));
+                }
+            }
+            assert_eq!(deletes, vec![(path_to_string(&original), meta.ino())]);
+        }
+    }
+
     /// With a birth time, a file created after the attach is born even
     /// in a directory whose listing failed.
     #[cfg(target_os = "freebsd")]
@@ -1941,7 +2302,7 @@ mod tests {
         let (mut state, kq, daemon) = hand_driven_state(dir.path());
         let cmd = command(80);
         FAIL_LISTING_FOR_TEST.with(|f| *f.borrow_mut() = Some(sub.clone()));
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         FAIL_LISTING_FOR_TEST.with(|f| *f.borrow_mut() = None);
         std::fs::write(sub.join("new"), b"").unwrap();
         state.handle_dir_change(cmd, tracked_fd(&state, cmd, &sub));
@@ -1970,7 +2331,7 @@ mod tests {
         std::fs::write(outside.join("f"), b"old content").unwrap();
         let (mut state, kq, daemon) = hand_driven_state(dir.path());
         let cmd = command(81);
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         // The file predates the attach by more than the slack.
         state.watches.get_mut(&cmd).unwrap().attached_at_ns += 2 * BIRTH_SLACK_NS;
         std::fs::rename(outside.join("f"), root.join("f")).unwrap();
@@ -2002,7 +2363,7 @@ mod tests {
         std::fs::write(deep.join("f"), b"old content").unwrap();
         let (mut state, kq, daemon) = hand_driven_state(dir.path());
         let cmd = command(82);
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         assert!(!state.watches[&cmd].acct.listing_complete());
         std::fs::rename(deep.join("f"), root.join("f")).unwrap();
         state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
@@ -2032,7 +2393,7 @@ mod tests {
         std::fs::write(outside.join("d/f"), b"old content").unwrap();
         let (mut state, kq, daemon) = hand_driven_state(dir.path());
         let cmd = command(83);
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         assert!(state.watches[&cmd].acct.listing_complete());
         std::fs::rename(outside.join("d"), root.join("d")).unwrap();
         state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
@@ -2058,7 +2419,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (mut state, kq, _daemon) = hand_driven_state(dir.path());
         let cmd = command(84);
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         std::fs::create_dir(root.join("d")).unwrap();
         state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
         let d_fd = tracked_fd(&state, cmd, &root.join("d"));
@@ -2078,7 +2439,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (mut state, kq, daemon) = hand_driven_state(dir.path());
         let cmd = command(85);
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         let f = root.join("f");
         std::fs::write(&f, b"extracted").unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
@@ -2175,7 +2536,7 @@ mod tests {
         let (control, _pump) = spawn(Arc::new(helper), dir.path().join("staging"), None).unwrap();
         let session = Uuid::from_u128(77);
         control
-            .on_watch_tree(session, 1, std::process::id(), root.to_str().unwrap())
+            .on_watch_tree(session, 1, std::process::id(), root.to_str().unwrap(), None)
             .unwrap();
         // The attach streams baseline responses ahead of its outcome.
         loop {
@@ -2218,10 +2579,12 @@ mod tests {
 
         // Returns immediately even though nothing has consumed the Attach.
         control
-            .on_watch_tree(session, 17, 4242, "/tmp/capture-root")
+            .on_watch_tree(session, 17, 4242, "/tmp/capture-root", None)
             .expect("enqueue should not wait for the pump");
 
-        let ControlMsg::Attach { command, root_path } = rx
+        let ControlMsg::Attach {
+            command, root_path, ..
+        } = rx
             .recv_timeout(Duration::from_secs(1))
             .expect("capture pump should receive attach")
         else {
@@ -2237,9 +2600,9 @@ mod tests {
         let (tx, _rx) = sync_channel::<ControlMsg>(1);
         let control = CaptureControl { tx };
         control
-            .on_watch_tree(Uuid::nil(), 1, 1, "/tmp/a")
+            .on_watch_tree(Uuid::nil(), 1, 1, "/tmp/a", None)
             .expect("first enqueue");
-        let second = control.on_watch_tree(Uuid::nil(), 2, 1, "/tmp/b");
+        let second = control.on_watch_tree(Uuid::nil(), 2, 1, "/tmp/b", None);
         assert!(matches!(
             second,
             Err(CaptureAttachError::ControlChannelFull)
@@ -2291,7 +2654,7 @@ mod tests {
         drop(rx);
         let control = CaptureControl { tx };
 
-        let result = control.on_watch_tree(Uuid::nil(), 29, 6262, "/tmp/capture-root");
+        let result = control.on_watch_tree(Uuid::nil(), 29, 6262, "/tmp/capture-root", None);
         assert!(matches!(
             result,
             Err(CaptureAttachError::ControlChannelClosed)
@@ -2304,11 +2667,11 @@ mod tests {
         let path = dir.path().join("probe");
         std::fs::write(&path, b"x").unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        let (dev, inode, kind) = fstat_dev_inode_kind(f.as_raw_fd()).expect("fstat ok");
+        let (dev, inode, kind, _) = fstat_vnode(f.as_raw_fd()).expect("fstat ok");
         assert!(dev > 0 || inode > 0);
         assert_eq!(kind, FileType::Regular);
         let d = std::fs::File::open(dir.path()).unwrap();
-        let (_, _, dir_kind) = fstat_dev_inode_kind(d.as_raw_fd()).expect("fstat ok");
+        let (_, _, dir_kind, _) = fstat_vnode(d.as_raw_fd()).expect("fstat ok");
         assert_eq!(dir_kind, FileType::Directory);
     }
 
@@ -2405,7 +2768,7 @@ mod tests {
             session: Uuid::from_u128(79),
             seq: 1,
         };
-        state.attach(&kq, cmd, &root).unwrap();
+        state.attach(&kq, cmd, &root, None).unwrap();
         drop(conn_b);
         std::fs::write(root.join("new"), b"").unwrap();
         let root_fd = *state.watches[&cmd].dir_baselines.keys().next().unwrap();

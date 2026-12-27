@@ -867,6 +867,98 @@ fn dispatch_response(
     strict_capture: bool,
 ) {
     match resp {
+        HelperResponse::SnapshotPreImage {
+            session,
+            seq,
+            dev,
+            inode,
+            path,
+            is_delete,
+        } => {
+            let command = CommandId { session, seq };
+            let path_buf: PathBuf = shit_proto::wire_path::decode(&path);
+            let ev = crate::zfs_snap::SnapshotPreImage {
+                command,
+                dev,
+                inode,
+                path: path_buf.clone(),
+                is_delete,
+            };
+            // The helper sends these only for regular files.
+            let mut mode = 0o100644;
+            match crate::zfs_snap::journal_pre_image(&ev, index, blob_store) {
+                Ok((m, write)) => {
+                    mode = m;
+                    if let Some(id) = write {
+                        watch_ready.note_snapshot_write(command, InodeRef::new(dev, inode), id);
+                    }
+                }
+                Err(why) => {
+                    if !is_delete
+                        || matches!(
+                            why,
+                            crate::zfs_snap::PreImageError::Journal(_)
+                                | crate::zfs_snap::PreImageError::Mount(_)
+                        )
+                    {
+                        watch_ready.note_snapshot_loss(command);
+                    }
+                    tracing::warn!(%session, seq, %why, "zfs snapshot pre-image unavailable");
+                    // The helper read nothing itself: without the snapshot's
+                    // bytes this change has no pre-image at all.
+                    let detail = format!(
+                        "the pre-image of {} could not be read from the command's zfs snapshot: {why}",
+                        path_buf.display()
+                    );
+                    if let Err(e) = journal_refusal(
+                        index,
+                        command,
+                        Some(path_buf.clone()),
+                        "capture-incomplete",
+                        detail,
+                    ) {
+                        watch_ready.note_snapshot_loss(command);
+                        tracing::error!(error = %e, %session, seq, "snapshot pre-image refusal journal failed");
+                    }
+                }
+            }
+            if is_delete {
+                if let Err(e) = journal_unlink_idempotent(
+                    index,
+                    command,
+                    crate::server::next_ts(),
+                    InodeRef::new(dev, inode),
+                    path_buf,
+                    kind_from_mode_bits(mode),
+                    mode,
+                ) {
+                    tracing::error!(error = %e, %session, seq, "snapshot delete Unlink journal failed");
+                    note_ingest_failure(
+                        watch_ready,
+                        strict_capture,
+                        index,
+                        command,
+                        format!("a deletion could not be journaled: {e}"),
+                    );
+                }
+            }
+        }
+        HelperResponse::SnapshotPostHash {
+            session,
+            seq,
+            dev,
+            inode,
+            hash,
+        } => {
+            let command = CommandId { session, seq };
+            let ids = watch_ready.take_snapshot_writes(command, InodeRef::new(dev, inode));
+            if !ids.is_empty()
+                && let Err(e) = index.set_zfs_post_hash(&ids, BlobHash::from_bytes(hash))
+            {
+                tracing::warn!(%command, %dev, %inode, err = %e, "could not journal final snapshot write hash");
+                watch_ready.note_snapshot_loss(command);
+            }
+        }
         HelperResponse::CapturedPreImage {
             session,
             seq,
@@ -922,6 +1014,7 @@ fn dispatch_response(
                     ) {
                         tracing::error!(error = %e, %session, seq, "marker-only Unlink journal failed");
                         note_ingest_failure(
+                            watch_ready,
                             strict_capture,
                             index,
                             command,
@@ -932,6 +1025,7 @@ fn dispatch_response(
                 }
                 tracing::error!(%session, seq, dev, inode, "CapturedPreImage missing SCM_RIGHTS fd");
                 note_ingest_failure(
+                    watch_ready,
                     strict_capture,
                     index,
                     CommandId { session, seq },
@@ -992,6 +1086,7 @@ fn dispatch_response(
                 ) {
                     tracing::error!(error = %e, %session, seq, "baseline-promoted FilePreImage journal failed");
                     note_ingest_failure(
+                        watch_ready,
                         strict_capture,
                         index,
                         cmd,
@@ -1006,6 +1101,7 @@ fn dispatch_response(
             // the store. The journaled bytes below are post-write.
             if !is_delete && live_baseline.ingest_failed(session, dev, inode) {
                 note_ingest_failure(
+                    watch_ready,
                     strict_capture,
                     index,
                     cmd,
@@ -1040,6 +1136,7 @@ fn dispatch_response(
             ) {
                 tracing::error!(error = %e, %session, seq, "failed to journal CapturedPreImage");
                 note_ingest_failure(
+                    watch_ready,
                     strict_capture,
                     index,
                     cmd,
@@ -1135,6 +1232,7 @@ fn dispatch_response(
             if let Err(e) = handle_tree_mutation(session, seq, op, ts_unix_nanos, index) {
                 tracing::error!(error = %e, %session, seq, "failed to journal TreeMutation");
                 note_ingest_failure(
+                    watch_ready,
                     strict_capture,
                     index,
                     CommandId { session, seq },
@@ -1170,6 +1268,7 @@ fn dispatch_response(
                     "failed to journal CapturedMetadataChange"
                 );
                 note_ingest_failure(
+                    watch_ready,
                     strict_capture,
                     index,
                     CommandId { session, seq },
@@ -1234,6 +1333,7 @@ fn dispatch_response(
             if path.is_none() && live_baseline.forget_command_watch(cmd) {
                 journal_lost_deferred_creates(index, cmd);
             }
+            watch_ready.note_snapshot_loss(cmd);
             if strict_capture {
                 tracing::warn!(%session, seq, ?path, %detail, "helper capture refusal (strict; journaling)");
                 journal_capture_refused_or_log(
@@ -1344,10 +1444,16 @@ fn journal_lost_deferred_creates(index: &Index, command: CommandId) {
 }
 
 /// R3 slice B — the daemon received a capture event and could not
-/// journal it, so the command's capture is incomplete. Strict mode
-/// journals a command-scoped refusal; default mode has already logged
-/// the error.
-fn note_ingest_failure(strict_capture: bool, index: &Index, command: CommandId, detail: String) {
+/// journal it. Preserve any pending ZFS refusal even if the helper
+/// subsequently delivers a successful close barrier.
+fn note_ingest_failure(
+    watch_ready: &crate::watch_ready::WatchReadyMap,
+    strict_capture: bool,
+    index: &Index,
+    command: CommandId,
+    detail: String,
+) {
+    watch_ready.note_snapshot_loss(command);
     if strict_capture {
         journal_capture_refused_or_log(index, command, None, detail);
     }
@@ -1842,7 +1948,7 @@ fn put_unlink(
 /// to a real `FilePreImage` event happens later via
 /// `CapturedPreImage`'s baseline-swap path.
 #[allow(clippy::too_many_arguments)]
-fn handle_baseline_captured(
+pub(crate) fn handle_baseline_captured(
     session: uuid::Uuid,
     cwd: std::path::PathBuf,
     dev: u64,
@@ -2316,6 +2422,92 @@ mod tests_dispatch {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn failed_tree_and_metadata_inserts_keep_the_durable_snapshot_refusal() {
+        use shit_proto::{FileKindWire, FileMetadataWire, TreeOpWire};
+        let meta = |mode| FileMetadataWire {
+            mode,
+            uid: 1,
+            gid: 1,
+            size: 1,
+            mtime_unix_nanos: 0,
+            xattrs: Default::default(),
+            flags: 0,
+        };
+        let cmd = CommandId {
+            session: Uuid::from_u128(1),
+            seq: 1,
+        };
+        let tree = || HelperResponse::TreeMutation {
+            session: cmd.session,
+            seq: cmd.seq,
+            ts_unix_nanos: 1,
+            op: TreeOpWire::Create {
+                dev: 1,
+                inode: 2,
+                path: "/tmp/watched/new".into(),
+                kind: FileKindWire::Regular,
+                mode: 0o100644,
+            },
+        };
+        let metadata = || HelperResponse::CapturedMetadataChange {
+            session: cmd.session,
+            seq: cmd.seq,
+            dev: 1,
+            inode: 3,
+            path: Some("/tmp/watched/existing".into()),
+            before: meta(0o100644),
+            after: meta(0o100600),
+            ts_unix_nanos: 2,
+        };
+        for strict in [false, true] {
+            for resp in [tree(), metadata()] {
+                let dir = tempfile::tempdir().unwrap();
+                let index = index_with_command(dir.path(), cmd);
+                let blobs = BlobStore::open(dir.path().join("blobs")).unwrap();
+                let map = crate::watch_ready::WatchReadyMap::new();
+                let guard = index
+                    .put_event(&CaptureEvent {
+                        id: EventId(0),
+                        command: cmd,
+                        ts: crate::server::next_ts(),
+                        partial: false,
+                        kind: CaptureEventKind::CaptureRefused {
+                            class: shit_planner::events::ZFS_CAPTURE_UNPROVEN.to_string(),
+                            detail: "capture pending".into(),
+                            path: "/tmp/watched".into(),
+                        },
+                    })
+                    .unwrap();
+                map.register_snapshot_capture(cmd, guard);
+                map.mark_ready(cmd);
+                map.note_wait_succeeded(cmd);
+                map.note_hook_confirmed(cmd);
+                assert_eq!(map.completed_snapshot_capture(cmd), Some(guard));
+                index
+                    .conn_for_test()
+                    .lock()
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TRIGGER reject_capture BEFORE INSERT ON events
+                     WHEN NEW.discriminant IN ('TreeOpCreate', 'MetadataChange')
+                     BEGIN SELECT RAISE(FAIL, 'injected capture insert failure'); END;",
+                    )
+                    .unwrap();
+
+                dispatch(resp, &index, &blobs, &map, strict);
+                assert_eq!(map.completed_snapshot_capture(cmd), None);
+                let events = index.events_for_command(cmd);
+                assert!(
+                    events
+                        .iter()
+                        .all(|ev| { matches!(ev.kind, CaptureEventKind::CaptureRefused { .. }) })
+                );
+                assert_eq!(events.len(), if strict { 2 } else { 1 });
+            }
+        }
     }
 
     #[test]
