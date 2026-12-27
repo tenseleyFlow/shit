@@ -69,6 +69,22 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         op.tier() == InverseTier::Files
     }
 
+    fn verify_sources(&self, op: &InverseOp) -> Result<(), String> {
+        if let InverseOp::RestoreContent { path, blob, .. } = op {
+            self.blob_reader
+                .verify(blob)
+                .map_err(|e| format!("{}: cannot open restore blob {blob}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn verify_removal(&self, op: &InverseOp, preceding: &[&InverseOp]) -> Result<(), String> {
+        let InverseOp::Unlink { path } = op else {
+            return Ok(());
+        };
+        verify_directory_removal(path, preceding)
+    }
+
     fn execute(&self, op: &InverseOp, dry_run: bool, _policy: ConflictPolicy) -> ExecutionOutcome {
         if !self.supports(op) {
             return ExecutionOutcome::Failed {
@@ -694,32 +710,99 @@ fn restore_mtime_only(path: &Path, target: &crate::metadata::FileMetadata) -> Re
     .map_err(|e| format!("utimensat {path:?}: {e}"))
 }
 
+/// Follow prior renames back to the directory's current location, then
+/// check where the prior inverses would leave each of its current children.
+fn verify_directory_removal(path: &Path, preceding: &[&InverseOp]) -> Result<(), String> {
+    let current_meta = fs::symlink_metadata(path);
+    if current_meta.as_ref().is_ok_and(|meta| !meta.is_dir()) {
+        return Ok(());
+    }
+    let mut current = path.to_path_buf();
+    for op in preceding.iter().rev() {
+        match op {
+            InverseOp::Rename { from, to } if current.starts_with(to) => {
+                current = from.join(current.strip_prefix(to).unwrap());
+            }
+            InverseOp::Unlink { path } | InverseOp::RecreatePath { path, .. }
+                if current.starts_with(path) =>
+            {
+                // The current directory generation is gone by this point.
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let meta = match if current == path {
+        current_meta
+    } else {
+        fs::symlink_metadata(&current)
+    } {
+        Ok(meta) => meta,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!(
+                "{}: cannot check directory removal: {e}",
+                path.display()
+            ));
+        }
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let read_error = |e| format!("{}: cannot list directory before undo: {e}", path.display());
+    for entry in fs::read_dir(&current).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?.path();
+        if entry_remains_under(entry.clone(), path, preceding) {
+            return Err(format!(
+                "{}: no planned removal or move out for {}",
+                path.display(),
+                entry.display(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn entry_remains_under(mut entry: PathBuf, dir: &Path, preceding: &[&InverseOp]) -> bool {
+    for op in preceding {
+        match op {
+            InverseOp::Rename { from, to } if entry.starts_with(from) => {
+                entry = to.join(entry.strip_prefix(from).unwrap());
+            }
+            InverseOp::Unlink { path } | InverseOp::RemoveBornDir { path }
+                if entry.starts_with(path) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    entry.starts_with(dir)
+}
+
 /// Remove `path`. Auto-detects file-vs-directory via lstat so the
 /// caller doesn't need to pass `FileKind`.
 ///
 /// For symlinks: removes the symlink itself, not the target — matches
 /// the `unlink(2)` semantic.
 ///
-/// For directories: try empty rmdir first. If ENOTEMPTY, fall back to
-/// `remove_dir_all`. W01.B.fix-rename-coalescing surfaced this: when
-/// the user's command creates a directory AND populates it (e.g.
-/// `git commit` creates `.git/objects/2d/` then writes the new object
-/// file inside), kqueue may capture the dir's TreeOpCreate but miss
-/// the file-inside's TreeOpCreate (race between dir-create and the
-/// watch wiring up via add_path). At undo time the planner emits
-/// `Unlink` for the dir but not for its leftover contents — the dir
-/// is "not empty" in a way the planner couldn't have known about.
-/// Recursive removal is correct here because the dir didn't exist
-/// pre-command, so by construction every file inside was also
-/// created by the command and is part of the undo scope.
+/// A directory's creation says nothing about the origin of its entries.
+/// Require the other inverses to empty it before removing it.
 fn unlink_inner(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("lstat {path:?}: {e}"))?;
     if meta.file_type().is_dir() {
         match fs::remove_dir(path) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => {
-                fs::remove_dir_all(path).map_err(|e2| format!("rmdir-recursive {path:?}: {e2}"))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(format!(
+                "refusing to remove {path:?}: directory still contains entries after its planned removals"
+            )),
             Err(e) => Err(format!("rmdir {path:?}: {e}")),
         }
     } else {
@@ -1114,30 +1197,26 @@ mod tests {
     }
 
     #[test]
-    fn unlink_recursively_removes_nonempty_directory() {
-        // Models the W01.B git-commit-undo case: the command created a
-        // directory AND populated it (e.g. .git/objects/2d/ + an object
-        // file inside), but kqueue only captured the dir's TreeOpCreate.
-        // At undo time the dir is "not empty" — fall back to recursive
-        // removal because by construction the contents were also created
-        // by the command.
+    fn unlink_of_born_directory_preserves_unjournaled_moved_file() {
         let tmpdir = tempfile::tempdir().expect("tempdir");
-        let target = tmpdir.path().join("dir-with-stuff");
+        let original = tmpdir.path().join("original");
+        std::fs::write(&original, b"before the command").unwrap();
+        let target = tmpdir.path().join("born");
         std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("inner-file"), b"x").unwrap();
-        std::fs::create_dir(target.join("inner-dir")).unwrap();
-        std::fs::write(target.join("inner-dir/nested"), b"y").unwrap();
+        let moved = target.join("moved");
+        std::fs::rename(original, &moved).unwrap();
 
         let r = InMemoryBlobReader::new();
         let e = FileExecutor::new(&r);
         let op = InverseOp::Unlink {
             path: target.clone(),
         };
-        assert_eq!(
+        assert!(matches!(
             e.execute(&op, false, ConflictPolicy::default()),
-            ExecutionOutcome::Applied
-        );
-        assert!(!target.exists());
+            ExecutionOutcome::Failed { err }
+                if err.contains("refusing to remove") && err.contains("born")
+        ));
+        assert_eq!(std::fs::read(&moved).unwrap(), b"before the command");
     }
 
     #[test]

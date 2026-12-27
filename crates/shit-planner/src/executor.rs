@@ -216,6 +216,11 @@ pub enum ConflictPolicy {
 /// A streaming variant for large blobs lands in a follow-up sprint.
 pub trait BlobReader {
     fn read(&self, hash: &BlobHash) -> Result<Vec<u8>, BlobReadError>;
+
+    /// Check that a restore can open its source without loading its contents.
+    fn verify(&self, hash: &BlobHash) -> Result<(), BlobReadError> {
+        self.read(hash).map(|_| ())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -406,6 +411,18 @@ impl PrivilegedOpRouter for InMemoryPrivilegedOpRouter {
 pub trait InverseOpExecutor {
     /// Does this executor handle `op`?
     fn supports(&self, op: &InverseOp) -> bool;
+
+    /// Verify external restore sources before any inverse runs. A failed
+    /// check is a refusal, including in a dry-run.
+    fn verify_sources(&self, _op: &InverseOp) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Check whether a removal would leave entries the preceding inverses
+    /// do not account for.
+    fn verify_removal(&self, _op: &InverseOp, _preceding: &[&InverseOp]) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Apply the op. The implementor is responsible for:
     /// - probing the live state and emitting `Conflict { .. }` when the

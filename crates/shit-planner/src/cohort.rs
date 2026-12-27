@@ -128,11 +128,11 @@ fn touches(op: &InverseOp) -> Vec<TouchKey> {
             ..
         }
         | InverseOp::EnsureDir { path, .. }
+        | InverseOp::Unlink { path }
         | InverseOp::RemoveBornDir { path } => {
             out.push(TouchKey::Subtree(path.clone()));
         }
-        InverseOp::Unlink { path }
-        | InverseOp::RecreatePath { path, .. }
+        InverseOp::RecreatePath { path, .. }
         | InverseOp::CreateSymlink { path, .. }
         | InverseOp::FileExtend { path, .. } => {
             out.push(TouchKey::Path(path.clone()));
@@ -283,6 +283,13 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(nodes[0].cohort, 0);
         assert_eq!(nodes[1].cohort, 1);
+    }
+
+    #[test]
+    fn unlink_child_precedes_unlink_of_its_parent() {
+        let mut nodes = [unlink("/born/child"), unlink("/born")];
+        assert_eq!(assign_cohorts(&mut nodes), 2);
+        assert!(nodes[0].cohort < nodes[1].cohort);
     }
 
     #[test]

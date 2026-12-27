@@ -797,17 +797,25 @@ fn empty_dir_moved_into_renamed_dir_then_rm_rf_restores_its_source() {
 }
 
 #[test]
-fn recreated_generation_at_rename_destination_is_removed() {
+fn recreated_directory_is_preserved_when_child_removal_is_unplanned() {
     // `mv d t; rm -rf t; mkdir t; echo new > t/f`
+    // The planner currently subsumes the second generation's t/f Create
+    // under the rename. Its missing inverse must stop the whole plan.
     let mut sim = Sim::new();
     sim.seed_dir("d", 0o755);
     sim.seed_file("d/f", b"old\n", 0o644);
-    let before = sim.snapshot();
     sim.mv("d", "t");
     sim.rm_rf("t");
     sim.mkdir("t");
     sim.write("t/f", b"new\n");
-    assert_restored(&sim, &before);
+    let post = sim.snapshot();
+    let log = sim.undo();
+    assert_eq!(sim.snapshot(), post, "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains("refused (directory-not-empty)")),
+        "{log:?}"
+    );
 }
 
 #[test]
@@ -854,6 +862,36 @@ fn moved_file_unlinked_without_pre_image_refuses() {
         "no refusal\n{}",
         log.join("\n")
     );
+}
+
+#[test]
+fn uncaptured_unlink_before_create_blocks_undo() {
+    assert_mixed_undo_refused(false);
+}
+
+#[test]
+fn uncaptured_unlink_after_create_blocks_undo() {
+    assert_mixed_undo_refused(true);
+}
+
+fn assert_mixed_undo_refused(create_first: bool) {
+    let mut sim = Sim::new();
+    sim.seed_file("old", b"lost", 0o600);
+    // A journaled move followed by a regular-file unlink without an image
+    // yields an unproven-move refusal.
+    sim.mv("old", "moved");
+    if create_first {
+        sim.write("new", b"ok");
+    }
+    sim.rm_uncaptured("moved");
+    if !create_first {
+        sim.write("new", b"ok");
+    }
+    let post = sim.snapshot();
+    let log = sim.undo();
+    assert_eq!(sim.snapshot(), post, "{log:?}");
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("refused (unproven-move)"), "{log:?}");
 }
 
 #[test]

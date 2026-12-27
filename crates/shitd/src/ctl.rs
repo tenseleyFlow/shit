@@ -657,6 +657,14 @@ impl shit_planner::BlobReader for BlobReaderShim<'_> {
             .get(*hash)
             .map_err(|e| shit_planner::BlobReadError::NotFound(format!("{hash:?}: {e}")))
     }
+
+    fn verify(&self, hash: &shit_planner::BlobHash) -> Result<(), shit_planner::BlobReadError> {
+        self.blob_store
+            .stat(hash)
+            .map_err(|e| shit_planner::BlobReadError::NotFound(format!("{hash:?}: {e}")))?
+            .ok_or_else(|| shit_planner::BlobReadError::NotFound(hash.to_string()))?;
+        Ok(())
+    }
 }
 
 /// Multi-tier dispatcher used by `handle_undo`. The Orchestrator
@@ -1122,6 +1130,18 @@ impl shit_planner::executor::InverseOpExecutor for MultiTierExecutor<'_> {
             || self.shell_state_executor.supports(op)
     }
 
+    fn verify_sources(&self, op: &shit_planner::InverseOp) -> Result<(), String> {
+        self.file_executor.verify_sources(op)
+    }
+
+    fn verify_removal(
+        &self,
+        op: &shit_planner::InverseOp,
+        preceding: &[&shit_planner::InverseOp],
+    ) -> Result<(), String> {
+        self.file_executor.verify_removal(op, preceding)
+    }
+
     fn execute(
         &self,
         op: &shit_planner::InverseOp,
@@ -1482,7 +1502,7 @@ fn handle_undo(
     let probe = LiveStateProbe::new();
     let reader = BlobReaderShim { blob_store };
 
-    let mut commands_attempted = 0u32;
+    let commands_attempted = commands.len() as u32;
     let mut ops_applied = 0u32;
     let mut ops_skipped = 0u32;
     let mut ops_failed = 0u32;
@@ -1491,11 +1511,7 @@ fn handle_undo(
     let mut detail_lines: Vec<String> = Vec::new();
     let mut refusal_lines: Vec<String> = Vec::new();
 
-    use shit_planner::PlannerStore;
-    for cmd in commands {
-        commands_attempted += 1;
-        let events = index.events_for_command(cmd.command);
-        let undo_plan = plan(cmd.clone(), &events, &probe, index);
+    let executor_for = |cmd: &shit_planner::CommandRecord| {
         // AR06.1: per-command executor so the shell-state runner
         // can be wired with the session-specific precmd-queue
         // path. Other tier executors are cheap stateless wrappers
@@ -1528,7 +1544,7 @@ fn handle_undo(
         let priv_router = crate::priv_op_router::EitherRouter::from_optional_link(
             helper_link.as_ref().map(Arc::clone),
         );
-        let executor = MultiTierExecutor {
+        MultiTierExecutor {
             file_executor: FileExecutor::with_privileged_router(&reader, priv_router),
             package_executor: shit_planner::executors::PackageExecutor::new(PrivilegedPkgRunner),
             service_executor: shit_planner::executors::ServiceExecutor::new(PrivilegedSvcRunner),
@@ -1544,9 +1560,63 @@ fn handle_undo(
             ),
             gh_executor: shit_planner::executors::gh::GhExecutor::new(DaemonGhRunner),
             shell_state_executor: shell_state_exec,
-        };
-        let orch = Orchestrator::new(&executor, &probe).with_paths_filter(paths_filter.clone());
-        let report = orch.run(&undo_plan, req.dry_run, policy);
+        }
+    };
+
+    use shit_planner::PlannerStore;
+    let commands: Vec<_> = commands
+        .into_iter()
+        .map(|cmd| {
+            let events = index.events_for_command(cmd.command);
+            (cmd, events)
+        })
+        .collect();
+    let mut reports = Vec::new();
+    let mut preflight_evidence = std::collections::HashMap::new();
+    // Keep re-planning LIFO against live state: a newer undo can put a
+    // path back for an older inverse. Check all possible restore sources
+    // and refusals before the first command can change that state.
+    if commands.len() > 1 {
+        let mut earlier_plans = Vec::new();
+        for (i, (cmd, events)) in commands.iter().enumerate() {
+            let undo_plan = if i == 0 {
+                plan(cmd.clone(), events, &probe, index)
+            } else {
+                let (plan, evidence) =
+                    shit_planner::plan::plan_for_preflight(cmd.clone(), events, &probe, index);
+                preflight_evidence.insert(cmd.command, evidence);
+                plan
+            };
+            let executor = executor_for(cmd);
+            let orch = Orchestrator::new(&executor, &probe).with_paths_filter(paths_filter.clone());
+            reports.extend(orch.preflight(&undo_plan, req.dry_run, policy, &earlier_plans));
+            earlier_plans.push(undo_plan);
+        }
+    }
+    if reports.is_empty() {
+        let mut earlier_plans = Vec::new();
+        for (cmd, events) in commands {
+            let undo_plan = match preflight_evidence.remove(&cmd.command) {
+                Some(evidence) => evidence.replan(cmd.clone(), &events, &probe, index),
+                None => plan(cmd.clone(), &events, &probe, index),
+            };
+            let executor = executor_for(&cmd);
+            let orch = Orchestrator::new(&executor, &probe).with_paths_filter(paths_filter.clone());
+            let report = orch.run_with_preceding(&undo_plan, req.dry_run, policy, &earlier_plans);
+            let refused = report
+                .records
+                .iter()
+                .any(|r| matches!(r.op, shit_planner::InverseOp::Refuse { .. }));
+            reports.push(report);
+            if refused {
+                break;
+            }
+            if req.dry_run {
+                earlier_plans.push(undo_plan);
+            }
+        }
+    }
+    for report in reports {
         for rec in &report.records {
             match rec.outcome_kind {
                 OutcomeKind::Applied | OutcomeKind::WouldApply => {
@@ -1573,7 +1643,11 @@ fn handle_undo(
                     if matches!(rec.op, shit_planner::InverseOp::Refuse { .. }) {
                         ops_refused += 1;
                         if let Some(d) = rec.detail.as_deref() {
-                            let cmd_str = cmd.cmd_string.as_deref().unwrap_or("<unknown command>");
+                            let cmd_str = report
+                                .plan_summary
+                                .cmd_string
+                                .as_deref()
+                                .unwrap_or("<unknown command>");
                             refusal_lines.push(format!("`{cmd_str}` -> {d}"));
                         }
                     } else {

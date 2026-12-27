@@ -133,6 +133,74 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         }
     }
 
+    /// Check all selected nodes without evaluating conflicts or dispatching
+    /// any inverse. Include earlier plans when a newer command is still
+    /// waiting to be undone.
+    pub fn preflight(
+        &self,
+        plan: &UndoPlan,
+        dry_run: bool,
+        policy: ConflictPolicy,
+        earlier_plans: &[UndoPlan],
+    ) -> Option<ExecutionReport> {
+        let mut preceding: Vec<&InverseOp> = earlier_plans
+            .iter()
+            .flat_map(|plan| plan.nodes.iter().map(|node| &node.op))
+            .filter(|op| !self.filtered_out(op))
+            .collect();
+        let mut records = Vec::new();
+        for (op_index, node) in plan.nodes.iter().enumerate() {
+            if self.filtered_out(&node.op) {
+                continue;
+            }
+            let refusal = match &node.op {
+                InverseOp::Refuse {
+                    class,
+                    reason,
+                    remediation,
+                } => Some((class.as_str(), reason.clone(), remediation.clone())),
+                op => self
+                    .executor
+                    .verify_sources(op)
+                    .err()
+                    .map(|reason| ("restore-source-unavailable", reason, None))
+                    .or_else(|| {
+                        self.executor
+                            .verify_removal(op, &preceding)
+                            .err()
+                            .map(|reason| ("directory-not-empty", reason, None))
+                    }),
+            };
+            if let Some((class, reason, remediation)) = refusal {
+                let detail = match &remediation {
+                    Some(rem) => format!("refused ({class}): {reason}. Remediation: {rem}"),
+                    None => format!("refused ({class}): {reason}"),
+                };
+                records.push(ExecutionRecord {
+                    op_index,
+                    tier: crate::inverse::InverseTier::Refuse,
+                    op: InverseOp::Refuse {
+                        class: class.into(),
+                        reason,
+                        remediation,
+                    },
+                    outcome_kind: OutcomeKind::Skipped,
+                    detail: Some(detail),
+                });
+            }
+            preceding.push(&node.op);
+        }
+        if records.is_empty() {
+            return None;
+        }
+        Some(ExecutionReport {
+            plan_summary: PlanSummary::from_plan(plan),
+            records,
+            dry_run,
+            policy,
+        })
+    }
+
     /// Run the plan with cohort-level parallelism (DR-14 / S12.12).
     ///
     /// Within each `cohort` (as labeled on `PlanNode.cohort`) the
@@ -161,6 +229,9 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         E: Sync,
         P: Sync,
     {
+        if let Some(report) = self.preflight(plan, dry_run, policy, &[]) {
+            return report;
+        }
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<Option<ExecutionRecord>> = vec![None; plan.nodes.len()];
         let mut aborted = false;
@@ -275,29 +346,6 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 )),
             };
         }
-        // AR07.1: Refuse nodes are informational only. The orchestrator
-        // never dispatches them to an executor (no executor declares
-        // InverseTier::Refuse support). Surface as Skipped so the CLI
-        // reports them with the catalog reason + remediation rendered
-        // from the op itself.
-        if let InverseOp::Refuse {
-            class,
-            reason,
-            remediation,
-        } = op
-        {
-            let detail = match remediation {
-                Some(rem) => format!("refused ({class}): {reason}. Remediation: {rem}"),
-                None => format!("refused ({class}): {reason}"),
-            };
-            return ExecutionRecord {
-                op_index,
-                op: op.clone(),
-                tier: op.tier(),
-                outcome_kind: OutcomeKind::Skipped,
-                detail: Some(detail),
-            };
-        }
         // Honor the planner's plan-time conflict ONLY when it's a Hard
         // drift signal (post-content-hash mismatch). Missing/Soft/Phantom
         // from plan.rs are advisory: many inverse ops (RestoreContent,
@@ -335,9 +383,21 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         }
     }
 
-    /// Walk the plan, applying each op. The returned report mirrors
-    /// the plan's node order one-for-one.
+    /// Walk the plan in node order.
     pub fn run(&self, plan: &UndoPlan, dry_run: bool, policy: ConflictPolicy) -> ExecutionReport {
+        self.run_with_preceding(plan, dry_run, policy, &[])
+    }
+
+    pub fn run_with_preceding(
+        &self,
+        plan: &UndoPlan,
+        dry_run: bool,
+        policy: ConflictPolicy,
+        earlier_plans: &[UndoPlan],
+    ) -> ExecutionReport {
+        if let Some(report) = self.preflight(plan, dry_run, policy, earlier_plans) {
+            return report;
+        }
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<ExecutionRecord> = Vec::with_capacity(plan.nodes.len());
 
@@ -566,6 +626,74 @@ mod tests {
         let r = orc.run(&empty_plan(), false, ConflictPolicy::default());
         assert_eq!(r.records.len(), 0);
         assert!(r.fully_applied());
+    }
+
+    #[test]
+    fn serial_and_parallel_preflight_report_all_refusals_in_both_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let created = tmp.path().join("created");
+        let overwritten = tmp.path().join("overwritten");
+        std::fs::write(&created, b"created").unwrap();
+        std::fs::write(&overwritten, b"post-image").unwrap();
+        let mut plan = empty_plan();
+        plan.nodes = vec![
+            PlanNode {
+                op: InverseOp::Unlink {
+                    path: created.clone(),
+                },
+                cohort: 0,
+                conflict: None,
+            },
+            PlanNode {
+                op: InverseOp::RestoreContent {
+                    inode: InodeRef::new(1, 1),
+                    path: overwritten.clone(),
+                    blob: BlobHash::from_bytes([5; 32]),
+                },
+                cohort: 0,
+                conflict: None,
+            },
+            PlanNode {
+                op: InverseOp::Refuse {
+                    class: "capture-gap".into(),
+                    reason: "/removed: original bytes were not captured".into(),
+                    remediation: None,
+                },
+                cohort: 1,
+                conflict: None,
+            },
+        ];
+
+        let blobs = InMemoryBlobReader::new();
+        let exec = FileExecutor::new(&blobs);
+        let probe = crate::LiveStateProbe::new();
+        let orch = Orchestrator::new(&exec, &probe);
+        for policy in [
+            ConflictPolicy::Abort,
+            ConflictPolicy::Skip,
+            ConflictPolicy::Force,
+        ] {
+            let dry = orch.run(&plan, true, policy);
+            let real = orch.run(&plan, false, policy);
+            assert_eq!(dry.records, real.records);
+            assert_eq!(
+                orch.run_parallel(&plan, true, policy, 2).records,
+                dry.records
+            );
+            assert_eq!(
+                orch.run_parallel(&plan, false, policy, 2).records,
+                real.records
+            );
+            assert_eq!(real.records.len(), 2, "{real:?}");
+            let source = real.records[0].detail.as_deref().unwrap();
+            assert!(
+                source.contains("restore-source-unavailable") && source.contains("overwritten")
+            );
+            let gap = real.records[1].detail.as_deref().unwrap();
+            assert!(gap.contains("capture-gap") && gap.contains("/removed"));
+            assert_eq!(std::fs::read(&created).unwrap(), b"created");
+            assert_eq!(std::fs::read(&overwritten).unwrap(), b"post-image");
+        }
     }
 
     #[test]

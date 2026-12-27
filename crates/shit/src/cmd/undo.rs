@@ -191,11 +191,10 @@ pub fn run(args: UndoArgs) -> anyhow::Result<()> {
             // something to happen. Exit non-zero so scripts can
             // see this state, but with a different message than
             // failed/conflicted (no remediation, no "fix this").
-            if report.ops_applied == 0
-                && report.ops_refused > 0
-                && report.ops_failed == 0
-                && report.ops_conflicted == 0
-            {
+            if report.ops_refused > 0 {
+                if report.ops_applied > 0 {
+                    return Err(anyhow::anyhow!("undo: {} refused", report.ops_refused));
+                }
                 return Err(anyhow::anyhow!(
                     "undo: nothing applicable — {} refused class(es) only",
                     report.ops_refused,

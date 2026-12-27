@@ -50,6 +50,63 @@ pub fn plan(
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
 ) -> UndoPlan {
+    plan_inner(command, events, probe, store, PlanningPass::Live)
+}
+
+/// Rename evidence used for both passes of a multi-command undo. A device
+/// number inferred from the live destination can change as newer inverses
+/// run. Reuse the original decision so a later pass cannot introduce a
+/// new refusal by classifying those journaled renames differently.
+#[derive(Default)]
+pub struct PreflightEvidence {
+    disproved_renames: HashSet<crate::events::EventId>,
+}
+
+enum PlanningPass<'a> {
+    Live,
+    Preflight(&'a mut PreflightEvidence),
+    Apply(&'a PreflightEvidence),
+}
+
+/// Preflight an older command before undoing its successors. A path that
+/// looks transient now, or has a surviving hardlink now, can need a blob
+/// after a newer inverse runs. Keep those possible restores for the check.
+pub fn plan_for_preflight(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+) -> (UndoPlan, PreflightEvidence) {
+    let mut evidence = PreflightEvidence::default();
+    let plan = plan_inner(
+        command,
+        events,
+        probe,
+        store,
+        PlanningPass::Preflight(&mut evidence),
+    );
+    (plan, evidence)
+}
+
+impl PreflightEvidence {
+    pub fn replan(
+        &self,
+        command: CommandRecord,
+        events: &[CaptureEvent],
+        probe: &dyn StateProbe,
+        store: &dyn PlannerStore,
+    ) -> UndoPlan {
+        plan_inner(command, events, probe, store, PlanningPass::Apply(self))
+    }
+}
+
+fn plan_inner(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+    pass: PlanningPass<'_>,
+) -> UndoPlan {
     // AR07.1: refuse-list short-circuit. If the original command
     // matches a refuse-list entry, the plan is a single Refuse node
     // carrying the catalog reason + remediation. We skip per-event
@@ -117,7 +174,16 @@ pub fn plan(
     //      within one command; the captured FilePreImage is of an
     //      already-gone file). No user-meaningful change to undo.
     //      Skip all three inverses entirely.
-    let mut class = classify_replace_paths(&live, probe);
+    let (disproved, preflight_older) = match pass {
+        PlanningPass::Live => (disproved_renames(&live, probe), false),
+        PlanningPass::Preflight(evidence) => {
+            let disproved = disproved_renames(&live, probe);
+            evidence.disproved_renames.clone_from(&disproved);
+            (disproved, true)
+        }
+        PlanningPass::Apply(evidence) => (evidence.disproved_renames.clone(), false),
+    };
+    let mut class = classify_replace_paths(&live, probe, disproved, preflight_older);
     // FreeBSD observes an in-watch chflags twice: the shim's pre-state
     // snapshot and kqueue's before/after MetadataChange. Pair each helper
     // event with at most one earlier shim event and drop the shim copy so
@@ -133,7 +199,9 @@ pub fn plan(
     for ev in &live {
         emit_unless_skipped(ev, probe, store, &class, &mut nodes, &mut warnings);
     }
-    bracket_born_dirs(&live, probe, &mut nodes);
+    if !preflight_older {
+        bracket_born_dirs(&live, probe, &mut nodes);
+    }
 
     // DR-14: partition nodes into cohorts so the orchestrator's
     // `run_parallel` only runs commuting ops concurrently. Without
@@ -492,8 +560,12 @@ struct EventClassification {
     refused_unlinks: std::collections::HashMap<crate::events::EventId, String>,
 }
 
-fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> EventClassification {
-    let disproved = disproved_renames(events, probe);
+fn classify_replace_paths(
+    events: &[&CaptureEvent],
+    probe: &dyn StateProbe,
+    disproved: HashSet<crate::events::EventId>,
+    preflight_older: bool,
+) -> EventClassification {
     let mut creates: HashSet<PathBuf> = HashSet::new();
     let mut unlinks: HashSet<PathBuf> = HashSet::new();
     let mut pre_images: HashSet<PathBuf> = HashSet::new();
@@ -656,7 +728,7 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
             .is_some();
         if (is_rename_destination || has_pre_command_snapshot) && parent_alive {
             atomic.insert(p.clone());
-        } else {
+        } else if !preflight_older {
             transient.insert(p.clone());
         }
     }
@@ -675,7 +747,7 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
         if unlinks.contains(p) {
             continue;
         }
-        if probe.stat(p).is_none() {
+        if !preflight_older && probe.stat(p).is_none() {
             transient.insert(p.clone());
         }
     }
@@ -848,7 +920,7 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     let mut hardlink_dead_to_source: std::collections::HashMap<PathBuf, PathBuf> =
         std::collections::HashMap::new();
     for (captured_inode, paths) in &paths_by_inode {
-        if paths.len() < 2 {
+        if preflight_older || paths.len() < 2 {
             continue;
         }
         // CONSERVATIVE GATE (W09.20.1) — a path qualifies as a live
@@ -1371,8 +1443,7 @@ fn emit_for_event(
             // the xattr's old value, and never the bytes.
             if matches!(source, FilePreImageSource::ShimXattrPreMutation) {
                 // The shim could not stat the file before the call, so the
-                // record has no identity to check. Refuse this one xattr
-                // restore; the rest of the plan is unaffected.
+                // record has no identity to check.
                 if *inode == InodeRef::new(0, 0) {
                     nodes.push(PlanNode {
                         op: InverseOp::Refuse {
