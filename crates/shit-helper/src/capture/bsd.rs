@@ -158,6 +158,8 @@ struct WatchState {
     snapshot: Option<shit_proto::ZfsSnapshotRef>,
     /// Attach-time names for each regular file on the snapshotted device.
     snapshot_paths: HashMap<(u64, u64), Vec<PathBuf>>,
+    /// Single-name snapshot inodes whose last unlink was already sent.
+    snapshot_final_deletes: HashSet<(u64, u64)>,
     /// Held vnode fds whose snapshot writes need a final drift hash.
     snapshot_writes: HashMap<(u64, u64), RawFd>,
 }
@@ -304,7 +306,7 @@ impl PumpState {
         let mut snapshot_paths: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
         let mut listed_subdirs: Vec<(u64, u64)> = Vec::new();
         for raw in tracked_fds(&subtree) {
-            let Some((dev, inode, ft)) = fstat_dev_inode_kind(raw) else {
+            let Some((dev, inode, ft, _)) = fstat_vnode(raw) else {
                 continue;
             };
             acct.note_baseline_id((dev, inode));
@@ -423,6 +425,7 @@ impl PumpState {
                 attached_at_ns,
                 snapshot,
                 snapshot_paths,
+                snapshot_final_deletes: HashSet::new(),
                 snapshot_writes: HashMap::new(),
             },
         );
@@ -509,7 +512,7 @@ impl PumpState {
         // it just means "someone touched the dir," which we may use
         // later for tree-mutation TreeOps but is not a pre-image
         // capture trigger.
-        let (dev, inode, file_type) = match fstat_dev_inode_kind(fd) {
+        let (dev, inode, file_type, nlink) = match fstat_vnode(fd) {
             Some(t) => t,
             None => {
                 tracing::warn!(fd, "fstat failed; skipping capture");
@@ -555,15 +558,24 @@ impl PumpState {
             && snap.dev == dev
             && ws.acct.is_baseline((dev, inode))
         {
-            let original_paths = ws.snapshot_paths.get(&(dev, inode));
+            let id = (dev, inode);
+            let original_paths = ws.snapshot_paths.get(&id);
+            let single_name_final_delete =
+                is_delete && nlink == 0 && original_paths.is_some_and(|paths| paths.len() == 1);
+            if single_name_final_delete && ws.snapshot_final_deletes.contains(&id) {
+                return;
+            }
             let original = original_paths.and_then(|paths| {
-                // A delete still names the removed entry. Writes through
-                // in-command links restore the original entry.
+                // A vnode can notify both the original and the newly
+                // registered fd when its last name is removed. With one
+                // attach-time name, both describe loss of the same pre-state
+                // entry. A surviving link or multiple original names still
+                // require an exact delete path.
                 let exact = path.as_ref().filter(|p| paths.contains(p));
-                if is_delete {
-                    exact
-                } else {
+                if !is_delete || single_name_final_delete {
                     exact.or_else(|| paths.first())
+                } else {
+                    exact
                 }
             });
             let Some(original) = original else {
@@ -591,6 +603,9 @@ impl PumpState {
                 tracing::warn!(error = %e, "SnapshotPreImage send failed");
                 ws.send_failures = ws.send_failures.saturating_add(1);
                 return;
+            }
+            if single_name_final_delete {
+                ws.snapshot_final_deletes.insert(id);
             }
             ws.acct.note_captured((dev, inode));
             ws.dedupe.insert(
@@ -1146,7 +1161,7 @@ impl PumpState {
         // attribs for now (the planner doesn't have a MetadataChange
         // executor for dirs that's distinct from regular files, and
         // the chmod-undo smoke targets files).
-        let Some((dev, inode, ft)) = fstat_dev_inode_kind(fd) else {
+        let Some((dev, inode, ft, _)) = fstat_vnode(fd) else {
             tracing::warn!(fd, "fstat failed during attrib handling");
             return;
         };
@@ -1242,7 +1257,7 @@ enum FileType {
 /// capture targets (pread on a directory returns EISDIR).
 // st_dev as u64 is a no-op only under the FreeBSD 12+ ABI (OpenBSD i32, DragonFly u32).
 #[allow(clippy::unnecessary_cast)]
-fn fstat_dev_inode_kind(fd: RawFd) -> Option<(u64, u64, FileType)> {
+fn fstat_vnode(fd: RawFd) -> Option<(u64, u64, FileType, u64)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: fd is expected valid; st is writable.
     let rc = unsafe { libc::fstat(fd, &mut st) };
@@ -1254,7 +1269,7 @@ fn fstat_dev_inode_kind(fd: RawFd) -> Option<(u64, u64, FileType)> {
         libc::S_IFDIR => FileType::Directory,
         _ => FileType::Other,
     };
-    Some((st.st_dev as u64, st.st_ino, kind))
+    Some((st.st_dev as u64, st.st_ino, kind, st.st_nlink as u64))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1337,7 +1352,7 @@ fn baseline_walk_and_emit(
     let mut shipped = HashSet::new();
 
     for (fd, path) in subtree.iter_entries() {
-        let Some((dev, inode, kind)) = fstat_dev_inode_kind(fd) else {
+        let Some((dev, inode, kind, _)) = fstat_vnode(fd) else {
             partial = true;
             continue;
         };
@@ -2214,6 +2229,67 @@ mod tests {
         assert_eq!(paths, vec![path_to_string(&a)]);
     }
 
+    #[test]
+    fn snapshot_delete_after_rename_uses_the_original_name_once() {
+        use std::os::unix::fs::MetadataExt;
+        for original_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let original = root.join("original");
+            let renamed = root.join("renamed");
+            std::fs::write(&original, b"before").unwrap();
+            let meta = original.metadata().unwrap();
+            let (mut state, kq, daemon) = hand_driven_state(dir.path());
+            let cmd = command(92);
+            state
+                .attach(
+                    &kq,
+                    cmd,
+                    &root,
+                    Some(shit_proto::ZfsSnapshotRef {
+                        dataset: "pool/w".into(),
+                        name: "fixture".into(),
+                        mountpoint: path_to_string(dir.path()),
+                        dev: meta.dev(),
+                    }),
+                )
+                .unwrap();
+            let original_fd = tracked_fd(&state, cmd, &original);
+            std::fs::rename(&original, &renamed).unwrap();
+            state.handle_dir_change(cmd, tracked_fd(&state, cmd, &root));
+            let renamed_fd = tracked_fd(&state, cmd, &renamed);
+            std::fs::remove_file(&renamed).unwrap();
+            let fds = if original_first {
+                [original_fd, renamed_fd]
+            } else {
+                [renamed_fd, original_fd]
+            };
+            for fd in fds {
+                state.handle_vnode(fd, VnodeEventKind::Delete);
+            }
+            assert!(
+                state.detach(cmd),
+                "the renamed file has a snapshot pre-image"
+            );
+            drop(state);
+
+            let mut deletes = Vec::new();
+            while let Ok((response, _)) = daemon.recv_response_with_fd() {
+                if let HelperResponse::SnapshotPreImage {
+                    path,
+                    inode,
+                    is_delete: true,
+                    ..
+                } = response
+                {
+                    deletes.push((path, inode));
+                }
+            }
+            assert_eq!(deletes, vec![(path_to_string(&original), meta.ino())]);
+        }
+    }
+
     /// With a birth time, a file created after the attach is born even
     /// in a directory whose listing failed.
     #[cfg(target_os = "freebsd")]
@@ -2591,11 +2667,11 @@ mod tests {
         let path = dir.path().join("probe");
         std::fs::write(&path, b"x").unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        let (dev, inode, kind) = fstat_dev_inode_kind(f.as_raw_fd()).expect("fstat ok");
+        let (dev, inode, kind, _) = fstat_vnode(f.as_raw_fd()).expect("fstat ok");
         assert!(dev > 0 || inode > 0);
         assert_eq!(kind, FileType::Regular);
         let d = std::fs::File::open(dir.path()).unwrap();
-        let (_, _, dir_kind) = fstat_dev_inode_kind(d.as_raw_fd()).expect("fstat ok");
+        let (_, _, dir_kind, _) = fstat_vnode(d.as_raw_fd()).expect("fstat ok");
         assert_eq!(dir_kind, FileType::Directory);
     }
 
