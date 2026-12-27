@@ -227,7 +227,7 @@ vm_running() {
 wait_for_ssh() {
   local deadline=$((SECONDS + ${1:-600}))
   while ((SECONDS < deadline)); do
-    if ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 -o BatchMode=yes \
+    if ssh -n "${SSH_OPTS[@]}" -o ConnectTimeout=5 -o BatchMode=yes \
       freebsd@127.0.0.1 true 2>/dev/null; then
       return 0
     fi

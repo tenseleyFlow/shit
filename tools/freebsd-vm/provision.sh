@@ -222,7 +222,7 @@ log "ssh up after $((SECONDS - BOOT_START))s"
 # the `packages:` list, so wait for sudo itself to work.
 log "waiting for nuageinit to install sudo"
 SUDO_DEADLINE=$((SECONDS + 600))
-until ssh "${SSH_OPTS[@]}" -o BatchMode=yes freebsd@127.0.0.1 'sudo -n true' 2>/dev/null; do
+until ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes freebsd@127.0.0.1 'sudo -n true' 2>/dev/null; do
   if ((SECONDS >= SUDO_DEADLINE)); then
     log "sudo not usable 600s after ssh came up; nuageinit packages step failed or is stuck"
     log "check ${QEMU_LOG} and /var/log/messages in the guest"

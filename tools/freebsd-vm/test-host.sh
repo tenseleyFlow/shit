@@ -17,6 +17,17 @@ if FBSD_VM_SSH_PORT=65536 bash -c 'source "$1"' _ "${script_dir}/common.sh"; the
   exit 1
 fi
 
+(
+  ssh() {
+    if [[ "$1" != -n ]]; then
+      cat >/dev/null
+    fi
+  }
+  wait_for_ssh 5
+  read -r next_command
+  [[ "${next_command}" == "next host command" ]]
+) <<<"next host command"
+
 printf '%s\n' "$$" >"${QEMU_PIDFILE}"
 "${script_dir}/teardown.sh" --stop
 [[ ! -f "${QEMU_PIDFILE}" ]]

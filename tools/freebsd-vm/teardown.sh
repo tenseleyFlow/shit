@@ -13,7 +13,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 if pid="$(vm_pid)"; then
   # A clean guest shutdown keeps UFS from needing fsck on next boot.
   # sudo comes from the seed's user-data; doas from guest-setup.sh.
-  if ssh -o StrictHostKeyChecking=yes "${SSH_OPTS[@]}" \
+  if ssh -n -o StrictHostKeyChecking=yes "${SSH_OPTS[@]}" \
     -o ConnectTimeout=5 -o BatchMode=yes freebsd@127.0.0.1 \
     'sudo -n shutdown -p now || doas -n shutdown -p now' >/dev/null 2>&1; then
     log "guest powering off (pid ${pid})"

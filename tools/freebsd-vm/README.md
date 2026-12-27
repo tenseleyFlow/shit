@@ -120,10 +120,11 @@ tools/freebsd-vm/teardown.sh --stop
 
 Exit the guest SSH session before running another host script. To
 automate the host commands from nomad, pipe them to
-`ssh mfwolffe@hasu bash -s`. The smoke runners sync the checkout
-automatically. Provisioning links the guest workspace's
-`~/shit/target` to `~/target-lanes`. The build cache survives source
-syncs and also serves manual cargo commands in `~/shit`.
+`ssh mfwolffe@hasu bash -s`. Redirect `ssh.sh` from `/dev/null` when
+running a guest command that needs no input inside that batch. The
+smoke runners sync the checkout automatically. Provisioning links
+the guest workspace's `~/shit/target` to `~/target-lanes`. The build
+cache survives source syncs and also serves manual cargo commands in `~/shit`.
 
 To roll back after a wedged guest, stop it and restore the snapshot.
 This discards all guest disk changes since the save, including source
