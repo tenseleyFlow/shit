@@ -9,6 +9,9 @@ int main(void) {
         NSString *dir = [[NSBundle mainBundle].bundlePath stringByDeletingLastPathComponent];
         NSString *path = [dir stringByAppendingPathComponent:@"gui/b"];
         NSData *data = [@"new\n" dataUsingEncoding:NSUTF8StringEncoding];
-        return [data writeToFile:path options:NSDataWritingAtomic error:nil] ? 0 : 1;
+        BOOL saved = [data writeToFile:path options:NSDataWritingAtomic error:nil];
+        // Give open -W time to register the app's exit with kqueue.
+        [NSThread sleepForTimeInterval:0.06];
+        return saved ? 0 : 1;
     }
 }
