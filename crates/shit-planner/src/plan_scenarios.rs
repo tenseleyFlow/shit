@@ -2353,6 +2353,37 @@ fn parallel_reverse_rename_of_parent_precedes_child_rename() {
 }
 
 #[test]
+fn late_kernel_rename_with_missing_source_refuses_before_removing_parent() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"precious", 0o644);
+    s.mkdir("d");
+    s.mkdir("d/sub");
+    let from = s.p("f");
+    let to = s.p("d/sub/f");
+    let inode = Sim::inode_of(&from);
+    std::fs::rename(&from, &to).unwrap();
+    s.rm_rf("d/sub/f");
+    // The kernel's unlink reader reported the image and unlink before
+    // its rename reader reported the move into the now-absent parent.
+    s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
+    let path = s.p("d/sub");
+    let inode = Sim::inode_of(&path);
+    std::fs::remove_dir(&path).unwrap();
+    s.emit(CaptureEventKind::TreeOp(TreeOp::Unlink {
+        inode,
+        path,
+        kind: FileKind::Regular,
+        mode: 0,
+    }));
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        let reports = undo_commands(&s, &[], dry_run);
+        assert_request_refused(&reports, "rename-source-unavailable");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
 fn first_regular_unlink_without_saved_bytes_refuses_before_dispatch() {
     let mut s = Sim::new();
     s.seed_file("old", b"lost", 0o600);

@@ -480,6 +480,23 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 }
             }
             let conflict = conflict_for(state, node);
+            // A missing reverse-rename source means the projected undo
+            // cannot move the captured entry back. Applying later cleanup
+            // would remove its staging directories without recovering it.
+            if let (
+                ConflictPolicy::Abort,
+                Some(Conflict::Missing { detail }),
+                InverseOp::Rename { .. },
+            ) = (policy, &conflict, op)
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "rename-source-unavailable",
+                    detail.clone(),
+                    None,
+                ));
+                continue;
+            }
             // An outside replacement can be visible only after projecting a
             // newer rename. Refuse before that rename changes the live tree.
             if let (
