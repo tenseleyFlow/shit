@@ -1,0 +1,24 @@
+name: macos-es
+
+# Bootstrap stub. GitHub accepts workflow_dispatch only for a workflow
+# file that exists on the default branch. The real workflow lives on
+# m2-es-tart-host (#278) and replaces this file when that PR merges.
+# `gh workflow run macos-es --ref <branch>` runs that ref's version of
+# this file, so the stub itself never needs the self-hosted runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'one smoke path (tests/smoke/<name>.sh); empty runs all'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  stub:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "macos-es is not on trunk yet; dispatch with --ref m2-es-tart-host (#278)"
