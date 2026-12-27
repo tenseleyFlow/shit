@@ -18,11 +18,12 @@ struct Entry {
     // The live spelling of an existing entry, including a renamed subtree.
     backing: Option<PathBuf>,
     restored_content: Option<(InodeRef, BlobHash)>,
+    recreated_directory: Option<InodeRef>,
     link: Option<PathBuf>,
     staging: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InodeChanges {
     metadata: Option<FileMetadata>,
     flags: Option<u32>,
@@ -31,6 +32,7 @@ struct InodeChanges {
 
 type NameGroups = BTreeMap<PathBuf, BTreeMap<OsString, OsString>>;
 
+#[derive(Clone)]
 pub(crate) struct ProjectedState<'a> {
     live: &'a dyn StateProbe,
     blobs: Option<&'a dyn BlobReader>,
@@ -307,6 +309,39 @@ impl<'a> ProjectedState<'a> {
             .and_then(|entry| entry.restored_content.map(|_| entry.stat.inode)))
     }
 
+    pub(crate) fn note_recreated_directory(
+        &mut self,
+        path: &Path,
+        captured: InodeRef,
+    ) -> io::Result<Option<InodeRef>> {
+        let key = self.key(path)?;
+        Ok(self.entries.get_mut(&key).and_then(|entry| {
+            let entry = entry.as_mut()?;
+            if entry.backing.is_some() || !is_dir(&entry.stat) {
+                return None;
+            }
+            entry.recreated_directory = Some(captured);
+            Some(entry.stat.inode)
+        }))
+    }
+
+    pub(crate) fn restored_entry_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        Ok(self.entry(path)?.and_then(|entry| {
+            (entry.restored_content.is_some() || entry.recreated_directory.is_some())
+                .then_some(entry.stat.inode)
+        }))
+    }
+
+    pub(crate) fn recreated_parent_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        let path = self.resolve_key(path, false, true)?;
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        Ok(self
+            .entry_at_key(parent)?
+            .and_then(|entry| entry.recreated_directory.map(|_| entry.stat.inode)))
+    }
+
     fn entry_at_key(&self, path: &Path) -> io::Result<Option<Entry>> {
         let mut backing = path.to_path_buf();
         for ancestor in path.ancestors() {
@@ -331,6 +366,7 @@ impl<'a> ProjectedState<'a> {
             stat,
             backing: Some(backing),
             restored_content: None,
+            recreated_directory: None,
             link: None,
             staging: false,
         }))
@@ -406,6 +442,7 @@ impl<'a> ProjectedState<'a> {
                 stat,
                 backing: None,
                 restored_content,
+                recreated_directory: None,
                 link: None,
                 staging: false,
             }),
@@ -659,7 +696,9 @@ impl StateProbe for ProjectedState<'_> {
         Ok(self.entry(path)?.map(|entry| {
             entry
                 .restored_content
-                .map_or(entry.stat.inode, |(captured, _)| captured)
+                .map(|(captured, _)| captured)
+                .or(entry.recreated_directory)
+                .unwrap_or(entry.stat.inode)
         }))
     }
 
@@ -702,7 +741,7 @@ impl StateProbe for ProjectedState<'_> {
             Some(parent) => Ok(self
                 .entry_at_key(parent)?
                 .filter(|entry| is_dir(&entry.stat))
-                .map(|entry| entry.stat.inode)),
+                .map(|entry| entry.recreated_directory.unwrap_or(entry.stat.inode))),
             None => Ok(None),
         }
     }

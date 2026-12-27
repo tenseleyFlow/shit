@@ -47,7 +47,7 @@ pub(crate) fn proves_removed_transfer_parent(
     if removal.partial
         || !earlier.iter().any(|row| {
             matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Rename { from, .. })
-                if from.parent() == Some(path))
+                if from != path && from.starts_with(path))
         })
     {
         return false;
@@ -437,6 +437,7 @@ pub(crate) struct LiveTransfer {
     pub object: InodeRef,
     pub restore: Option<EventId>,
     pub earlier_sources: Vec<(PathBuf, InodeRef)>,
+    pub aliases: Vec<EntryGuard>,
 }
 
 #[derive(Default)]
@@ -447,6 +448,8 @@ pub(crate) struct LiveBirths {
     removed_parents: HashSet<EventId>,
     pub replaced_births: Vec<(EventId, InodeRef, InodeRef)>,
     pub refused: HashMap<EventId, String>,
+    pub reopened_directories: HashSet<PathBuf>,
+    pub unbound_alias_removals: HashMap<EventId, String>,
 }
 
 impl LiveBirths {
@@ -542,6 +545,51 @@ impl LiveBirths {
         }
 
         let mut out = Self::default();
+        for (&path, entries) in &rows {
+            if let Some(births) = birth_paths.get(path)
+                && entries.iter().any(|row| is_directory_removal(row))
+            {
+                for &(obs, to) in births {
+                    if let Some(object) = valid_birth(obs, to)
+                        && let Some(creates) = creation_rows(&rows, path, object, obs.op, obs.tier)
+                        && let Some(create) = entries.iter().find(|row| row.id == creates[0])
+                        && entries.iter().any(|row| {
+                            is_directory_removal(row) && (row.ts, row.id) < (create.ts, create.id)
+                        })
+                    {
+                        out.reopened_directories.insert(path.to_owned());
+                    }
+                }
+            }
+            for row in entries {
+                let CaptureEventKind::FilePreImage {
+                    source: crate::FilePreImageSource::ShimPreMutation,
+                    inode: original,
+                    ..
+                } = row.kind
+                else {
+                    continue;
+                };
+                if images
+                    .get(&row.id)
+                    .and_then(|image| *image)
+                    .is_none_or(|image| image.links <= 1)
+                {
+                    continue;
+                }
+                let removal = unique(entries.iter().filter(|later| {
+                    (later.ts, later.id) > (row.ts, row.id)
+                        && matches!(later.kind, CaptureEventKind::TreeOp(TreeOp::Unlink {
+                            inode, kind: FileKind::Regular, ..
+                        }) if inode.inode == 0 || inode == original)
+                }));
+                if let Some(removal) = removal {
+                    out.unbound_alias_removals.insert(removal.id, format!(
+                        "{} was removed while linked to another name. Capture did not establish where to restore its hard link.", path.display()
+                    ));
+                }
+            }
+        }
         let mut ambiguous = HashSet::new();
         let mut repeated_directories = HashSet::new();
         let mut recreated = HashMap::new();
@@ -720,7 +768,7 @@ impl LiveBirths {
                 }
                 continue;
             }
-            let mut removed_parent = None;
+            let mut removed_parents = Vec::new();
             let move_result = (|| {
                 let [(obs, src, dst)] = moves
                     .get(&(from.as_path(), to.as_path(), *object))?
@@ -736,50 +784,56 @@ impl LiveBirths {
                 if calls.contains_key(&event.id) && obs.call_id.is_none() {
                     return None;
                 }
-                let mut parent_birth = None;
-                let source_guard =
-                    if let Some(gone) = removed_source_parent(src, obs, event, &births, &rows)? {
-                        parent_birth = Some(gone.birth);
-                        let other_children = rows.keys().any(|&path| {
-                            path != gone.path && path != from && path.starts_with(gone.path)
-                        });
-                        if !other_children {
-                            removed_parent = Some((gone.creates, gone.removal));
-                        }
-                        // Staging other child inverses needs the original empty
-                        // slot. For a split transfer, protect the later occupant
-                        // and require the current grandparent to exist.
-                        let split = gone.removal.command != event.command;
-                        (other_children || split).then(|| EntryGuard {
-                            path: gone.path.to_owned(),
-                            parent: if split {
-                                probe
-                                    .checked_parent_identity(gone.path)
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(gone.parent)
-                            } else {
-                                gone.parent
-                            },
-                            expected: EntryBinding::Absent,
-                        })
-                    } else {
-                        Some(EntryGuard {
-                            path: src.path.0.clone(),
-                            parent: inode(src.parent?),
-                            expected: EntryBinding::Absent,
-                        })
-                    };
+                let closed = removed_source_parents(src, obs, event, &births, &rows)?;
+                let source_guard = if let Some(gone) = closed.last() {
+                    let other_children = rows.keys().any(|&path| {
+                        path != from
+                            && path.starts_with(gone.path)
+                            && !closed.iter().any(|dir| dir.path == path)
+                    });
+                    // Staging other child inverses needs the original empty
+                    // slot. For a split transfer, protect the later occupant
+                    // and require the current grandparent to exist.
+                    let split = gone.removal.command != event.command;
+                    let guard = (other_children || split).then(|| EntryGuard {
+                        path: gone.path.to_owned(),
+                        parent: if split {
+                            probe
+                                .checked_parent_identity(gone.path)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(gone.parent)
+                        } else {
+                            gone.parent
+                        },
+                        expected: EntryBinding::Absent,
+                    });
+                    if !other_children {
+                        removed_parents
+                            .extend(closed.iter().map(|dir| (dir.creates.clone(), dir.removal)));
+                    }
+                    guard
+                } else {
+                    Some(EntryGuard {
+                        path: src.path.0.clone(),
+                        parent: inode(src.parent?),
+                        expected: EntryBinding::Absent,
+                    })
+                };
                 let (birth, born) = birth_at_slot(births.get(object)?, src)?;
                 if !ordered_before(birth, obs)
-                    || parent_birth.is_some_and(|mkdir| !ordered_before(mkdir, birth))
-                    || src.before != born.after
+                    || closed.iter().any(|dir| !ordered_before(dir.birth, birth))
+                    || present(src.before) != present(born.after)
                     || present(src.before)?.1 != FileKindWire::Regular
+                    || (obs.tier != Tier::Preload && src.before != born.after)
                 {
                     return None;
                 }
                 let mut consumed =
                     creation_rows(&rows, &born.path.0, *object, Operation::Create, obs.tier)?;
+                let (aliases, alias_rows) =
+                    transfer_aliases(src, born, consumed[0], event, events, &rows, probe)?;
+                consumed.extend(alias_rows);
                 consumed.push(event.id);
                 let mut twin = None;
                 for &row in rows.get(from.as_path())? {
@@ -924,20 +978,21 @@ impl LiveBirths {
                         object: *object,
                         restore,
                         earlier_sources: Vec::new(),
+                        aliases,
                     },
                     consumed,
                 ))
             })();
 
-            let paired_removal = removed_parent
-                .as_ref()
-                .is_some_and(|(_, removal)| removal.command != event.command);
-            if let Some((creates, removal)) = removed_parent
-                && (paired_removal || move_result.is_some())
-            {
-                out.removed_parents.insert(removal.id);
-                out.consumed.extend(creates);
-                out.consumed.insert(removal.id);
+            let paired_removal = removed_parents
+                .iter()
+                .any(|(_, removal)| removal.command != event.command);
+            for (creates, removal) in removed_parents {
+                if removal.command != event.command || move_result.is_some() {
+                    out.removed_parents.insert(removal.id);
+                    out.consumed.extend(creates);
+                    out.consumed.insert(removal.id);
+                }
             }
             if let Some((transfer, consumed)) = move_result {
                 out.transfers.push(transfer);
@@ -998,6 +1053,12 @@ impl LiveBirths {
     }
 }
 
+fn is_directory_removal(event: &CaptureEvent) -> bool {
+    matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Unlink {
+        inode, kind: FileKind::Directory, mode, ..
+    }) if inode.inode != 0 && FileKind::from_mode(mode) == Some(FileKind::Directory))
+}
+
 struct RemovedSourceParent<'a> {
     birth: &'a Obs,
     path: &'a Path,
@@ -1006,55 +1067,70 @@ struct RemovedSourceParent<'a> {
     removal: &'a CaptureEvent,
 }
 
-// A contradictory removal invalidates the transfer. With no removal
-// receipt, the still-existing parent needs the ordinary binding guard.
-fn removed_source_parent<'a>(
+// Start at the recorded source slot and follow the parent identities in
+// the mkdir receipts. A removed ancestor closes every slot below it.
+fn removed_source_parents<'a>(
     source: &Endpoint,
     transfer: &Obs,
     rename: &CaptureEvent,
     births: &BirthIndex<'a>,
     rows: &Rows<'a>,
-) -> Option<Option<RemovedSourceParent<'a>>> {
-    let path = source.path.0.as_path();
-    let dir = path.parent()?;
-    let dir_inode = inode(source.parent?);
-    let entries = rows.get(dir).map(Vec::as_slice).unwrap_or_default();
-    let removals = entries.iter().filter(|row| {
-        matches!(
-            &row.kind,
-            CaptureEventKind::TreeOp(TreeOp::Unlink {
-                kind: FileKind::Directory,
-                ..
-            })
-        ) && (rename.ts, rename.id) < (row.ts, row.id)
-    });
-    if !matches!(transfer.tier, Tier::Preload | Tier::Dyld) || removals.clone().next().is_none() {
-        return Some(None);
+) -> Option<Vec<RemovedSourceParent<'a>>> {
+    let mut closed = Vec::new();
+    if !matches!(transfer.tier, Tier::Preload | Tier::Dyld) {
+        return Some(closed);
     }
-    let (mkdir, directory) = unique(births.get(&dir_inode)?.iter().copied().filter(
-        |(mkdir, directory)| {
-            directory.path.0 == dir
-                && mkdir.op == Operation::Mkdir
-                && ordered_before(mkdir, transfer)
-        },
-    ))?;
-    let create = creation_rows(rows, dir, dir_inode, Operation::Mkdir, mkdir.tier)?;
-    let removal = unique(removals)?;
-    if !matches!(removal.kind, CaptureEventKind::TreeOp(TreeOp::Unlink { inode, mode, .. })
-        if inode == dir_inode && FileKind::from_mode(mode) == Some(FileKind::Directory))
-        || entries
-            .iter()
-            .any(|row| row.id != removal.id && !create.contains(&row.id))
-    {
-        return None;
+    let mut dir_inode = inode(source.parent?);
+    for dir in source.path.0.ancestors().skip(1) {
+        let entries = rows.get(dir).map(Vec::as_slice).unwrap_or_default();
+        let removals = entries.iter().copied().filter(|row| {
+            matches!(
+                row.kind,
+                CaptureEventKind::TreeOp(TreeOp::Unlink {
+                    kind: FileKind::Directory,
+                    ..
+                })
+            ) && (rename.ts, rename.id) < (row.ts, row.id)
+        });
+        let birth = births.get(&dir_inode).and_then(|proofs| {
+            unique(proofs.iter().copied().filter(|(obs, entry)| {
+                entry.path.0 == dir && obs.op == Operation::Mkdir && ordered_before(obs, transfer)
+            }))
+        });
+        let Some((mkdir, entry)) = birth else {
+            if removals.clone().next().is_some()
+                && closed.is_empty()
+                && dir == source.path.0.parent()?
+            {
+                return None;
+            }
+            break;
+        };
+        let parent = inode(entry.parent?);
+        if removals.clone().next().is_some() {
+            let create = creation_rows(rows, dir, dir_inode, Operation::Mkdir, mkdir.tier)?;
+            let removal = unique(removals)?;
+            if !is_directory_removal(removal)
+                || !matches!(removal.kind, CaptureEventKind::TreeOp(TreeOp::Unlink { inode, .. }) if inode == dir_inode)
+                || entries.iter().any(|row| {
+                    row.id != removal.id
+                        && !create.contains(&row.id)
+                        && (row.ts, row.id) < (removal.ts, removal.id)
+                })
+            {
+                return None;
+            }
+            closed.push(RemovedSourceParent {
+                birth: mkdir,
+                path: &entry.path.0,
+                parent,
+                creates: create,
+                removal,
+            });
+        }
+        dir_inode = parent;
     }
-    Some(Some(RemovedSourceParent {
-        birth: mkdir,
-        path: &directory.path.0,
-        parent: inode(directory.parent?),
-        creates: create,
-        removal,
-    }))
+    Some(closed)
 }
 
 fn departure_between<'a>(
@@ -1393,9 +1469,72 @@ fn dyld_replacements(
             object: last.4,
             restore: Some(original_image?),
             earlier_sources,
+            aliases: Vec::new(),
         },
         consumed,
     ))
+}
+
+// Fanotify reports link(2) as a Create at the new name. Pair it with
+// the source birth and the link-count change on the same inode, and
+// require each surviving name to still bind that entry.
+fn transfer_aliases(
+    source: &Endpoint,
+    born: &Endpoint,
+    create: EventId,
+    rename: &CaptureEvent,
+    events: &[&CaptureEvent],
+    rows: &Rows<'_>,
+    probe: &dyn crate::StateProbe,
+) -> Option<(Vec<EntryGuard>, Vec<EventId>)> {
+    if source.before == born.after {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let State::Present(identity) = source.before else {
+        return None;
+    };
+    let State::Present(original) = born.after else {
+        return None;
+    };
+    if original.links != Some(1) {
+        return None;
+    }
+    let expected = usize::try_from(identity.links?.checked_sub(1)?).ok()?;
+    let object = inode(identity.id?);
+    let mut guards = Vec::new();
+    let mut consumed = Vec::new();
+    for row in events
+        .iter()
+        .filter(|row| create < row.id && row.id < rename.id)
+    {
+        let alias = match &row.kind {
+            CaptureEventKind::TreeOp(TreeOp::Create {
+                path,
+                inode,
+                kind: FileKind::Regular,
+                ..
+            }) if *inode == object && path != &source.path.0 => path,
+            CaptureEventKind::TreeOp(TreeOp::Link { source, target }) if *source == object => {
+                target
+            }
+            _ => continue,
+        };
+        if rows.get(alias.as_path())?.len() != 1
+            || probe.checked_captured_inode(alias).ok()? != Some(object)
+        {
+            return None;
+        }
+        guards.push(EntryGuard {
+            path: alias.clone(),
+            parent: probe.checked_parent_identity(alias).ok()??,
+            expected: EntryBinding::Present {
+                inode: object,
+                kind: FileKind::Regular,
+            },
+        });
+        consumed.push(row.id);
+    }
+    (guards.len() == expected).then_some((guards, consumed))
 }
 
 fn birth_intermediate(
