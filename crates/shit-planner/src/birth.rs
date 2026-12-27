@@ -62,7 +62,7 @@ pub(crate) fn proves_removed_transfer_parent(
     LiveBirths::resolve(&events, probe)
         .transfers
         .iter()
-        .any(|transfer| transfer.source_guard.path == *path)
+        .any(|transfer| transfer.source_removal == Some(removal.id))
 }
 
 pub(crate) struct DisplacedRestore {
@@ -434,6 +434,7 @@ type MoveIndex<'a> =
 
 pub(crate) struct LiveTransfer {
     pub source_guard: EntryGuard,
+    source_removal: Option<EventId>,
     pub to: PathBuf,
     pub to_parent: InodeRef,
     pub object: InodeRef,
@@ -739,7 +740,8 @@ impl LiveBirths {
                 }
 
                 let mut restore = None;
-                let source_guard = transfer_source_guard(src, birth, event, &births, &rows)?;
+                let (source_guard, source_removal) =
+                    transfer_source_guard(src, birth, event, &births, &rows)?;
                 let to_parent = inode(dst.parent?);
                 let parent_born = births.get(&to_parent).is_some_and(|entries| {
                     unique(entries.iter().filter(|(mkdir, ep)| {
@@ -854,6 +856,7 @@ impl LiveBirths {
                 Some((
                     LiveTransfer {
                         source_guard,
+                        source_removal,
                         to: to.clone(),
                         to_parent,
                         object: *object,
@@ -928,7 +931,7 @@ fn transfer_source_guard(
     rename: &CaptureEvent,
     births: &BirthIndex<'_>,
     rows: &Rows<'_>,
-) -> Option<EntryGuard> {
+) -> Option<(EntryGuard, Option<EventId>)> {
     let path = source.path.0.as_path();
     let dir = path.parent()?;
     let dir_inode = inode(source.parent?);
@@ -943,11 +946,14 @@ fn transfer_source_guard(
         ) && (rename.ts, rename.id) < (row.ts, row.id)
     });
     if !matches!(file_birth.tier, Tier::Preload | Tier::Dyld) || removals.clone().next().is_none() {
-        return Some(EntryGuard {
-            path: path.to_owned(),
-            parent: dir_inode,
-            expected: EntryBinding::Absent,
-        });
+        return Some((
+            EntryGuard {
+                path: path.to_owned(),
+                parent: dir_inode,
+                expected: EntryBinding::Absent,
+            },
+            None,
+        ));
     }
     let (mkdir, directory) = unique(births.get(&dir_inode)?.iter().copied().filter(
         |(mkdir, directory)| {
@@ -968,11 +974,14 @@ fn transfer_source_guard(
     }
     // The rename inverse never writes through the vanished source path.
     // Guard the directory's empty slot in its captured grandparent.
-    Some(EntryGuard {
-        path: dir.to_owned(),
-        parent: inode(directory.parent?),
-        expected: EntryBinding::Absent,
-    })
+    Some((
+        EntryGuard {
+            path: dir.to_owned(),
+            parent: inode(directory.parent?),
+            expected: EntryBinding::Absent,
+        },
+        Some(removal.id),
+    ))
 }
 
 fn departure_between<'a>(
@@ -1306,6 +1315,7 @@ fn dyld_replacements(
                 parent: inode(last.2.parent?),
                 expected: EntryBinding::Absent,
             },
+            source_removal: None,
             to: path.to_owned(),
             to_parent: inode(parent),
             object: last.4,

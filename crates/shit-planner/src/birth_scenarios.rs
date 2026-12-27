@@ -726,6 +726,24 @@ fn cargo_transfer_uses_the_removed_source_parent_binding() {
 }
 
 #[test]
+fn split_rmdir_requires_the_transfer_that_used_the_directory() {
+    let mut sim = Sim::new();
+    sim.seed_file("original", b"existing entry", 0o640);
+    sim.recorded_write("tmp", b"new entry");
+    sim.recorded_move("tmp", "first", RenameImage::Shim);
+    sim.recorded_mkdir("tmp");
+    sim.recorded_move("original", "tmp/x", RenameImage::Shim);
+    sim.recorded_move("tmp/x", "second", RenameImage::Shim);
+    sim.rm_rf("tmp");
+    let (removal, preceding) = sim.events.split_last().unwrap();
+    assert!(!crate::birth::proves_removed_transfer_parent(
+        preceding,
+        removal,
+        &LiveStateProbe::new(),
+    ));
+}
+
+#[test]
 fn conflicting_births_refuse_before_unlinking() {
     for conflict in ["object", "parent", "invalid", "unmatched"] {
         let mut sim = Sim::new();
