@@ -16,6 +16,7 @@ core::arch::global_asm!(
     ".symver mkostemp, mkostemp@FBSD_1.3",
     ".symver mkstemps, mkstemps@FBSD_1.0",
     ".symver mkostemps, mkostemps@FBSD_1.3",
+    ".symver mkdtemp, mkdtemp@FBSD_1.0",
 );
 
 macro_rules! real {
@@ -100,6 +101,27 @@ pub unsafe extern "C" fn mkostemps(
     temp_file(template, flags, || unsafe {
         real(template, suffix_len, flags)
     })
+}
+
+/// # Safety
+/// `template` must satisfy the libc `mkdtemp` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
+    type Mkdtemp = unsafe extern "C" fn(*mut c_char) -> *mut c_char;
+    let Some(real) = real!(mkdtemp, Mkdtemp) else {
+        return no_symbol(std::ptr::null_mut());
+    };
+    let capture = policy::with_saved_errno(|| {
+        policy::generated_entry_begin(&entry_note::wire_path(template))
+    });
+    // SAFETY: the caller supplies libc's writable template buffer.
+    let result = unsafe { real(template) };
+    if !result.is_null()
+        && let Some(capture) = capture
+    {
+        policy::with_saved_errno(|| capture.directory_created(&entry_note::wire_path(result)));
+    }
+    result
 }
 
 fn no_symbol<T>(failure: T) -> T {
@@ -279,5 +301,26 @@ mod tests {
         check_temp_file(".suffix", true, |template| unsafe {
             mkostemps(template, 7, O_CLOEXEC)
         });
+    }
+
+    #[test]
+    fn mkdtemp_reports_the_generated_directory_birth() {
+        use shit_proto::entry_evidence::Operation;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry.XXXXXX");
+        let mut template = CString::new(path.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        let notes = test_capture::capture(|| {
+            let pointer = template.as_mut_ptr().cast();
+            assert_eq!(unsafe { mkdtemp(pointer) }, pointer);
+        });
+        let actual = CStr::from_bytes_until_nul(&template).unwrap();
+        let actual_path = std::path::Path::new(std::ffi::OsStr::from_bytes(actual.to_bytes()));
+        assert!(actual_path.is_dir());
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(notes[0].syscall, "mkdir");
+        assert_eq!(notes[0].arg.as_bytes(), actual.to_bytes());
+        assert_eq!(notes[0].obs.as_ref().unwrap().op, Operation::Mkdir);
     }
 }

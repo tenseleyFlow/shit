@@ -1535,29 +1535,39 @@ mod policy {
         let begin = entry_note::monotonic_ns();
         let rc = call();
         if rc == 0 {
-            let end = entry_note::monotonic_ns();
-            with_saved_errno(|| {
-                if should_skip_path(&path) || IN_NOTIFY.with(|f| f.replace(true)) {
-                    return;
-                }
-                let obs = before.and_then(|before| {
-                    entry_note::finish_birth(Operation::Mkdir, before, None, begin, end, 0)
-                });
-                let _ = try_notify_full(
-                    syscall,
-                    &path,
-                    None,
-                    Vec::new(),
-                    failure,
-                    NoteExtra {
-                        obs: obs.map(Box::new),
-                        ..NoteExtra::default()
-                    },
-                );
-                IN_NOTIFY.with(|f| f.set(false));
-            });
+            notify_created_directory(syscall, PendingCreate { path, gap: failure }, before, begin);
         }
         rc
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    fn notify_created_directory(
+        syscall: &'static str,
+        created: PendingCreate,
+        before: Option<shit_proto::entry_evidence::Endpoint<String>>,
+        begin: Option<u64>,
+    ) {
+        let end = entry_note::monotonic_ns();
+        with_saved_errno(|| {
+            if should_skip_path(&created.path) || IN_NOTIFY.with(|f| f.replace(true)) {
+                return;
+            }
+            let obs = before.and_then(|before| {
+                entry_note::finish_birth(Operation::Mkdir, before, None, begin, end, 0)
+            });
+            let _ = try_notify_full(
+                syscall,
+                &created.path,
+                None,
+                Vec::new(),
+                created.gap,
+                NoteExtra {
+                    obs: obs.map(Box::new),
+                    ..NoteExtra::default()
+                },
+            );
+            IN_NOTIFY.with(|f| f.set(false));
+        });
     }
 
     /// L5 — an `rmdir(2)` (or `unlinkat(AT_REMOVEDIR)`) resolved and
@@ -1761,6 +1771,11 @@ mod policy {
             if !should_skip_path(&created.path) {
                 write_open_end(Some(created), fd, before, begin, flags);
             }
+        }
+
+        pub(super) fn directory_created(self, actual: &str) {
+            let (created, before, begin) = self.resolve(actual);
+            notify_created_directory("mkdir", created, before, begin);
         }
     }
 
