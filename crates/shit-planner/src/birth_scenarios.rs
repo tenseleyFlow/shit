@@ -529,6 +529,83 @@ fn check_birth_request(
     check_birth_requests(sim, &splits, expected, exact);
 }
 
+fn kqueue_birth_fixture() -> (Sim, BTreeMap<PathBuf, Entry>) {
+    let mut sim = Sim::new();
+    let before = sim.snapshot();
+    sim.recorded_write("new", b"created by FreeBSD preload");
+    let CaptureEventKind::EntryEvidence(Fact::Birth { obs }) =
+        &mut sim.events.last_mut().unwrap().kind
+    else {
+        panic!("expected a shim birth");
+    };
+    obs.clock = Clock::HostMonotonic;
+    (sim, before)
+}
+
+fn kqueue_post_write(sim: &mut Sim) {
+    let path = sim.p("new");
+    let parent = Some(Sim::inode_of(path.parent().unwrap()));
+    sim.pre_image(&path, FilePreImageSource::KqueuePostWrite { parent });
+}
+
+#[test]
+fn verified_kqueue_image_is_auxiliary_to_the_shim_birth() {
+    let (mut sim, before) = kqueue_birth_fixture();
+    kqueue_post_write(&mut sim);
+    // Delivery order cannot turn this post-write notification into an older image.
+    sim.events.last_mut().unwrap().ts = TimePoint::new(0, 0);
+    check_birth_request(&sim, None, &before, true);
+}
+
+#[test]
+fn kqueue_pair_refuses_an_image_of_a_different_inode_or_parent() {
+    for different_parent in [false, true] {
+        let (mut sim, before) = kqueue_birth_fixture();
+        kqueue_post_write(&mut sim);
+        let CaptureEventKind::FilePreImage { inode, source, .. } =
+            &mut sim.events.last_mut().unwrap().kind
+        else {
+            panic!("expected a kqueue image");
+        };
+        if different_parent {
+            *source = FilePreImageSource::KqueuePostWrite {
+                parent: Some(InodeRef::new(inode.dev, 0)),
+            };
+        } else {
+            inode.inode += 1;
+        }
+        check_birth_request(&sim, None, &before, false);
+    }
+}
+
+#[test]
+fn kqueue_pair_refuses_unlink_and_recreate_at_the_birth_name() {
+    let (mut sim, before) = kqueue_birth_fixture();
+    let held = std::fs::File::open(sim.p("new")).unwrap();
+    sim.rm_rf("new");
+    sim.write("new", b"replacement");
+    kqueue_post_write(&mut sim);
+    check_birth_request(&sim, None, &before, false);
+    drop(held);
+}
+
+#[test]
+fn kqueue_pair_refuses_rename_and_replacement_at_the_birth_name() {
+    let (mut sim, before) = kqueue_birth_fixture();
+    sim.mv("new", "moved");
+    sim.write("new", b"replacement");
+    kqueue_post_write(&mut sim);
+    check_birth_request(&sim, None, &before, false);
+}
+
+#[test]
+fn shim_birth_leaves_an_image_of_unknown_provenance_ambiguous() {
+    let (mut sim, before) = kqueue_birth_fixture();
+    let path = sim.p("new");
+    sim.pre_image(&path, FilePreImageSource::Other);
+    check_birth_request(&sim, None, &before, false);
+}
+
 fn check_birth_requests(
     sim: &Sim,
     splits: &[usize],

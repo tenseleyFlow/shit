@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -30,6 +31,7 @@ class Case:
     remake: str
     request: int
     preexisting_stage: bool = False
+    kqueue_shape: str = ""
 
     @property
     def recorded(self):
@@ -67,6 +69,13 @@ def cases():
     omitted_removal = (8, 26, 59, 84, 132)
     return sampled + [replace(sampled[ordinal - 1], preexisting_stage=True)
                       for ordinal in omitted_removal]
+
+
+def kqueue_cases():
+    return [Case(files, 1, False, "none", "other", "none", "never", "none", 1,
+                 kqueue_shape=shape)
+            for files, shape in ((1, "survives"), (3, "survives"),
+                                 (1, "unlink-recreate"), (1, "rename-replace"))]
 
 
 def snapshot(root, stage_metadata=False):
@@ -127,6 +136,24 @@ def seed(case):
 
 
 def mutate(case, seq):
+    if case.kqueue_shape:
+        for index in range(case.files):
+            path = destination(case, index)
+            with path.open("x") as handle:
+                handle.write("initial bytes\n")
+            # Let the directory diff register the new file before a write
+            # generates a kqueue snapshot for the already born entry.
+            time.sleep(0.08)
+            with path.open("a") as handle:
+                handle.write("more bytes\n")
+            time.sleep(0.08)
+            if case.kqueue_shape == "unlink-recreate":
+                path.unlink()
+                path.write_text("replacement bytes\n")
+            elif case.kqueue_shape == "rename-replace":
+                path.rename(path.with_suffix(".moved"))
+                path.write_text("replacement bytes\n")
+        return None
     dirs = stage_paths(case)
     if seq == 1:
         if not case.preexisting_stage:
@@ -248,8 +275,11 @@ def worker(case, mode, output, build):
         ("checkpoints.json", checkpoints),
     ):
         save(output / name, value)
+    fields = asdict(case)
+    if not case.kqueue_shape:
+        fields.pop("kqueue_shape")
     save(output / "result.json", dict(
-        asdict(case), build=build, mode=mode, dry_exit=dry_exit, real_exit=real_exit,
+        fields, build=build, mode=mode, dry_exit=dry_exit, real_exit=real_exit,
         applied=applied, dry_applied=dry_applied, dry_unchanged=dry_unchanged,
         outcome=outcome, newer_commands_restored=prefix, observed_remake=remake,
     ))
@@ -269,6 +299,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--mode", choices=("ordinary", "partial"), action="append")
     parser.add_argument("--case", type=int, action="append", help="select a one-based case")
+    parser.add_argument("--kqueue", action="store_true", help="run the FreeBSD post-write cases")
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     output = options.output.resolve()
@@ -306,7 +337,7 @@ def main():
         return dict(json.loads(result.read_text()), case=index)
 
     jobs = [(index, case, mode)
-            for index, case in enumerate(cases(), 1)
+            for index, case in enumerate(kqueue_cases() if options.kqueue else cases(), 1)
             if not options.case or index in options.case
             for mode in (options.mode or ["ordinary"])]
     with ThreadPoolExecutor(max_workers=options.jobs) as pool, (output / "results.jsonl").open("w") as log:

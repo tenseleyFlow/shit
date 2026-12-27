@@ -112,7 +112,7 @@ pub enum FilePreImageSource {
     /// `BaselineCachePromote`.
     EsAuthPreMutation,
     /// The captured bytes came from a mid-command intercept (LSM
-    /// fanotify-perm, LD_PRELOAD shim, kqueue post-hoc). The
+    /// fanotify-perm, older LD_PRELOAD or kqueue recordings). The
     /// classifier treats these conservatively — they may be
     /// pre-command or in-command, the planner can't tell from the
     /// capture alone.
@@ -147,6 +147,10 @@ pub enum FilePreImageSource {
     /// placeholder. The planner restores xattrs from it and never
     /// restores bytes.
     ShimXattrPreMutation,
+    /// A FreeBSD kqueue write notification supplied post-write bytes.
+    /// The daemon records the parent only if it can still verify the
+    /// regular entry and its parent when it receives the image.
+    KqueuePostWrite { parent: Option<InodeRef> },
 }
 
 /// L5: the `CaptureRefused` class for a refusal about a whole command

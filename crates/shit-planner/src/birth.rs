@@ -669,46 +669,88 @@ impl LiveBirths {
                 if let Some(creates) = creation_rows(&rows, &to.path.0, object, obs.op, obs.tier) {
                     out.creates.insert(creates[0], parent);
                     out.consumed.extend(creates.iter().copied().skip(1));
-                    if obs.tier != Tier::Lsm
-                        && obs.op == Operation::Create
-                        && probe.checked_captured_inode(&to.path.0).ok().flatten() == Some(object)
-                        && probe.checked_parent_identity(&to.path.0).ok().flatten() == Some(parent)
+                    if obs.tier == Tier::Lsm || obs.op != Operation::Create {
+                        continue;
+                    }
+                    let path = &to.path.0;
+                    let entries = &rows[path.as_path()];
+                    let local_entry = entries.iter().all(|row| {
+                        creates.contains(&row.id)
+                            || matches!(
+                                row.kind,
+                                CaptureEventKind::FilePreImage { .. }
+                                    | CaptureEventKind::MetadataChange { .. }
+                            )
+                    });
+                    let bound = || {
+                        probe.checked_captured_inode(path).ok().flatten() == Some(object)
+                            && probe.checked_parent_identity(path).ok().flatten() == Some(parent)
+                    };
+                    let kqueue_images = entries.iter().filter_map(|row| match row.kind {
+                        CaptureEventKind::FilePreImage {
+                            inode,
+                            source: crate::FilePreImageSource::KqueuePostWrite { parent },
+                            ..
+                        } => Some((inode, parent, row.partial)),
+                        _ => None,
+                    });
+                    // R11c can replace this narrow FreeBSD pair with the general join.
+                    // The shim proves the birth. A kqueue write snapshot is incidental
+                    // only for the same surviving entry with no other recorded lifetime.
+                    let paired_kqueue = obs.tier == Tier::Preload
+                        && obs.clock == Clock::HostMonotonic
+                        && kqueue_images.clone().next().is_some();
+                    if paired_kqueue
+                        && (!local_entry
+                            || evidence.len() != 1
+                            || birth_paths[path.as_path()].len() != 1
+                            || departures.contains_key(&slot(to))
+                            || !matches!(to.after, State::Present(Identity { links: Some(1), .. }))
+                            || !kqueue_images
+                                .clone()
+                                .all(|(inode, observed_parent, partial)| {
+                                    !partial && inode == object && observed_parent == Some(parent)
+                                })
+                            || !bound())
                     {
-                        let entries = &rows[to.path.0.as_path()];
-                        if entries.iter().all(|row| {
-                            creates.contains(&row.id)
-                                || matches!(
-                                    row.kind,
-                                    CaptureEventKind::FilePreImage { .. }
-                                        | CaptureEventKind::MetadataChange { .. }
-                                )
-                        }) {
-                            let local_images: Vec<_> = entries
+                        out.creates.remove(&creates[0]);
+                        out.refused.insert(creates[0], format!(
+                            "Cannot undo creation of {}. The kqueue snapshot and shim birth do not establish the same surviving file lifetime.",
+                            path.display(),
+                        ));
+                        continue;
+                    }
+                    if local_entry && (paired_kqueue || bound()) {
+                        let local_images: Vec<_> = entries
+                            .iter()
+                            .copied()
+                            .filter(|row| {
+                                !creates.contains(&row.id)
+                                    && !earlier_parent_walk(row, &moves, &calls, obs, to)
+                            })
+                            .collect();
+                        let mut remaining = local_images
                                 .iter()
                                 .copied()
                                 .filter(|row| {
-                                    !creates.contains(&row.id)
-                                        && !earlier_parent_walk(row, &moves, &calls, obs, to)
-                                })
-                                .collect();
-                            let mut remaining = local_images
-                                .iter()
-                                .copied()
-                                .filter(|row| !birth_intermediate(row, object, &images, obs, None));
-                            if let Some(image) = remaining.next() {
-                                if remaining.next().is_none() && older_image(image, &images, obs) {
-                                    out.replaced_births.push((image.id, parent, object));
-                                    out.consumed.insert(creates[0]);
-                                } else {
-                                    out.refused.insert(creates[0], format!(
+                                    !(birth_intermediate(row, object, &images, obs, None)
+                                        || paired_kqueue && matches!(row.kind,
+                                            CaptureEventKind::FilePreImage { source: crate::FilePreImageSource::KqueuePostWrite { .. }, inode, .. }
+                                            | CaptureEventKind::MetadataChange { inode, .. } if inode == object))
+                                });
+                        if let Some(image) = remaining.next() {
+                            if remaining.next().is_none() && older_image(image, &images, obs) {
+                                out.replaced_births.push((image.id, parent, object));
+                                out.consumed.insert(creates[0]);
+                            } else {
+                                out.refused.insert(creates[0], format!(
                                         "Cannot undo creation of {}. Capture did not establish which file lifetime the recovery images belong to.",
                                         to.path.0.display(),
                                     ));
-                                }
                             }
-                            out.consumed
-                                .extend(local_images.into_iter().map(|row| row.id));
                         }
+                        out.consumed
+                            .extend(local_images.into_iter().map(|row| row.id));
                     }
                 }
             }

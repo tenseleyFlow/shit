@@ -1620,17 +1620,13 @@ fn handle_captured_pre_image(
     };
     let path_buf: PathBuf = shit_proto::wire_path::decode(args.path.as_deref().unwrap_or_default());
 
-    // M03.x.OPEN-UNDO follow-up — tag the FilePreImage's source so
-    // the planner can tell pre-mutation captures (macOS ES) from
-    // post-mutation captures (BSD kqueue post-hoc, Linux LSM, shim).
-    // The classifier's `spurious_creates_with_preimage` rule only
-    // suppresses sibling Create-inverses when the source is
-    // trusted-pre-mutation; otherwise legitimate `cp foo foo.bak`
-    // patterns get their .bak left behind on undo.
-    let source = if kernel_tier == "endpoint-security" {
-        shit_planner::FilePreImageSource::EsAuthPreMutation
-    } else {
-        shit_planner::FilePreImageSource::Other
+    use shit_planner::FilePreImageSource;
+    let source = match kernel_tier {
+        "endpoint-security" => FilePreImageSource::EsAuthPreMutation,
+        "kqueue" if !args.is_delete => FilePreImageSource::KqueuePostWrite {
+            parent: kqueue_image_parent(&path_buf, inode_ref),
+        },
+        _ => FilePreImageSource::Other,
     };
     let pre_image = CaptureEvent {
         id: EventId(0),
@@ -1665,6 +1661,29 @@ fn handle_captured_pre_image(
         )?;
     }
     Ok(())
+}
+
+fn kqueue_image_parent(
+    path: &std::path::Path,
+    object: shit_planner::InodeRef,
+) -> Option<shit_planner::InodeRef> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let parent_path = path.parent()?;
+    let parent = || {
+        let meta = std::fs::metadata(parent_path).ok()?;
+        meta.is_dir()
+            .then(|| shit_planner::InodeRef::new(meta.dev(), meta.ino()))
+    };
+    let before = parent()?;
+    let entry = std::fs::symlink_metadata(path).ok()?;
+    (entry.is_file()
+        && entry.nlink() == 1
+        && shit_planner::InodeRef::new(entry.dev(), entry.ino()) == object
+        && parent() == Some(before))
+    .then_some(before)
 }
 
 /// Journal a `TreeOp::Unlink` exactly once per `(command, inode, path)`.
