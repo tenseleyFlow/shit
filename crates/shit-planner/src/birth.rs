@@ -563,10 +563,18 @@ impl LiveBirths {
                                         | CaptureEventKind::MetadataChange { .. }
                                 )
                         }) {
-                            let mut remaining = entries.iter().copied().filter(|row| {
-                                !creates.contains(&row.id)
-                                    && !birth_intermediate(row, object, &images, obs, None)
-                            });
+                            let local_images: Vec<_> = entries
+                                .iter()
+                                .copied()
+                                .filter(|row| {
+                                    !creates.contains(&row.id)
+                                        && !earlier_parent_walk(row, &moves, &calls, obs, to)
+                                })
+                                .collect();
+                            let mut remaining = local_images
+                                .iter()
+                                .copied()
+                                .filter(|row| !birth_intermediate(row, object, &images, obs, None));
                             if let Some(image) = remaining.next() {
                                 if remaining.next().is_none() && older_image(image, &images, obs) {
                                     out.replaced_births.push((image.id, parent, object));
@@ -578,11 +586,8 @@ impl LiveBirths {
                                     ));
                                 }
                             }
-                            out.consumed.extend(
-                                entries.iter().filter_map(|row| {
-                                    (!creates.contains(&row.id)).then_some(row.id)
-                                }),
-                            );
+                            out.consumed
+                                .extend(local_images.into_iter().map(|row| row.id));
                         }
                     }
                 }

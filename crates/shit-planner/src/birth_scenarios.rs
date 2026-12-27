@@ -1013,16 +1013,21 @@ fn archived_directory_name_reuse_refuses_without_creation_facts() {
 }
 
 #[test]
-fn surviving_birth_in_reused_directory_keeps_the_old_parent_walk() {
-    let mut sim = Sim::new();
-    sim.seed_dir("d", 0o755);
-    sim.seed_file("d/f", b"precious", 0o640);
-    let before = sim.snapshot();
-    sim.recorded_move("d", "e", RenameImage::Shim);
-    sim.recorded_mkdir("d");
-    sim.recorded_write("d/f", b"new");
-    sim.recorded_move("d/f", "out", RenameImage::Shim);
-    check_birth_request(&sim, None, &before, true);
+fn proved_birth_in_reused_directory_keeps_the_old_parent_walk() {
+    for moved in [false, true] {
+        let mut sim = Sim::new();
+        sim.seed_dir("d", 0o755);
+        sim.seed_file("d/f", b"precious", 0o640);
+        let before = sim.snapshot();
+        sim.recorded_move("d", "e", RenameImage::Shim);
+        sim.recorded_mkdir("d");
+        sim.recorded_write("d/f", b"new");
+        sim.recorded_image(&sim.p("d/f"), Clock::KernelMonotonic);
+        if moved {
+            sim.recorded_move("d/f", "out", RenameImage::Shim);
+        }
+        check_birth_request(&sim, None, &before, true);
+    }
 }
 
 #[test]
