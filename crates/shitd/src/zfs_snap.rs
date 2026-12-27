@@ -45,8 +45,16 @@ const SUPPORTED: bool = cfg!(any(
 /// Set up the manager and release snapshots whose command is gone (a
 /// prune, or a crash before the command was journaled). Off with
 /// `SHIT_ZFS_SNAPSHOTS=0`; `SHIT_ZFS_SNAPSHOT_CAP` overrides the cap.
-pub fn init(state_dir: &Path, index: &Index) {
-    if !SUPPORTED || std::env::var("SHIT_ZFS_SNAPSHOTS").as_deref() == Ok("0") {
+pub fn init(state_dir: &Path, index: &Index, blobs: &BlobStore) {
+    if !SUPPORTED {
+        return;
+    }
+    if state_dir.join("zfs-snapshot-owner").is_file()
+        && let Err(e) = index.repair_snapshot_blob_sizes(blobs, COPY_INTO_STORE_MAX)
+    {
+        tracing::warn!(err = %e, "legacy zfs snapshot blob accounting repair failed");
+    }
+    if std::env::var("SHIT_ZFS_SNAPSHOTS").as_deref() == Ok("0") {
         return;
     }
     if !Path::new("/sbin/zfs").exists() {
@@ -174,12 +182,12 @@ fn journal_from(
             .map_err(|e| format!("put_blob_record: {e}"))?;
         hash
     } else {
-        // Kept only in the snapshot: the record carries the size so the
-        // planner sees the blob, and undo reads the bytes back.
-        let (hash, len) = hash_stream(std::io::BufReader::new(&f.file))
+        // The index row tracks references. Only bytes stored in BlobStore
+        // count towards its GC cap. FileMetadata carries the logical size.
+        let (hash, _) = hash_stream(std::io::BufReader::new(&f.file))
             .map_err(|e| format!("{}: {e}", f.path.display()))?;
         index
-            .put_blob_record(hash, len, false, ts)
+            .put_blob_record(hash, 0, false, ts)
             .map_err(|e| format!("put_blob_record: {e}"))?;
         hash
     };
@@ -418,7 +426,42 @@ mod tests {
             "large pre-image copied into the store"
         );
         use shit_planner::PlannerStore;
-        assert_eq!(index.blob_size_hint(hash), Some(COPY_INTO_STORE_MAX + 1));
+        assert_eq!(index.blob_size_hint(hash), Some(0));
+        let cfg = shit_store::GcConfig {
+            size_cap_bytes: Some(COPY_INTO_STORE_MAX),
+            ..Default::default()
+        };
+        let gc = || shit_store::run_pass(&index, &blobs, &cfg, Default::default(), 2);
+        assert!(!gc().unwrap().aggressive_mode_used);
+        assert_eq!(index.command_count().unwrap(), 1);
+
+        // A pre-rework journal stored logical length in the physical
+        // size column. Startup repairs it before the first GC pass.
+        index
+            .put_blob_record(hash, COPY_INTO_STORE_MAX + 1, false, TimePoint::new(2, 0))
+            .unwrap();
+        index
+            .repair_snapshot_blob_sizes(&blobs, COPY_INTO_STORE_MAX)
+            .unwrap();
+        assert_eq!(index.total_blob_size().unwrap(), 0);
+
+        // Simulate a blob later materialized by the baseline path.
+        let (_, stat) = blobs
+            .put(&vec![0; (COPY_INTO_STORE_MAX + 1) as usize])
+            .unwrap();
+        index
+            .put_blob_record(
+                hash,
+                stat.stored_bytes,
+                stat.compressed,
+                TimePoint::new(2, 0),
+            )
+            .unwrap();
+        assert_eq!(index.total_blob_size().unwrap(), stat.stored_bytes);
+        index
+            .put_blob_record(hash, 0, false, TimePoint::new(3, 0))
+            .unwrap();
+        assert_eq!(index.total_blob_size().unwrap(), stat.stored_bytes);
 
         let mut out = Vec::new();
         copy_checked(&taken, &ev.path, hash, &mut out).unwrap();

@@ -282,7 +282,8 @@ impl Index {
         conn.execute(
             "INSERT INTO blobs (hash, size, compressed, refcount, created_logical)
              VALUES (?1, ?2, ?3, 0, ?4)
-             ON CONFLICT(hash) DO NOTHING",
+             ON CONFLICT(hash) DO UPDATE SET size = excluded.size, compressed = excluded.compressed
+             WHERE blobs.size = 0 AND excluded.size > 0",
             params![
                 hash.as_bytes().as_slice(),
                 size as i64,
@@ -290,6 +291,51 @@ impl Index {
                 created.logical as i64,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Repair pre-images captured by builds that recorded the logical
+    /// snapshot file length as the physical blob size. A blob file carries
+    /// a storage flag byte, so its raw stored size is always larger.
+    pub fn repair_snapshot_blob_sizes(
+        &self,
+        blobs: &crate::BlobStore,
+        min_size: u64,
+    ) -> Result<(), IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.payload, b.size FROM blobs b JOIN events e ON e.blob_hash = b.hash
+             WHERE b.size > ?1 AND b.compressed = 0 AND e.discriminant = 'FilePreImage'",
+        )?;
+        let mut rows = stmt.query([min_size as i64])?;
+        let mut repairs = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let size = row.get::<_, i64>(2)? as u64;
+            if let CaptureEventKind::FilePreImage {
+                blob,
+                meta,
+                source: shit_planner::FilePreImageSource::ZfsSnapshot,
+                ..
+            } = decode_event_row(row)?.kind
+                && meta.size == size
+                && !repairs.contains_key(&blob)
+            {
+                match blobs.stat(&blob) {
+                    Ok(stat) => {
+                        repairs.insert(blob, stat);
+                    }
+                    Err(e) => tracing::warn!(%blob, err = %e, "could not stat legacy ZFS blob"),
+                }
+            }
+        }
+        drop(rows);
+        for (blob, stat) in repairs {
+            let (size, compressed) = stat.map_or((0, false), |s| (s.stored_bytes, s.compressed));
+            conn.execute(
+                "UPDATE blobs SET size = ?1, compressed = ?2 WHERE hash = ?3",
+                params![size as i64, compressed, blob.as_bytes().as_slice()],
+            )?;
+        }
         Ok(())
     }
 

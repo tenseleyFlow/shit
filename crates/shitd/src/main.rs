@@ -192,7 +192,7 @@ async fn run(cfg: config::ResolvedConfig) -> anyhow::Result<()> {
 
     // B6: release ZFS snapshots of commands no longer in the journal
     // (pruned, or a crash before the command was journaled).
-    zfs_snap::init(&cfg.state_dir, &index);
+    zfs_snap::init(&cfg.state_dir, &index, &blob_store);
 
     // W02.B.live-baseline — per-cwd content snapshot held in memory.
     // Populated by the helper's BaselineCaptured stream at session
