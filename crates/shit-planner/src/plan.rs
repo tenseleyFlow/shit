@@ -199,6 +199,10 @@ fn plan_inner(
     };
 
     class.dropped_events.extend(covered_capture_gaps(&live));
+    for (unlink, reason) in kernel_births.unproved {
+        class.dropped_events.remove(&unlink);
+        class.refused_unlinks.entry(unlink).or_insert(reason);
+    }
 
     let mut restored_scratch_creates = HashSet::new();
     for ev in &live {
@@ -231,17 +235,6 @@ fn plan_inner(
         }
     }
     bracket_born_dirs(&live, probe, &mut nodes);
-    for reason in kernel_births.unproved {
-        nodes.push(PlanNode {
-            op: InverseOp::Refuse {
-                class: "unproven-move".into(),
-                reason,
-                remediation: None,
-            },
-            cohort: 0,
-            conflict: None,
-        });
-    }
     let mut entry_guards = BTreeMap::new();
     for (event, binding) in displaced {
         let CaptureEventKind::FilePreImage {

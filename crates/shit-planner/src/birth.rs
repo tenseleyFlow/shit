@@ -24,7 +24,7 @@ pub(crate) struct DisplacedRestore {
 pub(crate) struct KernelBirths {
     pub(crate) consumed: HashSet<EventId>,
     pub(crate) displaced: HashMap<EventId, DisplacedRestore>,
-    pub(crate) unproved: Vec<String>,
+    pub(crate) unproved: HashMap<EventId, String>,
 }
 
 impl KernelBirths {
@@ -36,7 +36,7 @@ impl KernelBirths {
                 _ => None,
             })
             .collect();
-        let unlinks: HashSet<_> = events
+        let unlinks: HashMap<_, _> = events
             .iter()
             .filter_map(|event| match &event.kind {
                 CaptureEventKind::TreeOp(TreeOp::Unlink {
@@ -44,7 +44,7 @@ impl KernelBirths {
                     inode,
                     kind: FileKind::Regular,
                     ..
-                }) if inode.inode != 0 => Some((path.as_path(), *inode)),
+                }) if inode.inode != 0 => Some(((path.as_path(), *inode), event.id)),
                 _ => None,
             })
             .collect();
@@ -63,14 +63,23 @@ impl KernelBirths {
                 _ => None,
             })
             .collect();
+        let successful_aliases: HashSet<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                CaptureEventKind::TreeOp(
+                    TreeOp::Link { target, .. } | TreeOp::Symlink { path: target, .. },
+                ) => Some(target.as_path()),
+                _ => None,
+            })
+            .collect();
         let mut accepted = Self::default();
         for event in events {
             let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }) = &event.kind else {
                 continue;
             };
-            if !unlinks.contains(&(to.as_path(), *inode)) {
+            let Some(&unlink) = unlinks.get(&(to.as_path(), *inode)) else {
                 continue;
-            }
+            };
             if let Some((image, pair, consumed)) =
                 removed_after_move(events, &facts, event.id, from, to, *inode)
             {
@@ -78,8 +87,9 @@ impl KernelBirths {
                 accepted.consumed.extend(consumed);
             } else if !images.contains(&(from.as_path(), *inode))
                 && !images.contains(&(to.as_path(), *inode))
+                && !successful_aliases.contains(from.as_path())
             {
-                accepted.unproved.push(format!(
+                accepted.unproved.insert(unlink, format!(
                     "{} moved to {} and was removed. Its creation and original bytes are unproved.",
                     from.display(),
                     to.display(),
