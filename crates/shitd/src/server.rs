@@ -573,12 +573,15 @@ fn handle(
                 // drifted. It runs here on the hook task, not after the
                 // barrier: the next PreExec is handled after this returns,
                 // so that command's changes cannot land in this sweep.
-                crate::xattr::post_exec_sweep(
+                if !crate::xattr::post_exec_sweep(
                     &existing.cwd,
                     command,
                     &close_ctx.live_baseline,
                     index,
-                );
+                ) && let Some(map) = &close_ctx.watch_ready
+                {
+                    map.note_snapshot_loss(command);
+                }
             }
             // R3 close barrier: tell the helper to stop watching and wait
             // for its UnwatchTreeFlushed marker before writing ended_at.
