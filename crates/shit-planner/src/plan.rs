@@ -122,6 +122,10 @@ impl StateProbe for PlanningProbe<'_> {
         })
     }
 
+    fn projected_metadata(&self, path: &Path) -> io::Result<Option<crate::FileMetadata>> {
+        self.probe.projected_metadata(path)
+    }
+
     fn checked_ctime(&self, path: &Path) -> io::Result<Option<i128>> {
         self.probe.checked_ctime(path)
     }

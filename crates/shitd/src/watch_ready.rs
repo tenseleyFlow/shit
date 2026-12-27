@@ -54,6 +54,8 @@ struct Entry {
     /// cannot erase the fact that readiness was proven before the
     /// command ran.
     wait_observed: bool,
+    checkpoint_deadline: Option<std::time::Instant>,
+    checkpoint_confirmed: bool,
 }
 
 impl Entry {
@@ -61,6 +63,8 @@ impl Entry {
         Self {
             state,
             wait_observed: false,
+            checkpoint_deadline: None,
+            checkpoint_confirmed: false,
         }
     }
 }
@@ -128,6 +132,45 @@ impl WatchReadyMap {
         if let Some(entry) = self.inner.lock().unwrap().get_mut(&cmd) {
             entry.wait_observed = true;
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn expect_checkpoint_confirmation(&self, cmd: CommandId, deadline: std::time::Instant) {
+        let mut map = self.inner.lock().unwrap();
+        let entry = map
+            .entry(cmd)
+            .or_insert_with(|| Entry::new(State::Pending(Vec::new())));
+        entry.checkpoint_deadline = Some(deadline);
+    }
+
+    pub fn checkpoint_deadline(&self, cmd: CommandId) -> Option<std::time::Instant> {
+        self.inner.lock().unwrap().get(&cmd)?.checkpoint_deadline
+    }
+
+    pub fn confirm_checkpoint(&self, cmd: CommandId) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        let Some(entry) = map.get_mut(&cmd) else {
+            return false;
+        };
+        if !entry.wait_observed
+            || !matches!(entry.state, State::Ready)
+            || entry
+                .checkpoint_deadline
+                .is_none_or(|end| std::time::Instant::now() >= end)
+        {
+            return false;
+        }
+        entry.checkpoint_confirmed = true;
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn checkpoint_was_confirmed(&self, cmd: CommandId) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(&cmd)
+            .is_some_and(|entry| entry.checkpoint_confirmed)
     }
 
     /// Whether a WaitWatchReady for this command returned ready.

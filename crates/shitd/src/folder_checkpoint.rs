@@ -1,34 +1,40 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use shit_planner::events::{
     COMMAND_CAPTURE_GAP, CaptureEvent, CaptureEventKind as Kind, CommandId, EventId, EvidencePath,
-    TreeOp,
+    FOLDER_CHECKPOINT_PENDING, TreeOp,
 };
-use shit_planner::{FileKind, FileMetadata, FilePreImageSource, InodeRef};
+use shit_planner::{
+    BlobHash, FileKind, FileMetadata, FilePreImageSource, InodeRef, PlannerStore, TimePoint,
+};
 use shit_proto::entry_evidence::{BoundaryPhase, Fact, Id, Identity, State};
 use shit_store::{BlobStore, Index};
 
 use crate::config::ResolvedConfig;
 
 unsafe extern "C" {
-    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
-    fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
-    fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
+    fn fclonefileat(
+        src: libc::c_int,
+        dir: libc::c_int,
+        dst: *const libc::c_char,
+        flags: u32,
+    ) -> libc::c_int;
+    fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
     fn acl_free(object: *mut libc::c_void) -> libc::c_int;
 }
 
-const CLONE_NOFOLLOW: u32 = 1;
 const CLONE_NOOWNERCOPY: u32 = 2;
-const CLONE_NOFOLLOW_ANY: u32 = 8;
 const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
 const MAX_XATTR_BYTES: usize = 8 * 1024 * 1024;
 
@@ -89,11 +95,13 @@ impl Checkpoints {
         command: CommandId,
         cwd: &Path,
         expected: InodeRef,
+        queued: Duration,
         index: &Index,
-    ) -> Option<bool> {
+    ) -> Option<std::result::Result<Instant, String>> {
         if self.roots.is_empty() {
             return None;
         }
+        let received = Instant::now();
         let physical = fs::canonicalize(cwd);
         let root = physical.as_deref().unwrap_or(cwd);
         let opt_in = self
@@ -101,9 +109,35 @@ impl Checkpoints {
             .iter()
             .filter(|opted| root.starts_with(opted))
             .max_by_key(|opted| opted.components().count())?;
-        let checkpoint = if root == opt_in {
+        match index.pending_checkpoints(command.session, Some(command.seq)) {
+            Ok(rows) if !rows.is_empty() => {
+                return Some(Err("checkpoint-readiness: repeated pre-exec".into()));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let reason = format!("checkpoint-journal: {err}");
+                self.publish(index, None, &[gap_event(command, root, reason.clone())]);
+                return Some(Err(reason));
+            }
+        }
+        let marker =
+            match index.put_event(&gap_event(command, root, FOLDER_CHECKPOINT_PENDING.into())) {
+                Ok(marker) => marker,
+                Err(err) => return Some(Err(format!("checkpoint-journal: {err}"))),
+            };
+        let budget = Duration::from_millis(self.limits.deadline_ms);
+        let deadline = received + budget.saturating_sub(queued);
+        let checkpoint = if deadline <= Instant::now() {
+            Err(Gap::new(
+                "checkpoint-deadline",
+                root,
+                "readiness budget expired before enumeration",
+            ))
+        } else if root == opt_in {
             match physical {
-                Ok(root) => Checkpoint::take(root, expected, &self.state_dir, self.limits),
+                Ok(root) => {
+                    Checkpoint::take_until(root, expected, &self.state_dir, self.limits, deadline)
+                }
                 Err(err) => Err(Gap::new("checkpoint-cwd", cwd, err)),
             }
         } else {
@@ -116,11 +150,16 @@ impl Checkpoints {
         match checkpoint {
             Ok(checkpoint) => {
                 self.pending.lock().unwrap().insert(command, checkpoint);
-                Some(true)
+                Some(Ok(deadline))
             }
             Err(gap) => {
-                record_gap(index, command, gap);
-                Some(false)
+                let reason = format!("{}: {}", gap.code, gap.detail);
+                self.publish(
+                    index,
+                    Some(marker),
+                    &[gap_event(command, cwd, reason.clone())],
+                );
+                Some(Err(reason))
             }
         }
     }
@@ -133,51 +172,100 @@ impl Checkpoints {
         index: &Index,
         blobs: &BlobStore,
     ) {
+        let marker = match index.pending_checkpoints(command.session, Some(command.seq)) {
+            Ok(rows) => rows.first().map(|(_, id)| *id),
+            Err(err) => {
+                tracing::error!(%command, %err, "could not read pending folder checkpoints");
+                return;
+            }
+        };
         let Some(checkpoint) = self.pending.lock().unwrap().remove(&command) else {
+            if let Some(marker) = marker {
+                self.interrupted(index, command, marker);
+            }
             return;
         };
+        let root = checkpoint.root.clone();
         let result = if !ready {
             Err(Gap::new(
                 "checkpoint-deadline",
-                &checkpoint.root,
-                "the hook did not observe checkpoint readiness",
+                &root,
+                "the hook did not confirm checkpoint readiness",
             ))
         } else {
-            checkpoint
-                .finish(command, cwd, self.limits, blobs, index)
-                .and_then(|events| {
-                    index
-                        .put_event_batch(&events)
-                        .map(|_| ())
-                        .map_err(|err| Gap::new("checkpoint-journal", &checkpoint.root, err))
-                })
+            checkpoint.finish(command, cwd, self.limits, blobs, index)
         };
-        if let Err(gap) = result {
-            record_gap(index, command, gap);
+        let cleanup = checkpoint.cleanup();
+        let events = result
+            .and_then(|events| cleanup.map(|()| events))
+            .unwrap_or_else(|gap| {
+                vec![gap_event(
+                    command,
+                    &root,
+                    format!("{}: {}", gap.code, gap.detail),
+                )]
+            });
+        self.publish(index, marker, &events);
+    }
+
+    pub fn close_session(&self, session: uuid::Uuid, index: &Index, ts: TimePoint) {
+        let Ok(markers) = index.pending_checkpoints(session, None) else {
+            return;
+        };
+        for (command, marker) in markers {
+            if let Some(checkpoint) = self.pending.lock().unwrap().remove(&command) {
+                let _ = checkpoint.cleanup();
+            }
+            self.interrupted(index, command, marker);
+            if let Some(mut record) = index.command_by_id(command)
+                && record.ended_at.is_none()
+            {
+                record.ended_at = Some(ts);
+                if let Err(err) = index.put_command(&record) {
+                    tracing::error!(%command, %err, "could not close interrupted command");
+                }
+            }
         }
     }
 
-    pub fn forget_session(&self, session: uuid::Uuid) {
-        self.pending
-            .lock()
-            .unwrap()
-            .retain(|command, _| command.session != session);
+    fn interrupted(&self, index: &Index, command: CommandId, marker: EventId) {
+        let path = index
+            .command_by_id(command)
+            .map(|row| row.cwd)
+            .unwrap_or_default();
+        self.publish(
+            index,
+            Some(marker),
+            &[gap_event(
+                command,
+                &path,
+                "checkpoint-interrupted: no live checkpoint survived to close".into(),
+            )],
+        );
+    }
+
+    fn publish(&self, index: &Index, pending: Option<EventId>, events: &[CaptureEvent]) {
+        if let Err(err) = index.replace_pending_checkpoint(pending, events) {
+            tracing::error!(%err, "could not publish folder checkpoint outcome");
+        }
     }
 }
 
-fn record_gap(index: &Index, command: CommandId, gap: Gap) {
-    if let Err(err) = crate::helper_link::journal_refusal(
-        index,
+fn gap_event(command: CommandId, path: &Path, detail: String) -> CaptureEvent {
+    CaptureEvent {
+        id: EventId(0),
         command,
-        None,
-        COMMAND_CAPTURE_GAP,
-        format!("{}: {}", gap.code, gap.detail),
-    ) {
-        tracing::error!(%command, %err, "could not record folder checkpoint gap");
+        ts: crate::server::next_ts(),
+        partial: false,
+        kind: Kind::CaptureRefused {
+            class: COMMAND_CAPTURE_GAP.into(),
+            path: path.to_owned(),
+            detail,
+        },
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Entry {
     identity: InodeRef,
     kind: FileKind,
@@ -185,6 +273,8 @@ struct Entry {
     _atime: i128,
     ctime: i128,
     birthtime: i128,
+    digest: Option<BlobHash>,
+    image: Option<CloneImage>,
     meta: FileMetadata,
 }
 
@@ -196,6 +286,7 @@ impl Entry {
             && self.links == other.links
             && self.ctime == other.ctime
             && self.birthtime == other.birthtime
+            && self.digest == other.digest
             && self.meta == other.meta
     }
 
@@ -221,15 +312,105 @@ impl Entry {
 
 type Manifest = BTreeMap<OsString, Entry>;
 
+#[derive(Debug)]
+struct CloneImage {
+    file: File,
+    stat: libc::stat,
+    digest: BlobHash,
+}
+
+impl CloneImage {
+    fn verified_bytes(&self, stage: &Stage, name: &OsStr) -> io::Result<Vec<u8>> {
+        let named = entry_stat(&stage.dir, name)?;
+        if stat_id(&named) != stat_id(&self.stat) {
+            return Err(io::Error::other(
+                "staged name no longer refers to the clone",
+            ));
+        }
+        check_entry(&self.file, &self.stat)?;
+        let size = self.stat.st_size as u64;
+        let mut file = &self.file;
+        file.rewind()?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(size + 1).read_to_end(&mut bytes)?;
+        check_entry(&self.file, &self.stat)?;
+        if bytes.len() as u64 != size || blake3::hash(&bytes).as_bytes() != self.digest.as_bytes() {
+            return Err(io::Error::other(
+                "staged bytes disagree with the pre-exec digest",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+struct Stage {
+    dir: File,
+    temp: Option<tempfile::TempDir>,
+}
+
+impl Stage {
+    fn open(temp: tempfile::TempDir) -> io::Result<Self> {
+        let dir = match open_dir(temp.path()) {
+            Ok(dir) => dir,
+            Err(err) => {
+                let path = temp.path().to_owned();
+                if let Err(cleanup) = temp.close() {
+                    tracing::error!(%cleanup, staging = %path.display(), "could not remove folder checkpoint staging");
+                }
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            dir,
+            temp: Some(temp),
+        })
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        if let Some(temp) = self.temp.take() {
+            let path = temp.path().to_owned();
+            if let Err(err) = temp.close() {
+                tracing::error!(%err, staging = %path.display(), "could not remove folder checkpoint staging");
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 struct Checkpoint {
     root: PathBuf,
+    root_fd: File,
     parent: InodeRef,
-    stage: tempfile::TempDir,
+    stage: Stage,
     before: Manifest,
 }
 
 impl Checkpoint {
+    #[cfg(test)]
     fn take(root: PathBuf, parent: InodeRef, state_dir: &Path, limits: Limits) -> Result<Self> {
+        Self::take_until(
+            root,
+            parent,
+            state_dir,
+            limits,
+            Instant::now() + Duration::from_millis(limits.deadline_ms),
+        )
+    }
+
+    fn take_until(
+        root: PathBuf,
+        parent: InodeRef,
+        state_dir: &Path,
+        limits: Limits,
+        deadline: Instant,
+    ) -> Result<Self> {
         let started = Instant::now();
         let state = fs::canonicalize(state_dir)
             .map_err(|err| Gap::new("checkpoint-volume", state_dir, err))?;
@@ -240,7 +421,8 @@ impl Checkpoint {
                 "folder overlaps daemon state",
             ));
         }
-        if !is_apfs(&root).map_err(|err| Gap::new("checkpoint-volume", &root, err))?
+        let root_fd = open_dir(&root).map_err(|err| Gap::new("checkpoint-cwd", &root, err))?;
+        if !is_apfs(&root_fd).map_err(|err| Gap::new("checkpoint-volume", &root, err))?
             || stat_id(&stat(&state).map_err(|err| Gap::new("checkpoint-volume", &state, err))?).dev
                 != parent.dev
         {
@@ -271,12 +453,13 @@ impl Checkpoint {
                 "staging must be a private directory on the same volume",
             ));
         }
-        let stage = tempfile::Builder::new()
+        let temp = tempfile::Builder::new()
             .prefix("folder-checkpoint-")
             .tempdir_in(staging_root)
             .map_err(|err| Gap::new("checkpoint-clone", &root, err))?;
+        let stage = Stage::open(temp).map_err(|err| Gap::new("checkpoint-clone", &root, err))?;
         let check_time = |path: &Path| {
-            if started.elapsed() >= Duration::from_millis(limits.deadline_ms) {
+            if Instant::now() >= deadline {
                 Err(Gap::new(
                     "checkpoint-deadline",
                     path,
@@ -286,7 +469,7 @@ impl Checkpoint {
                 Ok(())
             }
         };
-        let before = manifest(&root, parent, limits, &check_time, Some(stage.path()))?;
+        let before = manifest(&root, &root_fd, parent, limits, &check_time, Some(&stage))?;
         check_time(&root)?;
         tracing::debug!(
             entries = before.len(),
@@ -295,10 +478,17 @@ impl Checkpoint {
         );
         Ok(Self {
             root,
+            root_fd,
             parent,
             stage,
             before,
         })
+    }
+
+    fn cleanup(mut self) -> Result<()> {
+        self.stage
+            .close()
+            .map_err(|err| Gap::new("checkpoint-cleanup", &self.root, err))
     }
 
     fn finish(
@@ -316,7 +506,14 @@ impl Checkpoint {
                 "shell working directory changed or is unavailable",
             ));
         }
-        let after = manifest(&self.root, self.parent, limits, &|_| Ok(()), None)?;
+        let after = manifest(
+            &self.root,
+            &self.root_fd,
+            self.parent,
+            limits,
+            &|_| Ok(()),
+            None,
+        )?;
         let diff = differences(&self.root, &self.before, &after)?;
         let ts = crate::server::next_ts();
         let make = |kind| CaptureEvent {
@@ -328,28 +525,13 @@ impl Checkpoint {
         };
         let mut records = Vec::new();
         let mut end_ctimes = Vec::new();
+        let mut end_metadata = Vec::new();
         for (name, old, new) in diff {
             let path = self.root.join(name);
-            let end_hash = match new.filter(|entry| entry.kind == FileKind::Regular) {
-                Some(_) => Some(
-                    shit_planner::probe_live::hash_file(&path)
-                        .map_err(|err| Gap::new("checkpoint-manifest", &path, err))?,
-                ),
-                None => None,
-            };
+            let end_hash = new.and_then(|entry| entry.digest);
             if let Some(new) = new {
                 end_ctimes.push((EvidencePath(path.clone()), new.ctime));
-                let rechecked =
-                    stat(&path).map_err(|err| Gap::new("checkpoint-manifest", &path, err))?;
-                if stat_id(&rechecked) != new.identity
-                    || nanos(rechecked.st_ctime, rechecked.st_ctime_nsec) != new.ctime
-                {
-                    return Err(Gap::new(
-                        "checkpoint-manifest",
-                        &path,
-                        "entry changed during the end scan",
-                    ));
-                }
+                end_metadata.push((EvidencePath(path.clone()), new.restorable_metadata()));
             }
             let boundary = |phase, entry: Option<&Entry>, hash: Option<shit_planner::BlobHash>| {
                 make(Kind::EntryEvidence(Fact::Boundary {
@@ -372,10 +554,15 @@ impl Checkpoint {
                 }))),
                 (Some(old), right) => {
                     if old.kind == FileKind::Regular {
-                        let clone = File::open(self.stage.path().join(name))
+                        let image = old
+                            .image
+                            .as_ref()
+                            .ok_or_else(|| Gap::new("checkpoint-clone", &path, "missing clone"))?;
+                        let bytes = image
+                            .verified_bytes(&self.stage, name)
                             .map_err(|err| Gap::new("checkpoint-clone", &path, err))?;
                         let (blob, stat) = blobs
-                            .put_stream(clone, Some(old.meta.size))
+                            .put(&bytes)
                             .map_err(|err| Gap::new("checkpoint-journal", &path, err))?;
                         index
                             .put_blob_record(blob, stat.stored_bytes, stat.compressed, ts)
@@ -411,6 +598,7 @@ impl Checkpoint {
         records.push(make(Kind::FolderCheckpoint {
             root: self.root.clone(),
             end_ctimes,
+            end_metadata,
         }));
         Ok(records)
     }
@@ -418,21 +606,32 @@ impl Checkpoint {
 
 fn manifest(
     root: &Path,
+    root_fd: &File,
     parent: InodeRef,
     limits: Limits,
     check_time: &impl Fn(&Path) -> Result<()>,
-    stage: Option<&Path>,
+    stage: Option<&Stage>,
 ) -> Result<Manifest> {
-    let failed = |err: io::Error| Gap::new("checkpoint-manifest", root, err);
-    let root_before = stat(root).map_err(failed)?;
-    if stat_id(&root_before) != parent || root_before.st_mode & libc::S_IFMT != libc::S_IFDIR {
+    let root_error = |err| Gap::new("checkpoint-manifest", root, err);
+    let root_before = fd_stat(root_fd).map_err(root_error)?;
+    if stat_id(&root_before) != parent || stat_id(&stat(root).map_err(root_error)?) != parent {
         return Err(Gap::new("checkpoint-cwd", root, "folder identity changed"));
     }
+    if has_acl(root_fd).map_err(root_error)? {
+        return Err(Gap::new("checkpoint-acl", root, "folder has an ACL"));
+    }
+
+    let mut listing = open_listing(root_fd).map_err(root_error)?;
     let mut entries = Manifest::new();
     let mut bytes = 0u64;
     let mut xattr_bytes = 0usize;
-    for child in fs::read_dir(root).map_err(failed)? {
+    for child in listing.iter() {
         check_time(root)?;
+        let child = child.map_err(io::Error::from).map_err(root_error)?;
+        let name = child.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
         if entries.len() == limits.entries {
             return Err(Gap::new(
                 "checkpoint-entries",
@@ -440,9 +639,10 @@ fn manifest(
                 format_args!("more than {} entries", limits.entries),
             ));
         }
-        let child = child.map_err(failed)?;
-        let path = child.path();
-        let first = stat(&path).map_err(failed)?;
+        let name = std::ffi::OsStr::from_bytes(name.to_bytes()).to_os_string();
+        let path = root.join(&name);
+        let failure = |err| Gap::new("checkpoint-manifest", &path, err);
+        let first = entry_stat(root_fd, &name).map_err(failure)?;
         if stat_id(&first).dev != parent.dev {
             return Err(Gap::new(
                 "checkpoint-volume",
@@ -451,29 +651,29 @@ fn manifest(
             ));
         }
         let mode = u32::from(first.st_mode);
-        let Some(kind) = FileKind::from_mode(mode) else {
+        let kind = FileKind::from_mode(mode)
+            .ok_or_else(|| Gap::new("checkpoint-entry-kind", &path, "unknown file type"))?;
+        if first.st_flags
+            & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
+            != 0
+        {
             return Err(Gap::new(
                 "checkpoint-entry-kind",
                 &path,
-                "unknown file type",
-            ));
-        };
-        if kind == FileKind::Directory
-            && fs::read_dir(&path)
-                .map_err(failed)?
-                .next()
-                .transpose()
-                .map_err(failed)?
-                .is_some()
-        {
-            return Err(Gap::new(
-                "checkpoint-subdirectory",
-                &path,
-                "subdirectory has contents",
+                "immutable or append-only entry",
             ));
         }
+        if first.st_flags & 0x20 != 0 {
+            // Darwin's UF_COMPRESSED is not user-restorable through chflags.
+            return Err(Gap::new(
+                "checkpoint-compressed",
+                &path,
+                "entry is compressed",
+            ));
+        }
+        let regular = kind == FileKind::Regular && first.st_nlink == 1;
         let size = first.st_size.max(0) as u64;
-        if kind == FileKind::Regular && first.st_nlink == 1 {
+        if regular {
             bytes = bytes.saturating_add(size);
             if bytes > limits.bytes {
                 return Err(Gap::new(
@@ -483,60 +683,74 @@ fn manifest(
                 ));
             }
         }
-        if let Some(stage) = stage
-            && kind == FileKind::Regular
-            && first.st_nlink == 1
-        {
-            let dest = stage.join(child.file_name());
-            let from = c_path(&path).map_err(failed)?;
-            let to = c_path(&dest).map_err(failed)?;
-            // Both C strings live across the no-follow, same-volume clone.
-            if unsafe {
-                clonefile(
-                    from.as_ptr(),
-                    to.as_ptr(),
-                    CLONE_NOFOLLOW | CLONE_NOOWNERCOPY | CLONE_NOFOLLOW_ANY,
-                )
-            } != 0
-            {
-                return Err(Gap::new(
-                    "checkpoint-clone",
-                    &path,
-                    io::Error::last_os_error(),
-                ));
+        let file = open_entry(root_fd, &name, kind).map_err(|err| {
+            if regular && stage.is_some() {
+                Gap::new("checkpoint-clone", &path, err)
+            } else {
+                failure(err)
             }
+        })?;
+        check_entry(&file, &first).map_err(failure)?;
+        if kind == FileKind::Directory && !empty_directory(&file).map_err(failure)? {
+            return Err(Gap::new(
+                "checkpoint-subdirectory",
+                &path,
+                "subdirectory has contents",
+            ));
         }
-        let xattrs = xattrs(&path, &mut xattr_bytes)?;
-        let acl = if matches!(kind, FileKind::Regular | FileKind::Directory) {
-            read_acl(&path).map_err(|err| Gap::new("checkpoint-manifest", &path, err))?
+        if matches!(kind, FileKind::Regular | FileKind::Directory)
+            && has_acl(&file).map_err(failure)?
+        {
+            return Err(Gap::new("checkpoint-acl", &path, "entry has an ACL"));
+        }
+        let xattrs = xattrs(&file, &path, &mut xattr_bytes)?;
+        let image = if let Some(stage) = stage.filter(|_| regular) {
+            Some(clone_image(&file, &first, stage, &name, &path)?)
         } else {
             None
         };
-        let entry = Entry {
-            identity: stat_id(&first),
-            kind,
-            links: u64::from(first.st_nlink),
-            _atime: nanos(first.st_atime, first.st_atime_nsec),
-            ctime: nanos(first.st_ctime, first.st_ctime_nsec),
-            birthtime: nanos(first.st_birthtime, first.st_birthtime_nsec),
-            meta: FileMetadata {
-                mode,
-                uid: first.st_uid,
-                gid: first.st_gid,
-                size,
-                mtime_unix_nanos: nanos(first.st_mtime, first.st_mtime_nsec),
-                xattrs,
-                acl,
-                flags: first.st_flags,
-            },
+        let digest = match (&image, regular) {
+            // The second pass independently checks the open source's bytes.
+            (Some(image), _) => Some(image.digest),
+            (None, true) => {
+                check_entry(&file, &first).map_err(failure)?;
+                Some(hash_entry(&file, size).map_err(failure)?)
+            }
+            (None, false) => None,
         };
-        entries.insert(child.file_name(), entry);
+        check_entry(&file, &first).map_err(failure)?;
+        entries.insert(
+            name,
+            Entry {
+                identity: stat_id(&first),
+                kind,
+                links: u64::from(first.st_nlink),
+                _atime: nanos(first.st_atime, first.st_atime_nsec),
+                ctime: nanos(first.st_ctime, first.st_ctime_nsec),
+                birthtime: nanos(first.st_birthtime, first.st_birthtime_nsec),
+                digest,
+                image,
+                meta: FileMetadata {
+                    mode,
+                    uid: first.st_uid,
+                    gid: first.st_gid,
+                    size,
+                    mtime_unix_nanos: nanos(first.st_mtime, first.st_mtime_nsec),
+                    xattrs,
+                    acl: None,
+                    flags: first.st_flags,
+                },
+            },
+        );
     }
-    // An early entry can change while a later entry is cloned.
+
+    // A mapping can change bytes without updating stat until it closes.
+    // Re-read the regular files as well as confirming the entry bindings.
     for (name, entry) in &entries {
         let path = root.join(name);
+        let failure = |err| Gap::new("checkpoint-manifest", &path, err);
         check_time(&path)?;
-        let last = stat(&path).map_err(failed)?;
+        let last = entry_stat(root_fd, name).map_err(failure)?;
         if stat_id(&last) != entry.identity
             || nanos(last.st_ctime, last.st_ctime_nsec) != entry.ctime
         {
@@ -546,19 +760,160 @@ fn manifest(
                 "entry changed during scan",
             ));
         }
+        if let Some(digest) = entry.digest {
+            let file = open_entry(root_fd, name, entry.kind).map_err(failure)?;
+            check_entry(&file, &last).map_err(failure)?;
+            if hash_entry(&file, entry.meta.size).map_err(failure)? != digest {
+                return Err(Gap::new(
+                    "checkpoint-manifest",
+                    &path,
+                    "entry bytes changed during scan",
+                ));
+            }
+            check_entry(&file, &last).map_err(failure)?;
+        }
     }
-    let root_after = stat(root).map_err(failed)?;
-    if stat_id(&root_after) != parent
-        || nanos(root_before.st_ctime, root_before.st_ctime_nsec)
-            != nanos(root_after.st_ctime, root_after.st_ctime_nsec)
-    {
-        return Err(Gap::new(
-            "checkpoint-manifest",
-            root,
-            "folder changed during scan",
-        ));
+    check_entry(root_fd, &root_before).map_err(root_error)?;
+    if stat_id(&stat(root).map_err(root_error)?) != parent {
+        return Err(Gap::new("checkpoint-cwd", root, "folder identity changed"));
     }
     Ok(entries)
+}
+
+fn clone_image(
+    file: &File,
+    first: &libc::stat,
+    stage: &Stage,
+    name: &OsStr,
+    path: &Path,
+) -> Result<CloneImage> {
+    let failed = |err| Gap::new("checkpoint-clone", path, err);
+    check_entry(file, first).map_err(failed)?;
+    let c_name = CString::new(name.as_bytes())
+        .map_err(io::Error::other)
+        .map_err(failed)?;
+    // The source is pinned and the destination is a single component relative to private staging.
+    if unsafe {
+        fclonefileat(
+            file.as_raw_fd(),
+            stage.dir.as_raw_fd(),
+            c_name.as_ptr(),
+            CLONE_NOOWNERCOPY,
+        )
+    } != 0
+    {
+        return Err(failed(io::Error::last_os_error()));
+    }
+    let created = entry_stat(&stage.dir, name).map_err(failed)?;
+    let clone = open_entry(&stage.dir, name, FileKind::Regular).map_err(failed)?;
+    check_entry(&clone, &created).map_err(failed)?;
+    if created.st_mode & libc::S_IFMT != libc::S_IFREG
+        || created.st_nlink != 1
+        || created.st_size != first.st_size
+    {
+        return Err(Gap::new(
+            "checkpoint-clone",
+            path,
+            "invalid clone identity or size",
+        ));
+    }
+    let digest = hash_entry(&clone, first.st_size as u64).map_err(failed)?;
+    check_entry(&clone, &created).map_err(failed)?;
+    Ok(CloneImage {
+        file: clone,
+        stat: created,
+        digest,
+    })
+}
+
+fn open_dir(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn open_listing(fd: &File) -> io::Result<nix::dir::Dir> {
+    use nix::fcntl::OFlag;
+    nix::dir::Dir::openat(
+        Some(fd.as_raw_fd()),
+        Path::new("."),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(io::Error::from)
+}
+
+fn empty_directory(fd: &File) -> io::Result<bool> {
+    for entry in open_listing(fd)?.iter() {
+        let entry = entry.map_err(io::Error::from)?;
+        if entry.file_name() != c"." && entry.file_name() != c".." {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn open_entry(dir: &File, name: &OsStr, kind: FileKind) -> io::Result<File> {
+    let flags = match kind {
+        FileKind::Directory => libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        FileKind::Regular => libc::O_NOFOLLOW,
+        FileKind::Symlink => libc::O_SYMLINK | libc::O_EVTONLY,
+        _ => libc::O_NOFOLLOW | libc::O_EVTONLY,
+    };
+    let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
+    // Nonblocking prevents a changed directory slot from hanging on a FIFO.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+fn entry_stat(dir: &File, name: &OsStr) -> io::Result<libc::stat> {
+    nix::sys::stat::fstatat(
+        Some(dir.as_raw_fd()),
+        name,
+        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+    )
+    .map_err(io::Error::from)
+}
+
+fn fd_stat(file: &File) -> io::Result<libc::stat> {
+    nix::sys::stat::fstat(file.as_raw_fd()).map_err(io::Error::from)
+}
+
+fn check_entry(file: &File, before: &libc::stat) -> io::Result<()> {
+    let now = fd_stat(file)?;
+    if stat_id(&now) != stat_id(before)
+        || now.st_mode != before.st_mode
+        || now.st_nlink != before.st_nlink
+        || now.st_size != before.st_size
+        || now.st_flags != before.st_flags
+        || (now.st_ctime, now.st_ctime_nsec) != (before.st_ctime, before.st_ctime_nsec)
+    {
+        return Err(io::Error::other("entry identity or state changed"));
+    }
+    Ok(())
+}
+
+fn hash_entry(file: &File, size: u64) -> io::Result<BlobHash> {
+    let mut file = file;
+    file.rewind()?;
+    let mut digest = blake3::Hasher::new();
+    let mut reader = file.take(size + 1);
+    digest.update_reader(&mut reader)?;
+    if reader.limit() != 1 {
+        return Err(io::Error::other("entry changed length during read"));
+    }
+    Ok(BlobHash::from_bytes(*digest.finalize().as_bytes()))
 }
 
 type Difference<'a> = (&'a OsString, Option<&'a Entry>, Option<&'a Entry>);
@@ -611,7 +966,13 @@ fn differences<'a>(
             }
         }
         if let Some(old) = old
-            && (old.meta.acl.is_some() || !can_restore_owner(&old.meta, parent_gid))
+            && (!can_restore_owner(&old.meta, parent_gid)
+                || (old.meta.mode & 0o200 == 0
+                    && old
+                        .meta
+                        .xattrs
+                        .keys()
+                        .any(|name| shit_planner::executors::xattr::is_restorable_xattr(name))))
         {
             return Err(Gap::new(
                 "checkpoint-entry-kind",
@@ -684,32 +1045,22 @@ fn nanos(secs: i64, subsec: i64) -> i128 {
     i128::from(secs) * 1_000_000_000 + i128::from(subsec)
 }
 
-fn is_apfs(path: &Path) -> io::Result<bool> {
-    let cpath = c_path(path)?;
+fn is_apfs(file: &File) -> io::Result<bool> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // statfs fills f_fstypename with a NUL-terminated filesystem name.
-    if unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) } != 0 {
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let stat = unsafe { stat.assume_init() };
     Ok(unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) } == c"apfs")
 }
 
-fn xattrs(path: &Path, total: &mut usize) -> Result<BTreeMap<String, Vec<u8>>> {
-    let failure = |err| Gap::new("checkpoint-manifest", path, err);
-    let name = c_path(path).map_err(failure)?;
-    let flags = libc::XATTR_NOFOLLOW;
+fn xattrs(file: &File, path: &Path, total: &mut usize) -> Result<BTreeMap<String, Vec<u8>>> {
+    let fd = file.as_raw_fd();
     // A null buffer asks macOS for the required byte count.
-    let size = unsafe { libc::listxattr(name.as_ptr(), std::ptr::null_mut(), 0, flags) };
+    let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
     let mut buffer = xattr_buffer(path, total, size)?;
-    let count = unsafe {
-        libc::listxattr(
-            name.as_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            flags,
-        )
-    };
+    let count = unsafe { libc::flistxattr(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
     if count != size {
         return Err(Gap::new(
             "checkpoint-manifest",
@@ -724,25 +1075,16 @@ fn xattrs(path: &Path, total: &mut usize) -> Result<BTreeMap<String, Vec<u8>>> {
         let key = attr
             .to_str()
             .map_err(|err| Gap::new("checkpoint-manifest", path, err))?;
-        let size = unsafe {
-            libc::getxattr(
-                name.as_ptr(),
-                attr.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                0,
-                flags,
-            )
-        };
+        let size = unsafe { libc::fgetxattr(fd, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
         let mut value = xattr_buffer(path, total, size)?;
         let count = unsafe {
-            libc::getxattr(
-                name.as_ptr(),
+            libc::fgetxattr(
+                fd,
                 attr.as_ptr(),
                 value.as_mut_ptr().cast(),
                 value.len(),
                 0,
-                flags,
+                0,
             )
         };
         if count != size {
@@ -771,28 +1113,19 @@ fn xattr_buffer(path: &Path, total: &mut usize, size: isize) -> Result<Vec<u8>> 
     Ok(vec![0; size])
 }
 
-fn read_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let path = c_path(path)?;
-    // macOS returns an allocated ACL or ENOENT when no ACL is set.
-    let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+fn has_acl(file: &File) -> io::Result<bool> {
+    // On macOS ENOENT from this descriptor API means no ACL is set.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
         let err = io::Error::last_os_error();
         return if err.kind() == io::ErrorKind::NotFound {
-            Ok(None)
+            Ok(false)
         } else {
             Err(err)
         };
     }
-    let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
-    let result = if text.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        let bytes = unsafe { CStr::from_ptr(text) }.to_bytes().to_vec();
-        unsafe { acl_free(text.cast()) };
-        Ok(Some(bytes))
-    };
     unsafe { acl_free(acl) };
-    result
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -834,10 +1167,15 @@ mod tests {
             start.before[&OsString::from("empty")].kind,
             FileKind::Directory
         );
-        assert_eq!(fs::read_dir(start.stage.path()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(start.stage.temp.as_ref().unwrap().path())
+                .unwrap()
+                .count(),
+            1
+        );
         fs::write(root.join(&name), b"modified").unwrap();
         assert_eq!(
-            fs::read(start.stage.path().join(name)).unwrap(),
+            fs::read(start.stage.temp.as_ref().unwrap().path().join(name)).unwrap(),
             b"original"
         );
     }
@@ -852,7 +1190,7 @@ mod tests {
         let start = Checkpoint::take(root.clone(), parent, &state, limits).unwrap();
         fs::rename(root.join("from"), root.join("to")).unwrap();
         fs::write(root.join("created"), b"new").unwrap();
-        let end = manifest(&root, parent, limits, &|_| Ok(()), None).unwrap();
+        let end = manifest(&root, &start.root_fd, parent, limits, &|_| Ok(()), None).unwrap();
         let diff = differences(&root, &start.before, &end).unwrap();
         let rows: Vec<_> = diff
             .iter()

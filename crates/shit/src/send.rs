@@ -623,10 +623,28 @@ fn wait_watch_ready(p: &PostSend) -> Result<()> {
         Err(_) => return Ok(()),
     };
     match resp {
+        CtlResponse::WatchReady {
+            ready: true,
+            checkpoint: true,
+            ..
+        } => {
+            let receipt = CtlRequest::ConfirmCheckpointReady {
+                session: p.session,
+                command_seq: p.command_seq,
+            };
+            if !matches!(
+                call_ctl(&p.ctl_sock, &receipt, p.timeout_ms),
+                Ok(CtlResponse::HookAck)
+            ) {
+                eprintln!("shit: folder checkpoint readiness could not be confirmed");
+            }
+            Ok(())
+        }
         CtlResponse::WatchReady { ready: true, .. } => Ok(()),
         CtlResponse::WatchReady {
             ready: false,
             reason,
+            ..
         } => {
             // Don't fail the hook -- the command will run with
             // possibly-degraded capture. The daemon will have logged

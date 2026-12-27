@@ -213,6 +213,15 @@ impl Index {
     /// in input order. ~10× faster than calling [`Self::put_event`] in a loop
     /// for batches >100 — one fsync per batch instead of one per event.
     pub fn put_event_batch(&self, events: &[CaptureEvent]) -> Result<Vec<EventId>, IndexError> {
+        self.replace_pending_checkpoint(None, events)
+    }
+
+    /// Publish the completed checkpoint or its refusal and retire the pending refusal atomically.
+    pub fn replace_pending_checkpoint(
+        &self,
+        pending: Option<EventId>,
+        events: &[CaptureEvent],
+    ) -> Result<Vec<EventId>, IndexError> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -258,6 +267,23 @@ impl Index {
                     bump.execute(params![blob.as_bytes().as_slice()])?;
                 }
                 update_path_history_with_conn(&tx, &ev.kind, ev.ts)?;
+            }
+        }
+        if let Some(pending) = pending {
+            let command = events[0].command;
+            let removed = tx.execute(
+                "DELETE FROM events WHERE id = ?1 AND session = ?2 AND seq = ?3
+                 AND discriminant = 'FolderCheckpointPending'",
+                params![
+                    pending.0 as i64,
+                    command.session.as_bytes().as_slice(),
+                    command.seq as i64
+                ],
+            )?;
+            if removed != 1 {
+                return Err(
+                    std::io::Error::other("folder checkpoint pending record disappeared").into(),
+                );
             }
         }
         // DR-64 fault-injection: crash between txn-body and commit.
@@ -852,8 +878,18 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             blob_hash: None,
             post_content_hash: None,
         },
-        K::CaptureRefused { path, .. } => Denormalized {
-            discriminant: "CaptureRefused",
+        K::CaptureRefused {
+            path,
+            class,
+            detail,
+        } => Denormalized {
+            discriminant: if class == shit_planner::COMMAND_CAPTURE_GAP
+                && detail == shit_planner::events::FOLDER_CHECKPOINT_PENDING
+            {
+                "FolderCheckpointPending"
+            } else {
+                "CaptureRefused"
+            },
             dev: None,
             inode: None,
             path: Some(shit_proto::wire_path::encode(path)),
@@ -941,6 +977,31 @@ fn decode_event_row(row: &Row<'_>) -> rusqlite::Result<CaptureEvent> {
 }
 
 impl Index {
+    pub fn pending_checkpoints(
+        &self,
+        session: Uuid,
+        seq: Option<u64>,
+    ) -> Result<Vec<(CommandId, EventId)>, IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT seq, id FROM events WHERE session = ?1
+             AND (?2 IS NULL OR seq = ?2) AND discriminant = 'FolderCheckpointPending'",
+        )?;
+        let rows = stmt.query_map(
+            params![session.as_bytes().as_slice(), seq.map(|seq| seq as i64)],
+            |row| {
+                Ok((
+                    CommandId {
+                        session,
+                        seq: row.get::<_, i64>(0)? as u64,
+                    },
+                    EventId(row.get::<_, i64>(1)? as u64),
+                ))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Read a command for undo. A corrupt or missing row cannot be treated
     /// as silence when the planner uses complete capture evidence.
     pub fn checked_events_for_command(

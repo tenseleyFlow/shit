@@ -169,12 +169,10 @@ pub async fn serve(
         closing,
         strict_capture: cfg.strict_capture,
         #[cfg(target_os = "macos")]
-        checkpoint: (!cfg.folder_checkpoint_dirs.is_empty()).then(|| {
-            (
-                Arc::new(crate::folder_checkpoint::Checkpoints::new(&cfg)),
-                blobs,
-            )
-        }),
+        checkpoint: Some((
+            Arc::new(crate::folder_checkpoint::Checkpoints::new(&cfg)),
+            blobs,
+        )),
     };
     if let Some(parent) = cfg.hook_socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -292,7 +290,12 @@ fn strict_close_refusal(
         return None;
     }
     let map = ctx.watch_ready.as_ref();
-    if map.is_some_and(|map| map.failure_reason(command).is_some()) {
+    if map.is_some_and(|map| map.failure_reason(command).is_some())
+        && ctx.index.checked_events_for_command(command).is_ok_and(|events| events.iter().any(|event| {
+            matches!(&event.kind, shit_planner::events::CaptureEventKind::CaptureRefused { class, .. }
+                if class == "capture-incomplete" || class == shit_planner::COMMAND_CAPTURE_GAP)
+        }))
+    {
         return None;
     }
     if let Err(e) = barrier {
@@ -465,6 +468,7 @@ fn handle(
             cwd_path,
             shell_kind,
             cmd_string,
+            ts_unix_nanos: _sent,
             ..
         } => {
             info!(
@@ -510,10 +514,20 @@ fn handle(
                     command,
                     &cmd.cwd,
                     shit_planner::InodeRef::new(*cwd_dev, *cwd_inode),
+                    std::time::Duration::from_nanos(
+                        ts.wallclock_unix_nanos
+                            .checked_sub(*_sent)
+                            .unwrap_or(u64::MAX),
+                    ),
                     index,
                 ) {
-                    Some(false) => ready.mark_failed(command, "folder checkpoint refused".into()),
-                    Some(true) if helper_link.is_none() => ready.mark_ready(command),
+                    Some(Err(reason)) => ready.mark_failed(command, reason),
+                    Some(Ok(deadline)) => {
+                        ready.expect_checkpoint_confirmation(command, deadline);
+                        if helper_link.is_none() {
+                            ready.mark_ready(command);
+                        }
+                    }
                     None if helper_link.is_none() => ready.mark_failed(command, "no helper".into()),
                     _ => {}
                 }
@@ -575,7 +589,7 @@ fn handle(
                     let ready = close_ctx
                         .watch_ready
                         .as_ref()
-                        .is_some_and(|map| map.wait_was_observed(command));
+                        .is_some_and(|map| map.checkpoint_was_confirmed(command));
                     let cwd = _cwd.map(|id| shit_planner::InodeRef::new(id.dev, id.inode));
                     checkpoints.finish(command, cwd, ready, index, blobs);
                 }
@@ -694,7 +708,7 @@ fn handle(
             close_ctx.live_baseline.close_session_watches(session, ts);
             #[cfg(target_os = "macos")]
             if let Some((checkpoints, _)) = &close_ctx.checkpoint {
-                checkpoints.forget_session(session);
+                checkpoints.close_session(session, index, ts);
             }
             if let Err(e) = index.close_session(session, ts) {
                 warn!(err = %e, "close_session failed");
@@ -928,10 +942,12 @@ mod close_barrier_tests {
         let (link, _peer) = crate::helper_link::HelperLink::for_test();
         let map = Arc::new(WatchReadyMap::new());
         map.mark_failed(cmd(12), "attach failed".to_string());
+        crate::helper_link::journal_capture_refused(&index, cmd(12), None, "attach failed".into())
+            .unwrap();
         let ctx = ctx_with(&index, Some(Arc::new(link)), Some(map), true);
         assert!(ctx.closing.begin(cmd(12)));
         finalize_post_exec(&ctx, cmd(12), 0, TimePoint::new(9, 9), Ok(()));
-        assert!(refusal_details(&index, cmd(12)).is_empty());
+        assert_eq!(refusal_details(&index, cmd(12)), ["attach failed"]);
     }
 
     #[tokio::test]

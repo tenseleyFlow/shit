@@ -11,17 +11,26 @@ pub(crate) struct Batch<'a> {
     root: &'a Path,
     stamp: TimePoint,
     end_ctimes: BTreeMap<&'a Path, i128>,
+    end_metadata: BTreeMap<&'a Path, &'a crate::FileMetadata>,
 }
 
 impl<'a> Batch<'a> {
     pub(crate) fn from_events(events: &'a [CaptureEvent]) -> Option<Self> {
         events.iter().find_map(|event| match &event.kind {
-            Kind::FolderCheckpoint { root, end_ctimes } if !event.partial => Some(Self {
+            Kind::FolderCheckpoint {
+                root,
+                end_ctimes,
+                end_metadata,
+            } if !event.partial => Some(Self {
                 root,
                 stamp: event.ts,
                 end_ctimes: end_ctimes
                     .iter()
                     .map(|(path, ctime)| (path.0.as_path(), *ctime))
+                    .collect(),
+                end_metadata: end_metadata
+                    .iter()
+                    .map(|(path, meta)| (path.0.as_path(), meta))
                     .collect(),
             }),
             _ => None,
@@ -139,7 +148,19 @@ impl<'a> Batch<'a> {
                 };
                 match probe.checked_ctime(path) {
                     Ok(Some(live)) if live == *expected => {}
-                    Ok(None) => {} // A projected entry is checked by object and content instead.
+                    Ok(None) => {
+                        if !matches!(
+                            (probe.projected_metadata(path), self.end_metadata.get(path)),
+                            (Ok(Some(projected)), Some(end)) if &projected == *end
+                        ) {
+                            refuse(
+                                nodes,
+                                path,
+                                "metadata continuity between commands is unproven",
+                            );
+                            continue;
+                        }
+                    }
                     Ok(Some(_)) => {
                         refuse(nodes, path, "metadata changed since checkpoint close");
                         continue;

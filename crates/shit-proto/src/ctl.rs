@@ -176,6 +176,11 @@ pub enum CtlRequest {
     Hook(HookMessage),
     /// Explicit opt-in to apply the inverses that pass preflight.
     UndoPartial(UndoRequest),
+    /// The hook received readiness for this checkpoint before releasing the shell.
+    ConfirmCheckpointReady {
+        session: uuid::Uuid,
+        command_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -924,6 +929,7 @@ pub enum CtlResponse {
     ///   - the daemon was shutting down (`reason="shutdown"`)
     WatchReady {
         ready: bool,
+        checkpoint: bool,
         reason: Option<String>,
     },
     /// Reply to `PreStashRedirects` (AR06.5). See

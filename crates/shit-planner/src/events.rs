@@ -157,6 +157,9 @@ pub enum FilePreImageSource {
 /// is the command's cwd.
 pub const COMMAND_CAPTURE_GAP: &str = "command-capture-gap";
 
+/// A durable refusal until the daemon seals the checkpoint or records its failure.
+pub const FOLDER_CHECKPOINT_PENDING: &str = "checkpoint-pending: folder checkpoint was interrupted";
+
 impl FilePreImageSource {
     /// False for records that reuse the FilePreImage wire without
     /// carrying the file's content: a chflags or an xattr snapshot.
@@ -481,6 +484,7 @@ pub enum CaptureEventKind {
         #[serde(with = "crate::path_bytes")]
         root: PathBuf,
         end_ctimes: Vec<(EvidencePath, i128)>,
+        end_metadata: Vec<(EvidencePath, FileMetadata)>,
     },
 }
 

@@ -663,6 +663,25 @@ impl StateProbe for ProjectedState<'_> {
         }))
     }
 
+    fn projected_metadata(&self, path: &Path) -> io::Result<Option<FileMetadata>> {
+        let Some(entry) = self.entry(path)? else {
+            return Ok(None);
+        };
+        let Some(changes) = self.inodes.get(&entry.stat.inode) else {
+            return Ok(None);
+        };
+        Ok(changes.metadata.as_ref().map(|target| {
+            let mut metadata = target.clone();
+            if let Some(flags) = changes.flags {
+                metadata.flags = flags;
+            }
+            if let Some(size) = changes.size {
+                metadata.size = size;
+            }
+            metadata
+        }))
+    }
+
     fn checked_ctime(&self, path: &Path) -> io::Result<Option<i128>> {
         let key = self.key(path)?;
         let Some(entry) = self.entry_at_key(&key)? else {
