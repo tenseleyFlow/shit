@@ -856,6 +856,7 @@ fn split_transfer_partial_does_not_recreate_a_dependent_directory() {
         "destination-drift",
         "source-alias",
         "missing-file-birth",
+        "late-mkdir-evidence",
     ] {
         let mut sim = Sim::new();
         sim.seed_dir("g", 0o755);
@@ -868,6 +869,21 @@ fn split_transfer_partial_does_not_recreate_a_dependent_directory() {
         }
         if case == "missing-file-birth" {
             sim.events.pop();
+        }
+        if case == "late-mkdir-evidence" {
+            let Some(CaptureEventKind::EntryEvidence(Fact::Birth { obs: file })) =
+                sim.events.last().map(|event| &event.kind)
+            else {
+                unreachable!();
+            };
+            let late = file.end_ns.map(|time| time + 1);
+            let Some(CaptureEventKind::EntryEvidence(Fact::Birth { obs: mkdir })) =
+                sim.events.get_mut(1).map(|event| &mut event.kind)
+            else {
+                unreachable!();
+            };
+            mkdir.begin_ns = late;
+            mkdir.end_ns = late;
         }
         sim.recorded_move("g/tmp/x", "dest", RenameImage::Shim);
         let cut = sim.events.len();
