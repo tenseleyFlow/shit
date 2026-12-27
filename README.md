@@ -170,7 +170,7 @@ the post-command tree intact, and wrong results. Directory mtime differences are
 [#284](https://github.com/tenseleyFlow/shit/issues/284). Failed or skipped
 mutations are harness errors. The CI gate also fails when a known wrong case
 starts returning another outcome. Most wrong cases require a full fingerprint
-match. Seven mixed eBPF cases tracked in [#299](https://github.com/tenseleyFlow/shit/issues/299)
+match. Nine mixed eBPF cases tracked in [#299](https://github.com/tenseleyFlow/shit/issues/299)
 allow variation only in previously observed paths and fields.
 
 Exact means equality within the oracle's scope. Snapshots compare path bytes,
@@ -364,7 +364,7 @@ original fixture and seed.
 | large-tree | static | off | 0 | 0 | 0 | 1 |
 | large-tree | static | on | 0 | 0 | 0 | 1 |
 
-The gate allows variation in recorded fields for 7 cases expected to be Wrong.
+The gate allows variation in recorded fields for 9 cases expected to be Wrong.
 
 </details>
 

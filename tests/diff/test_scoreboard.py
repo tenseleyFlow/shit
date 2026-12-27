@@ -5,7 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scoreboard import FixtureIdentities, digest, gate_result, load_known, observation, observed_values
+from scoreboard import (
+    BoundedResult, FixtureIdentities, digest, gate_result, load_known, observation, observed_values,
+)
 
 
 FIXTURE = FixtureIdentities(1000, 100, 1, frozenset({2049}))
@@ -33,7 +35,10 @@ class KnownFailuresTest(unittest.TestCase):
             "297": {"exact-case": [exact]},
             "299": {VARIABLE_CASE: BOUNDS},
         })
-        self.assertEqual(known, {"exact-case": (297, [exact]), VARIABLE_CASE: (299, BOUNDS)})
+        self.assertEqual(known, {
+            "exact-case": {exact: {"issue": 297}},
+            VARIABLE_CASE: BoundedResult(299, BOUNDS),
+        })
 
     def test_rejects_unscoped_or_ambiguous_rules(self):
         for issues in (
@@ -46,10 +51,21 @@ class KnownFailuresTest(unittest.TestCase):
             with self.subTest(issues=issues), self.assertRaises(ValueError):
                 self.load(issues)
 
+    def test_only_seed_41_hook_cases_allow_bounded_fingerprints(self):
+        cases = {
+            "ebpf-lsm/mixed/hook/off/41": BOUNDS,
+            "ebpf-lsm/mixed/hook/on/41": BOUNDS,
+        }
+        self.assertEqual(self.load({"299": cases}), {
+            case: BoundedResult(299, BOUNDS) for case in cases
+        })
+        with self.assertRaises(ValueError):
+            self.load({"299": {"ebpf-lsm/mixed/hook/on/19": BOUNDS}})
+
     def test_exact_gate_flags_improvement_and_different_damage(self):
         damaged = {"66696c65": {"content": "baseline-damage"}}
         fingerprint = digest(observation(WRONG, damaged, FIXTURE))
-        known = {"case": (291, [fingerprint])}
+        known = {"case": {fingerprint: {"issue": 291}}}
         self.assertIsNone(gate_result("case", WRONG, damaged, known, FIXTURE)[1])
         regression = {"66696c65": {"content": "different-damage"}}
         self.assertIn("unrecognized", gate_result("case", WRONG, regression, known, FIXTURE)[1])
@@ -62,7 +78,7 @@ class KnownFailuresTest(unittest.TestCase):
                 self.assertEqual(gate_result("another-case", report, {}, known, None), ({}, None))
 
     def test_bounded_gate_flags_improvement_and_unrelated_damage(self):
-        known = {VARIABLE_CASE: (299, BOUNDS)}
+        known = {VARIABLE_CASE: BoundedResult(299, BOUNDS)}
         damaged = {"66696c65": {"content": "new-damage"}}
         self.assertIsNone(gate_result(VARIABLE_CASE, WRONG, damaged, known, FIXTURE)[1])
         self.assertIn("observed exact", gate_result(
@@ -74,6 +90,28 @@ class KnownFailuresTest(unittest.TestCase):
                 self.assertIn("unexpected changes", gate_result(
                     VARIABLE_CASE, report, {path: {field: "changed"}}, known, FIXTURE
                 )[1])
+
+    def test_exact_results_keep_individual_issues_and_reject_a_third_result(self):
+        def after(content):
+            return {"66696c65": {"content": content}}
+
+        issues = {}
+        for issue, content in ((296, "walk cap"), (311, "double unlink")):
+            signature = digest(observation(WRONG, after(content), FIXTURE))
+            issues[str(issue)] = {"case": {"fingerprints": [signature], "note": content}}
+        known = self.load(issues)
+
+        for issue, content in ((296, "walk cap"), (311, "double unlink")):
+            with self.subTest(issue=issue):
+                entry, problem = gate_result("case", WRONG, after(content), known, FIXTURE)
+                self.assertIsNone(problem)
+                self.assertEqual(entry["issue"], issue)
+                self.assertEqual(entry["note"], content)
+
+        _, problem = gate_result("case", WRONG, after("third result"), known, FIXTURE)
+        self.assertIn("unrecognized wrong result", problem)
+        with self.assertRaises(ValueError):
+            self.load({"": issues["311"]})
 
     def test_owner_uses_the_pre_command_fixture_uid(self):
         self.assertEqual(observed_values({"uid": 1000}, ["uid"], FIXTURE), {"uid": "fixture-owner"})

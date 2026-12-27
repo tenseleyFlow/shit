@@ -35,14 +35,17 @@ def fixtures(profile):
 
 # Issue #299 covers these cases from the mixed fixture. An entry must
 # also bound the changed fields, by path and comparison, to observations.
-VARIABLE_CASES = frozenset(
-    f"ebpf-lsm/mixed/{config}/{strict}/{seed}"
-    for config, strict, seed in (
-        ("preload", "off", 19), ("preload", "off", 41),
-        ("preload", "on", 19), ("preload", "on", 41),
-        ("static", "off", 41), ("static", "on", 19), ("static", "on", 41),
-    )
-)
+VARIABLE_CASES = frozenset({
+    "ebpf-lsm/mixed/hook/off/41",
+    "ebpf-lsm/mixed/hook/on/41",
+    "ebpf-lsm/mixed/preload/off/19",
+    "ebpf-lsm/mixed/preload/off/41",
+    "ebpf-lsm/mixed/preload/on/19",
+    "ebpf-lsm/mixed/preload/on/41",
+    "ebpf-lsm/mixed/static/off/41",
+    "ebpf-lsm/mixed/static/on/19",
+    "ebpf-lsm/mixed/static/on/41",
+})
 COMPARISONS = ("before_to_after", "post_to_after")
 NODE_KEYS = {"type": "kind", "link-group": "links"}
 
@@ -147,46 +150,79 @@ def valid_bounds(bounds):
     )
 
 
+@dataclass(frozen=True)
+class BoundedResult:
+    issue: int
+    bounds: dict[str, dict[str, list[str]]]
+
+
 def load_known(path):
     known = {}
     for issue, cases in json.loads(path.read_text()).items():
         if not issue.isdecimal() or int(issue) <= 0 or not isinstance(cases, dict) or not cases:
             raise ValueError(f"invalid known failure issue {issue!r}")
         for case, rule in cases.items():
-            if case in known:
-                raise ValueError(f"duplicate known failure for {case!r}")
-            if isinstance(rule, dict):
+            if isinstance(rule, dict) and "fingerprints" not in rule:
                 if issue != "299" or case not in VARIABLE_CASES or not valid_bounds(rule):
                     raise ValueError(f"invalid variable fingerprint bounds for {case!r}")
-            elif not isinstance(rule, list) or not rule or not all(
+                if case in known:
+                    raise ValueError(f"duplicate known failure for {case!r}")
+                known[case] = BoundedResult(int(issue), rule)
+                continue
+
+            metadata = {"issue": int(issue)}
+            fingerprints = rule
+            if isinstance(rule, dict):
+                if (
+                    set(rule) != {"fingerprints", "note"}
+                    or not isinstance(rule["note"], str)
+                    or not rule["note"].strip()
+                ):
+                    raise ValueError(f"invalid exact fingerprint note for {case!r}")
+                metadata["note"] = rule["note"]
+                fingerprints = rule["fingerprints"]
+            if not isinstance(fingerprints, list) or not fingerprints or not all(
                 isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint)
-                for fingerprint in rule
+                for fingerprint in fingerprints
             ):
                 raise ValueError(f"invalid known failure fingerprints for {case!r}")
-            known[case] = (int(issue), rule)
+            exact = known.setdefault(case, {})
+            if isinstance(exact, BoundedResult):
+                raise ValueError(f"duplicate known failure for {case!r}")
+            for fingerprint in fingerprints:
+                if fingerprint in exact:
+                    raise ValueError(f"duplicate fingerprint for {case!r}")
+                exact[fingerprint] = metadata
     return known
 
 
 def gate_result(case, report, after, known, fixture):
     outcome = report["outcome"]
-    issue, rule = known.get(case, (None, None))
+    rule = known.get(case)
     if outcome != "wrong":
-        if issue is not None:
-            return {"issue": issue}, f"expected wrong for #{issue}, observed {outcome}"
-        return {}, None
+        if rule is None:
+            return {}, None
+        issues = {rule.issue} if isinstance(rule, BoundedResult) else {
+            result["issue"] for result in rule.values()
+        }
+        refs = ", ".join(f"#{issue}" for issue in sorted(issues))
+        metadata = {"issue": min(issues)} if len(issues) == 1 else {"issues": sorted(issues)}
+        return metadata, f"expected wrong for {refs}, observed {outcome}"
 
     observed = observation(report, after, fixture)
     fingerprint = digest(observed)
-    entry = {"signature": fingerprint, "observed": observed, "issue": issue}
-    if isinstance(rule, dict):
+    entry = {"signature": fingerprint, "observed": observed, "issue": None}
+    if isinstance(rule, BoundedResult):
+        entry["issue"] = rule.issue
         for comparison in COMPARISONS:
             for change in observed[comparison]:
                 path = change["path"]
-                extra = set(change["fields"]) - set(rule[comparison].get(path, ()))
+                extra = set(change["fields"]) - set(rule.bounds[comparison].get(path, ()))
                 if extra:
-                    return entry, f"unexpected changes for #{issue} at {path}: {', '.join(sorted(extra))}"
+                    return entry, f"unexpected changes for #{rule.issue} at {path}: {', '.join(sorted(extra))}"
         return entry, None
-    if issue is not None and fingerprint in rule:
+    if rule is not None and fingerprint in rule:
+        entry.update(rule[fingerprint])
         return entry, None
     return entry, f"unrecognized wrong result {fingerprint}"
 
@@ -221,7 +257,7 @@ def main():
                 outcomes = Counter()
                 for seed, ops in fixtures(profile):
                     case_id = f"{args.tier}/{profile}/{config}/{strict}/{seed}"
-                    variable_cases += isinstance(known.get(case_id, (None, None))[1], dict)
+                    variable_cases += isinstance(known.get(case_id), BoundedResult)
                     case_dir = args.output / f"{profile}-{config}-{strict}-{seed}"
                     result = subprocess.run([
                         HERE / "run.sh", args.tier, config, strict, str(seed),
