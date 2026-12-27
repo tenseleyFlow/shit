@@ -531,6 +531,8 @@ for fail_refusal in (False, True):
 def assert_gc_preserves_gap(instance, reason):
     assert_gap(reason, steps=2)
     cli("gc", "--size-cap", "1", "--ctl-sock", ctl)
+    forget = cli("forget", f"{instance[0]}:2", "--yes", "--ctl-sock", ctl, check=False)
+    assert forget.returncode != 0 and "needed to refuse undo of older history" in forget.stderr, forget
     assert_gap(reason)
     assert_gap(reason, steps=2)
     with sqlite3.connect(instance[1] / "index.sqlite") as db:

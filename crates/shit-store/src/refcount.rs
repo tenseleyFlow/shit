@@ -18,7 +18,7 @@
 //! the commit fails, no refcounts change. Inter-batch the GC pass is
 //! resumable — the next pass picks up whatever wasn't dropped.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::index::{Index, IndexError, undo_order_time};
 use shit_planner::CommandId;
@@ -34,6 +34,8 @@ pub struct ReapBatch {
     /// (NOT necessarily the number that hit zero — call
     /// [`Index::unreferenced_blobs`] for that.)
     pub refs_decremented: usize,
+    /// Commands kept by the checkpoint retention rule.
+    pub checkpoint_protected: usize,
 }
 
 impl ReapBatch {
@@ -41,6 +43,7 @@ impl ReapBatch {
         self.commands_dropped += other.commands_dropped;
         self.events_dropped += other.events_dropped;
         self.refs_decremented += other.refs_decremented;
+        self.checkpoint_protected += other.checkpoint_protected;
     }
 }
 
@@ -92,13 +95,26 @@ pub fn reap_commands(index: &Index, ids: &[CommandId]) -> Result<ReapBatch, Inde
 
     let mut summary = ReapBatch::default();
     let mut checkpoint_eligible = tx.prepare(&format!(
-        "SELECT EXISTS(
-            SELECT 1 FROM commands c WHERE c.session = ?1 AND c.seq = ?2 AND {}
-        )",
+        "SELECT {} FROM commands c WHERE c.session = ?1 AND c.seq = ?2",
         checkpoint_reap_eligible()
     ))?;
 
     for id in ids {
+        match checkpoint_eligible
+            .query_row(
+                params![id.session.as_bytes().as_slice(), id.seq as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+        {
+            Some(true) => {}
+            Some(false) => {
+                summary.checkpoint_protected += 1;
+                continue;
+            }
+            None => continue,
+        }
+
         // TOCTOU guard: if this command became pinned (via `pins`, the
         // user-facing savepoint table) or held (via `holds`, the C01
         // programmatic per-pid pin) since the mark-expired pass enumerated
@@ -121,12 +137,6 @@ pub fn reap_commands(index: &Index, ids: &[CommandId]) -> Result<ReapBatch, Inde
             )
             .unwrap_or(false);
         if held {
-            continue;
-        }
-        if !checkpoint_eligible.query_row(
-            params![id.session.as_bytes().as_slice(), id.seq as i64],
-            |row| row.get::<_, bool>(0),
-        )? {
             continue;
         }
 
@@ -268,12 +278,9 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(
-            reap_commands(&index, &[unresolved, refused])
-                .unwrap()
-                .commands_dropped,
-            0
-        );
+        let protected = reap_commands(&index, &[unresolved, refused]).unwrap();
+        assert_eq!(protected.commands_dropped, 0);
+        assert_eq!(protected.checkpoint_protected, 2);
         assert_eq!(reap_commands(&index, &[older]).unwrap().commands_dropped, 1);
         assert_eq!(
             reap_commands(&index, &[unresolved])

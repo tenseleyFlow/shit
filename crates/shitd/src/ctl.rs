@@ -399,6 +399,10 @@ fn handle_forget(id: String, index: Arc<Index>) -> CtlResponse {
     // command was pinned, this is a no-op; `shit forget --force`
     // (when we add it) will unpin first.
     match shit_store::reap_commands(&index, std::slice::from_ref(&cmd_id)) {
+        Ok(summary) if summary.checkpoint_protected > 0 => CtlResponse::Error(
+            "forget: folder checkpoint is still open or needed to refuse undo of older history"
+                .into(),
+        ),
         Ok(_) => CtlResponse::PinAck,
         Err(e) => CtlResponse::Error(format!("forget: {e}")),
     }
