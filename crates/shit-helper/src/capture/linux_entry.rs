@@ -160,7 +160,13 @@ impl WatchEvidence {
                 let Record::Rename { id, from, to } = record else {
                     return None;
                 };
-                self.removed_birth(*stamp, *id, from, to, instance, &mut serial)
+                if let Some(facts) =
+                    self.removed_birth(*stamp, *id, from, to, instance, &mut serial)
+                {
+                    Some(Vec::from(facts))
+                } else {
+                    self.replacement_in_new_directory(*stamp, *id, from, to, instance, &mut serial)
+                }
             })
             .flatten()
             .collect()
@@ -390,6 +396,273 @@ impl WatchEvidence {
                 None,
             ),
         ])
+    }
+
+    fn replacement_in_new_directory(
+        &self,
+        renamed: Stamp,
+        incoming: Id,
+        from: &Slot,
+        to: &Slot,
+        instance: u64,
+        serial: &mut u64,
+    ) -> Option<Vec<Fact<String>>> {
+        let ready = self.ready_ns?;
+        if from.parent != to.parent
+            || from == to
+            || self.baseline_ids.contains(&incoming)
+            || self.baseline_ids.contains(&from.parent)
+        {
+            return None;
+        }
+        let dir = from.parent;
+        let mut mkdir = None;
+        let mut create_src = None;
+        let mut create_dst = None;
+        let mut opens = Vec::new();
+        for &(stamp, ref record) in &self.records {
+            match record {
+                Record::Intent {
+                    slot,
+                    kind: Operation::Mkdir,
+                    ..
+                } => {
+                    if let Some(path) = slot.path(&self.parents)
+                        && let Ok(meta) = symlink_metadata(&path)
+                        && meta.is_dir()
+                        && stat_id(&meta) == dir
+                        && mkdir.replace((stamp, slot, path, meta.nlink())).is_some()
+                    {
+                        return None;
+                    }
+                }
+                Record::Intent {
+                    kind: Operation::Link,
+                    ..
+                } => return None,
+                Record::Intent { slot, kind, mode } if slot.parent == dir => {
+                    if *kind != Operation::Create || mode & libc::S_IFMT != libc::S_IFREG {
+                        return None;
+                    }
+                    let create = if slot == from {
+                        &mut create_src
+                    } else if slot == to {
+                        &mut create_dst
+                    } else {
+                        return None;
+                    };
+                    if create.replace(stamp).is_some() {
+                        return None;
+                    }
+                }
+                Record::Open {
+                    id,
+                    parent,
+                    links,
+                    mode,
+                    flags,
+                } if *parent == Some(dir) => {
+                    if *links != 1 || mode & FMODE_CREATED == 0 || opens.len() == 2 {
+                        return None;
+                    }
+                    opens.push((stamp, *id, *flags));
+                }
+                Record::Rename {
+                    id,
+                    from: src,
+                    to: dst,
+                } if *id == dir || *id == incoming || src.parent == dir || dst.parent == dir => {
+                    if (stamp, *id, src, dst) != (renamed, incoming, from, to) {
+                        return None;
+                    }
+                }
+                Record::Unlink { id, slot, .. }
+                    if *id == dir || *id == incoming || slot.parent == dir =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let (mkdir, dir_slot, dir_path, dir_links) = mkdir?;
+        let source_create = create_src?;
+        let dest_create = create_dst?;
+        opens.sort_by_key(|entry| entry.0);
+        let [(old_open, old, old_flags), (new_open, new, new_flags)] = opens.as_slice() else {
+            return None;
+        };
+        if *new != incoming
+            || old == new
+            || self.baseline_ids.contains(old)
+            || self.start.contains_key(&dir_path)
+            || !self.stable_parent(&dir_path, dir_slot.parent)
+            || [
+                ready,
+                mkdir.ts,
+                dest_create.ts,
+                old_open.ts,
+                source_create.ts,
+                new_open.ts,
+                renamed.ts,
+            ]
+            .windows(2)
+            .any(|times| times[0] >= times[1])
+            || [mkdir, dest_create, *old_open, source_create, *new_open]
+                .iter()
+                .any(|stamp| stamp.pid != renamed.pid || stamp.tid != renamed.tid)
+        {
+            return None;
+        }
+        for (_, record) in &self.records {
+            match record {
+                Record::Rename { id, from, to }
+                    if *id == *old
+                        || from == dir_slot
+                        || to == dir_slot
+                        || self.touches_parent(from, &dir_path, &dir_path)
+                        || self.touches_parent(to, &dir_path, &dir_path) =>
+                {
+                    return None;
+                }
+                Record::Unlink { slot, id, .. }
+                    if *id == *old
+                        || slot == dir_slot
+                        || self.touches_parent(slot, &dir_path, &dir_path) =>
+                {
+                    return None;
+                }
+                Record::Open { id, parent, .. }
+                    if [*old, *new].contains(id) && *parent != Some(dir) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        let valid_name = |slot: &Slot| {
+            let name = Path::new(&slot.name);
+            matches!(name.components().next(), Some(Component::Normal(component)) if component == slot.name)
+        };
+        if !valid_name(from) || !valid_name(to) {
+            return None;
+        }
+        let src = dir_path.join(&from.name);
+        let dst = dir_path.join(&to.name);
+        let current = symlink_metadata(&dst).ok()?;
+        if !absent(&src)
+            || !current.is_file()
+            || current.nlink() != 1
+            || stat_id(&current) != incoming
+            || !symlink_metadata(&dir_path).is_ok_and(|meta| meta.is_dir() && stat_id(&meta) == dir)
+        {
+            return None;
+        }
+
+        let identity = |id, kind, links| {
+            State::Present(Identity {
+                id: Some(id),
+                kind: Some(kind),
+                links: Some(links),
+            })
+        };
+        let empty = State::Absent;
+        let before = identity(*old, FileKindWire::Regular, 1);
+        let after = identity(incoming, FileKindWire::Regular, 1);
+        let directory = identity(dir, FileKindWire::Directory, dir_links);
+        let endpoint = |path: &Path, parent, before, after| Endpoint {
+            path: wire_path::encode(path),
+            parent: Some(parent),
+            before,
+            after,
+        };
+        let dir_ep = endpoint(&dir_path, dir_slot.parent, empty, directory);
+        let birth_dst = endpoint(&dst, dir, empty, before);
+        let birth_src = endpoint(&src, dir, empty, after);
+        let mut observe = |start: Stamp, end: Stamp, op, flags, from, to| {
+            *serial += 1;
+            Box::new(Observation {
+                tier: Tier::Lsm,
+                instance,
+                stream: 0,
+                serial: *serial,
+                pid: Some(start.pid),
+                tid: Some(u64::from(start.tid)),
+                call_id: None,
+                clock: Clock::KernelMonotonic,
+                begin_ns: Some(start.ts),
+                end_ns: Some(end.ts),
+                native_id: None,
+                op,
+                phase: Phase::Success,
+                errno: None,
+                flags,
+                from,
+                to,
+                fields: 0,
+            })
+        };
+        let mut facts = vec![
+            Fact::Birth {
+                obs: observe(
+                    mkdir,
+                    mkdir,
+                    Operation::Mkdir,
+                    0,
+                    None,
+                    Some(dir_ep.clone()),
+                ),
+            },
+            Fact::Birth {
+                obs: observe(
+                    dest_create,
+                    *old_open,
+                    Operation::Create,
+                    u64::from(*old_flags),
+                    None,
+                    Some(birth_dst.clone()),
+                ),
+            },
+            Fact::Birth {
+                obs: observe(
+                    source_create,
+                    *new_open,
+                    Operation::Create,
+                    u64::from(*new_flags),
+                    None,
+                    Some(birth_src.clone()),
+                ),
+            },
+            Fact::Transfer {
+                obs: observe(
+                    renamed,
+                    renamed,
+                    Operation::Rename,
+                    0,
+                    Some(endpoint(&src, dir, after, empty)),
+                    Some(endpoint(&dst, dir, before, after)),
+                ),
+            },
+        ];
+        for (ep, end) in [(dir_ep, directory), (birth_dst, after), (birth_src, empty)] {
+            facts.push(Fact::Boundary {
+                path: ep.path.clone(),
+                parent: ep.parent,
+                phase: BoundaryPhase::Start,
+                state: empty,
+                complete: true,
+                hash: None,
+            });
+            facts.push(Fact::Boundary {
+                path: ep.path,
+                parent: ep.parent,
+                phase: BoundaryPhase::End,
+                state: end,
+                complete: true,
+                hash: None,
+            });
+        }
+        Some(facts)
     }
 
     fn touches_parent(&self, slot: &Slot, src: &Path, dst: &Path) -> bool {

@@ -2832,12 +2832,13 @@ fn linux_watch_tree(
         if let Some(rt) = &state.runtime
             && let Ok(mut g) = rt.lock()
         {
+            let decode_losses = ebpf::ringbuf_reader::decode_loss_count();
             g.on_watch_tree(command);
             g.mark_kernel_losses(command, "the eBPF ring buffers", loss_start);
             if let Ok(cwd) = &cwd {
                 g.pre_open_tree(command, &cwd.path);
                 g.check_mounts(command, root_pid as i32);
-                g.mark_lsm_entry_ready(command);
+                g.mark_lsm_entry_ready(command, decode_losses);
             }
         }
         match &cwd {

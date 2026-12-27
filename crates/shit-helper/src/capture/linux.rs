@@ -95,6 +95,7 @@ pub const MAX_PRE_IMAGE_BYTES: usize = STREAM_COPY_CAP as usize;
 #[derive(Debug, Default)]
 struct WatchState {
     entry_evidence: entry::WatchEvidence,
+    entry_decode_losses: Option<u64>,
     /// `(dev, inode) → DedupeEntry`. First-write-wins per inode.
     dedupe: BTreeMap<(u64, u64), DedupeEntry>,
     /// Pre-opened fds for files in the watched cwd. Populated by
@@ -413,8 +414,9 @@ impl LinuxCaptureRuntime {
         }
     }
 
-    pub fn mark_lsm_entry_ready(&mut self, command: CommandId) {
+    pub fn mark_lsm_entry_ready(&mut self, command: CommandId, decode_losses: u64) {
         if let Some(watch) = self.watches.get_mut(&command) {
+            watch.entry_decode_losses = Some(decode_losses);
             watch.entry_evidence.ready(&watch.pre_snapshots);
         }
     }
@@ -486,6 +488,7 @@ impl LinuxCaptureRuntime {
                 ws.acct.disable_dentry_rule();
             }
             let may_prove_birth = drained
+                && ws.entry_decode_losses == Some(crate::ebpf::ringbuf_reader::decode_loss_count())
                 && mounts_stable
                 && ws.acct.dentry_rule_enabled()
                 && ws.acct.listing_complete()

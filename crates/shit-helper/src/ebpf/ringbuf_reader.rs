@@ -61,6 +61,12 @@ use crate::capture::linux::{
 use shit_proto::entry_evidence::Id;
 use shit_proto::entry_evidence::Operation;
 
+static DECODE_LOSSES: AtomicU64 = AtomicU64::new(0);
+
+pub fn decode_loss_count() -> u64 {
+    DECODE_LOSSES.load(Ordering::Relaxed)
+}
+
 /// Header common to every event, mirroring `struct shit_event_hdr`
 /// in `bpf/src/common.h`. The `kind` byte indicates the tail layout.
 #[repr(C)]
@@ -1416,6 +1422,7 @@ impl LsmReader {
                 if let Some(ev) = decode_unlink(bytes) {
                     sink.on_unlink(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1446,6 +1453,7 @@ impl LsmReader {
                 if let Some(ev) = decode_rmdir(bytes) {
                     sink.on_rmdir(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1476,6 +1484,7 @@ impl LsmReader {
                 if let Some(ev) = decode_release(bytes) {
                     sink.on_release(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1504,6 +1513,7 @@ impl LsmReader {
                 if let Some(ev) = decode_setattr(bytes) {
                     sink.on_setattr(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1532,6 +1542,7 @@ impl LsmReader {
                 if let Some(ev) = decode_mkdir(bytes) {
                     sink.on_mkdir(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1561,6 +1572,7 @@ impl LsmReader {
                 if let Some(ev) = decode_create(bytes) {
                     sink.on_create(&ev, operation);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1594,6 +1606,7 @@ impl LsmReader {
                 if let Some(ev) = decode_mknod(bytes) {
                     sink.on_create(&ev, Operation::Mknod);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1622,6 +1635,7 @@ impl LsmReader {
                 if let Some(ev) = decode_open(bytes) {
                     sink.on_open(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1650,6 +1664,7 @@ impl LsmReader {
                 if let Some(ev) = decode_rename(bytes) {
                     sink.on_rename(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
