@@ -154,6 +154,9 @@ pub enum FilePreImageSource {
     /// from the snapshot, which the daemon keeps until the command is
     /// pruned.
     ZfsSnapshot,
+    /// A removed ZFS snapshot name for an inode with several hard links.
+    /// Undo may relink it to a surviving alias.
+    ZfsSnapshotLinkedUnlink,
 }
 
 /// L5: the `CaptureRefused` class for a refusal about a whole command
@@ -199,6 +202,7 @@ impl FilePreImageSource {
             FilePreImageSource::BaselineCachePromote
                 | FilePreImageSource::EsAuthPreMutation
                 | FilePreImageSource::ZfsSnapshot
+                | FilePreImageSource::ZfsSnapshotLinkedUnlink
         )
     }
 }

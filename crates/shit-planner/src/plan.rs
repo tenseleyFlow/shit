@@ -140,6 +140,37 @@ pub fn plan(
     //      already-gone file). No user-meaningful change to undo.
     //      Skip all three inverses entirely.
     let mut class = classify_replace_paths(&live, probe);
+    // Relinking a surviving alias preserves identity. Recreating a
+    // regular file or restoring bytes over a replacement would fork it.
+    if let Some(path) = live.iter().find_map(|ev| match &ev.kind {
+        CaptureEventKind::FilePreImage {
+            path,
+            source: FilePreImageSource::ZfsSnapshotLinkedUnlink,
+            ..
+        } if !class.hardlink_dead_to_source.contains_key(path)
+            && !class.hardlink_live_paths.contains(path) =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }) {
+        return UndoPlan {
+            command,
+            nodes: vec![PlanNode {
+                op: InverseOp::Refuse {
+                    class: "zfs-hard-links".to_string(),
+                    reason: format!(
+                        "cannot restore {} without a surviving hard-link alias",
+                        path.display()
+                    ),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            }],
+            warnings,
+        };
+    }
     // FreeBSD observes an in-watch chflags twice: the shim's pre-state
     // snapshot and kqueue's before/after MetadataChange. Pair each helper
     // event with at most one earlier shim event and drop the shim copy so

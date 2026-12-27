@@ -141,6 +141,7 @@ pub struct SnapshotPreImage {
     pub dev: u64,
     pub inode: u64,
     pub path: PathBuf,
+    pub is_delete: bool,
     pub post_content_hash: Option<[u8; 32]>,
     pub xattrs: std::collections::BTreeMap<String, Vec<u8>>,
 }
@@ -168,6 +169,21 @@ fn journal_from(
     use std::os::unix::fs::MetadataExt;
     let f = open_in_snapshot(taken, &ev.path, Some(ev.inode)).map_err(|e| e.to_string())?;
     let meta = f.meta.clone();
+    let linked = meta.nlink() > 1;
+    if linked && !ev.is_delete {
+        crate::helper_link::journal_refusal(
+            index,
+            ev.command,
+            Some(ev.path.clone()),
+            shit_planner::events::ZFS_CAPTURE_UNPROVEN,
+            format!(
+                "cannot restore ZFS content for {} while preserving its hard links",
+                ev.path.display()
+            ),
+        )
+        .map_err(|e| format!("journal hard-link refusal: {e}"))?;
+        return Ok(meta.mode());
+    }
     let ts = crate::server::next_ts();
     let blob = if meta.len() <= COPY_INTO_STORE_MAX {
         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -212,7 +228,11 @@ fn journal_from(
                 flags: file_flags(&meta),
             },
             post_content_hash: ev.post_content_hash.map(BlobHash),
-            source: FilePreImageSource::ZfsSnapshot,
+            source: if linked {
+                FilePreImageSource::ZfsSnapshotLinkedUnlink
+            } else {
+                FilePreImageSource::ZfsSnapshot
+            },
         },
     };
     index
@@ -378,6 +398,7 @@ mod tests {
             dev: 7,
             inode: ino,
             path: dir.path().join("w/f"),
+            is_delete: false,
             post_content_hash: Some([9; 32]),
             xattrs: Default::default(),
         };
@@ -413,6 +434,7 @@ mod tests {
             dev: 7,
             inode: ino,
             path: dir.path().join("w/big"),
+            is_delete: false,
             post_content_hash: None,
             xattrs: Default::default(),
         };
@@ -468,5 +490,33 @@ mod tests {
         let sb = SnapshotBlobs::default();
         sb.note_events(&index.events_for_command(command));
         assert!(sb.by_hash.lock().unwrap().contains_key(&hash));
+    }
+
+    #[test]
+    fn snapshot_write_to_a_hard_link_journals_a_refusal_without_a_pre_image() {
+        use shit_planner::PlannerStore;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let (index, blobs, taken, command) = setup(dir.path());
+        let snap_root = dir.path().join("w/.zfs/snapshot/s");
+        let file = std::fs::File::create(snap_root.join("f")).unwrap();
+        file.set_len(COPY_INTO_STORE_MAX + 1).unwrap();
+        std::fs::hard_link(snap_root.join("f"), snap_root.join("alias")).unwrap();
+        let event = SnapshotPreImage {
+            command,
+            dev: 7,
+            inode: file.metadata().unwrap().ino(),
+            path: dir.path().join("w/f"),
+            is_delete: false,
+            post_content_hash: Some([1; 32]),
+            xattrs: Default::default(),
+        };
+        journal_from(&taken, &event, &index, &blobs).unwrap();
+        assert!(matches!(
+            index.events_for_command(command).as_slice(),
+            [CaptureEvent { kind: CaptureEventKind::CaptureRefused { detail, .. }, .. }]
+                if detail.contains("preserving its hard links")
+        ));
+        assert_eq!(index.blob_count().unwrap(), 0);
     }
 }

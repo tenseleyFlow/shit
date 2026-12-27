@@ -884,6 +884,7 @@ fn dispatch_response(
                 dev,
                 inode,
                 path: path_buf.clone(),
+                is_delete,
                 post_content_hash,
                 xattrs,
             };
