@@ -238,9 +238,10 @@ fn diff<'a>(before: &'a Tree, after: &'a Tree) -> Vec<Difference<'a>> {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 enum Outcome {
     Exact,
+    DirMtime,
     Refused,
     Wrong,
 }
@@ -265,6 +266,12 @@ fn classify<'a>(
     let post_to_after = diff(post, after);
     let outcome = match status {
         0 if before_to_after.is_empty() => Outcome::Exact,
+        0 if before_to_after.iter().all(|entry| {
+            entry.fields == ["mtime"] && before[entry.path].kind == Kind::Directory
+        }) =>
+        {
+            Outcome::DirMtime
+        }
         0 => Outcome::Wrong,
         _ if post_to_after.is_empty() && !undo_log.trim().is_empty() => Outcome::Refused,
         _ => Outcome::Wrong,
@@ -400,6 +407,39 @@ mod tests {
                 outcome
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_only_successful_directory_mtime_differences() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("nested"))?;
+        fs::write(temp.path().join("file"), b"baseline")?;
+        let before = snapshot(temp.path())?;
+        let mut after = snapshot(temp.path())?;
+        for directory in [b".".as_slice(), b"nested"] {
+            after.get_mut(&hex(directory)).unwrap().mtime.1 ^= 1;
+        }
+        let report = classify(&before, &before, &after, 0, "");
+        assert_eq!(report.outcome, Outcome::DirMtime);
+        assert_eq!(serde_json::to_value(report.outcome)?, "dir-mtime");
+        assert_eq!(report.before_to_after.len(), 2);
+        assert_eq!(
+            classify(&before, &before, &after, 1, "capture incomplete").outcome,
+            Outcome::Wrong
+        );
+
+        after.get_mut(&hex(b"file")).unwrap().mtime.1 ^= 1;
+        assert_eq!(
+            classify(&before, &before, &after, 0, "").outcome,
+            Outcome::Wrong
+        );
+        after.get_mut(&hex(b"file")).unwrap().mtime.1 ^= 1;
+        after.get_mut(&hex(b"nested")).unwrap().mode ^= 0o100;
+        assert_eq!(
+            classify(&before, &before, &after, 0, "").outcome,
+            Outcome::Wrong
+        );
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ PROFILES = (
     "child-write", "removed-cwd", "mixed", "large-tree",
 )
 MODES = tuple(itertools.product(("dynamic", "static"), ("off", "on")))
-OUTCOMES = ("exact", "refused", "wrong")
+OUTCOMES = ("exact", "dir-mtime", "refused", "wrong")
 
 
 def fixtures(profile):
@@ -82,8 +82,8 @@ def main():
             print(line, flush=True)
             print(line, file=table, flush=True)
 
-        emit("| Operation | Link mode | Strict | Exact | Refused | Wrong |")
-        emit("| --- | --- | --- | ---: | ---: | ---: |")
+        emit("| Operation | Link mode | Strict | Exact | Dir-mtime | Refused | Wrong |")
+        emit("| --- | --- | --- | ---: | ---: | ---: | ---: |")
         for profile in PROFILES:
             if profile not in selected:
                 continue
