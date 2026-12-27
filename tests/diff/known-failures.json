@@ -108,10 +108,6 @@
     "ebpf-lsm/rename-over/hook/off/41": ["6f0b468fa1777500a523ee7ee489fa304a6709f7d35215aa5355d86f5399d0bf"],
     "ebpf-lsm/rename-over/hook/on/19": ["6f0b468fa1777500a523ee7ee489fa304a6709f7d35215aa5355d86f5399d0bf"],
     "ebpf-lsm/rename-over/hook/on/41": ["6f0b468fa1777500a523ee7ee489fa304a6709f7d35215aa5355d86f5399d0bf"],
-    "ebpf-lsm/rename-over/preload/off/19": ["a673fcfd752108e2b110708901af645fd959e0d64c749a1ff801bdadcb85f569"],
-    "ebpf-lsm/rename-over/preload/off/41": ["a673fcfd752108e2b110708901af645fd959e0d64c749a1ff801bdadcb85f569"],
-    "ebpf-lsm/rename-over/preload/on/19": ["a673fcfd752108e2b110708901af645fd959e0d64c749a1ff801bdadcb85f569"],
-    "ebpf-lsm/rename-over/preload/on/41": ["a673fcfd752108e2b110708901af645fd959e0d64c749a1ff801bdadcb85f569"],
     "ebpf-lsm/rename-over/static/off/19": ["6f0b468fa1777500a523ee7ee489fa304a6709f7d35215aa5355d86f5399d0bf"],
     "ebpf-lsm/rename-over/static/off/41": ["6f0b468fa1777500a523ee7ee489fa304a6709f7d35215aa5355d86f5399d0bf"],
     "ebpf-lsm/rename-over/static/on/19": ["6f0b468fa1777500a523ee7ee489fa304a6709f7d35215aa5355d86f5399d0bf"],
@@ -196,12 +192,8 @@
     "fanotify-perm/mkfifo/static/on/41": ["70f25e162ad473742f2e72379f40428a927d234d088f340b6374fe768e66c03a"],
     "fanotify-perm/removed-cwd/hook/off/19": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
     "fanotify-perm/removed-cwd/hook/off/41": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
-    "fanotify-perm/removed-cwd/hook/on/19": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
-    "fanotify-perm/removed-cwd/hook/on/41": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
     "fanotify-perm/removed-cwd/static/off/19": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
     "fanotify-perm/removed-cwd/static/off/41": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
-    "fanotify-perm/removed-cwd/static/on/19": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
-    "fanotify-perm/removed-cwd/static/on/41": ["156a7c229b457323457e34964f6ecb2f1ec676bcc4be96128ca0aead4aacbd02"],
     "fanotify-perm/rename/hook/off/19": ["eb09446ca7dc254b5f57e9c8ba8597a81f3863b7e7c4ebf0efbc43653349a319"],
     "fanotify-perm/rename/hook/off/41": ["eb09446ca7dc254b5f57e9c8ba8597a81f3863b7e7c4ebf0efbc43653349a319"],
     "fanotify-perm/rename/hook/on/19": ["eb09446ca7dc254b5f57e9c8ba8597a81f3863b7e7c4ebf0efbc43653349a319"],
@@ -287,46 +279,26 @@
   },
   "296": {
     "ebpf-lsm/large-tree/hook/off/233": ["b739514bf307ad909fe708b411fd6fae3d753d188b01c55b8e9838a173cc1cf0"],
-    "ebpf-lsm/large-tree/hook/on/233": ["b739514bf307ad909fe708b411fd6fae3d753d188b01c55b8e9838a173cc1cf0"],
     "ebpf-lsm/large-tree/static/off/233": ["b739514bf307ad909fe708b411fd6fae3d753d188b01c55b8e9838a173cc1cf0"],
-    "ebpf-lsm/large-tree/static/on/233": ["b739514bf307ad909fe708b411fd6fae3d753d188b01c55b8e9838a173cc1cf0"],
     "fanotify-perm/large-tree/hook/off/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"],
-    "fanotify-perm/large-tree/hook/on/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"],
-    "fanotify-perm/large-tree/preload/off/233": ["58896c1a8c1715d2f0f302063addfc39de048055b8698863c03a68af5467d385"],
-    "fanotify-perm/large-tree/preload/on/233": ["58896c1a8c1715d2f0f302063addfc39de048055b8698863c03a68af5467d385"],
-    "fanotify-perm/large-tree/static/off/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"],
-    "fanotify-perm/large-tree/static/on/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"]
+    "fanotify-perm/large-tree/static/off/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"]
   },
   "297": {
-    "ebpf-lsm/mixed/hook/off/19": ["95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
+    "ebpf-lsm/mixed/hook/off/19": {"note": "Hasu Linux 7.2.4 recorded 95ee6d5f7af7 and 2aa482135aa5 on trunk 985a9a3a (mixed-release-repeat/trunk-01 and trunk-05) and R11a 800cb04c (mixed-repeat/head-01 and head-11).", "outcome": "wrong"},
     "ebpf-lsm/mixed/hook/on/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
     "ebpf-lsm/mixed/static/off/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
     "fanotify-perm/mixed/hook/off/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],
     "fanotify-perm/mixed/hook/off/41": ["7957d612d67ef5a1f04022277a46932d652ae3c4bf73661ddbe554e478521eb9"],
-    "fanotify-perm/mixed/hook/on/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],
-    "fanotify-perm/mixed/hook/on/41": ["7957d612d67ef5a1f04022277a46932d652ae3c4bf73661ddbe554e478521eb9"],
-    "fanotify-perm/mixed/preload/off/19": ["5405847d6ae58b3a83e52f34eb709808bb9f387a28bd821b8c3b538db56e0b31"],
-    "fanotify-perm/mixed/preload/off/41": ["2b41374747c145ff0c15b00e8fc5d3bca0472bb6d66021c619ff7e125872c67a"],
-    "fanotify-perm/mixed/preload/on/19": ["5405847d6ae58b3a83e52f34eb709808bb9f387a28bd821b8c3b538db56e0b31"],
-    "fanotify-perm/mixed/preload/on/41": ["2b41374747c145ff0c15b00e8fc5d3bca0472bb6d66021c619ff7e125872c67a"],
     "fanotify-perm/mixed/static/off/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],
-    "fanotify-perm/mixed/static/off/41": ["7957d612d67ef5a1f04022277a46932d652ae3c4bf73661ddbe554e478521eb9"],
-    "fanotify-perm/mixed/static/on/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],
-    "fanotify-perm/mixed/static/on/41": ["7957d612d67ef5a1f04022277a46932d652ae3c4bf73661ddbe554e478521eb9"]
+    "fanotify-perm/mixed/static/off/41": ["7957d612d67ef5a1f04022277a46932d652ae3c4bf73661ddbe554e478521eb9"]
   },
   "299": {
     "ebpf-lsm/mixed/hook/off/41": {"note": "Linux 6.8 recorded different wrong results (CI 7715e13 c218413b778f, CI 5f574aa 27737d0cb291).", "outcome": "wrong"},
     "ebpf-lsm/mixed/hook/on/41": {"note": "Linux 6.8 recorded different wrong results (CI 7715e13 ee2dc1cd943b, CI 5f574aa 87d6a79870c9).", "outcome": "wrong"},
-    "ebpf-lsm/mixed/preload/off/19": {"note": "hasu Linux 7.2.4 recorded different wrong results (review-latest 6871a466e781, hasu role run 81bceb5f1c26).", "outcome": "wrong"},
     "ebpf-lsm/mixed/preload/off/41": {"note": "Linux 6.8 recorded different wrong results (CI 7715e13 7079f47ec279, CI 5f574aa fd12d618bc28).", "outcome": "wrong"},
-    "ebpf-lsm/mixed/preload/on/19": {"note": "hasu Linux 7.2.4 recorded different wrong results (mixed-preload-on-19-run1 1688b60063b8, mixed-preload-on-19-run2 6871a466e781, mixed-preload-on-19-run3 81bceb5f1c26).", "outcome": "wrong"},
     "ebpf-lsm/mixed/preload/on/41": {"note": "hasu Linux 7.2.4 recorded different wrong results (review-latest fd12d618bc28, hasu role run ee2dc1cd943b).", "outcome": "wrong"},
     "ebpf-lsm/mixed/static/off/41": {"note": "Linux 6.8 recorded different wrong results (CI 7715e13 a7f765232fef, CI 5f574aa c11b7000f48b).", "outcome": "wrong"},
     "ebpf-lsm/mixed/static/on/19": {"note": "hasu Linux 7.2.4 recorded different wrong results (review-latest 95ee6d5f7af7, hasu role run 2aa482135aa5).", "outcome": "wrong"},
     "ebpf-lsm/mixed/static/on/41": {"note": "Linux 6.8 recorded different wrong results (CI 7715e13 5fa9762f1a2e, CI 5f574aa 184de65b7484).", "outcome": "wrong"}
-  },
-  "311": {
-    "ebpf-lsm/large-tree/preload/off/233": {"note": "Linux 6.8 CI at 7715e13 gave 623b73eefc25 and at 5f574aa gave d3d98a36fbdd (#311). Hasu Linux 7.2.4 gave d8093751e14c (#296).", "outcome": "wrong"},
-    "ebpf-lsm/large-tree/preload/on/233": {"note": "Linux 6.8 CI at 7715e13 gave 623b73eefc25 and at 5f574aa gave d3d98a36fbdd (#311). Hasu Linux 7.2.4 gave d8093751e14c (#296).", "outcome": "wrong"}
   }
 }

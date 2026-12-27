@@ -10,6 +10,7 @@
 //! See `.docs/sprints/S03-undo-planner-spec.md` for the design and
 //! `.docs/audits/planner-spec.md` for the longer rationale.
 
+mod birth;
 pub mod cohort;
 pub mod coverage_catalog;
 pub mod db;
@@ -32,6 +33,7 @@ mod plan_scenarios;
 pub mod probe;
 pub mod probe_live;
 pub mod proc;
+mod projected;
 pub mod refuse;
 mod rename_calls;
 pub mod services;

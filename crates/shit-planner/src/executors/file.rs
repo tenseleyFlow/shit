@@ -23,15 +23,18 @@
 //! Stage 1 returns `Failed { err: "needs helper-IPC privileged-op
 //! routing (DR-15)" }` for those — no silent failure.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::executor::{
     BlobReader, ConflictPolicy, ExecutionOutcome, InverseOpExecutor, NoOpPrivilegedOpRouter,
     PrivilegedOpOutcome, PrivilegedOpRouter,
 };
-use crate::inode::BlobHash;
+use crate::inode::{BlobHash, InodeRef};
 use crate::inverse::{InverseOp, InverseTier};
 
 /// File-tier executor. Cheap to construct; holds a reference to the
@@ -39,6 +42,94 @@ use crate::inverse::{InverseOp, InverseTier};
 pub struct FileExecutor<'a, R: BlobReader, P: PrivilegedOpRouter = NoOpPrivilegedOpRouter> {
     blob_reader: &'a R,
     privileged_router: P,
+}
+
+/// The private parents created by this undo request. Open descriptors keep
+/// their inode numbers from being reused while cleanup is still possible.
+#[derive(Default)]
+pub struct StagingDirectories {
+    created: Mutex<BTreeMap<PathBuf, fs::File>>,
+}
+
+impl StagingDirectories {
+    fn make_private(&self, dirs: &[PathBuf]) -> Result<(), String> {
+        let mut created = self.created.lock().unwrap();
+        for dir in dirs {
+            match fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("mkdir {dir:?}: {err}")),
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|err| format!("chmod {dir:?} -> 700: {err}"))?;
+            let fd = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)
+                .map_err(|err| format!("open staging directory {dir:?}: {err}"))?;
+            created.insert(dir.clone(), fd);
+        }
+        Ok(())
+    }
+
+    fn moved(&self, from: &Path, to: &Path) {
+        let mut created = self.created.lock().unwrap();
+        let moved: Vec<_> = created
+            .keys()
+            .filter(|path| path.starts_with(from))
+            .cloned()
+            .collect();
+        for old in moved {
+            let suffix = old.strip_prefix(from).unwrap();
+            let new = if suffix.as_os_str().is_empty() {
+                to.to_owned()
+            } else {
+                to.join(suffix)
+            };
+            let fd = created.remove(&old).unwrap();
+            created.insert(new, fd);
+        }
+    }
+
+    fn keep(&self, path: &Path) {
+        self.created.lock().unwrap().remove(path);
+    }
+
+    fn prune_below(&self, dir: Option<&Path>) -> Result<(), String> {
+        let mut created = self.created.lock().unwrap();
+        let mut children: Vec<_> = created
+            .keys()
+            .filter(|path| dir.is_none_or(|dir| path.as_path() != dir && path.starts_with(dir)))
+            .cloned()
+            .collect();
+        children.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for path in children {
+            let held = created[&path].metadata().map_err(|err| err.to_string())?;
+            let at_path = match fs::symlink_metadata(&path) {
+                Ok(stat) => Some(stat),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(format!("inspect staging directory {path:?}: {err}")),
+            };
+            if at_path.is_some_and(|stat| {
+                stat.is_dir() && stat.dev() == held.dev() && stat.ino() == held.ino()
+            }) {
+                match fs::remove_dir(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => continue,
+                    Err(err) => return Err(format!("remove staging directory {path:?}: {err}")),
+                }
+            }
+            created.remove(&path);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) {
+        if let Err(err) = self.prune_below(None) {
+            tracing::warn!(%err, "staging directory cleanup failed");
+        }
+    }
 }
 
 impl<'a, R: BlobReader> FileExecutor<'a, R, NoOpPrivilegedOpRouter> {
@@ -69,11 +160,38 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         op.tier() == InverseTier::Files
     }
 
-    fn execute(&self, op: &InverseOp, dry_run: bool, _policy: ConflictPolicy) -> ExecutionOutcome {
+    fn verify_sources(&self, op: &InverseOp) -> Result<(), String> {
+        if let InverseOp::RestoreContent { path, blob, .. } = op {
+            self.blob_reader
+                .verify(blob)
+                .map_err(|e| format!("{}: cannot open restore blob {blob}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn restore_blobs(&self) -> Option<&dyn BlobReader> {
+        Some(self.blob_reader)
+    }
+
+    fn execute(&self, op: &InverseOp, dry_run: bool, policy: ConflictPolicy) -> ExecutionOutcome {
+        self.execute_in_request(op, dry_run, policy, &StagingDirectories::default())
+            .0
+    }
+
+    fn execute_in_request(
+        &self,
+        op: &InverseOp,
+        dry_run: bool,
+        _policy: ConflictPolicy,
+        staging: &StagingDirectories,
+    ) -> (ExecutionOutcome, Option<InodeRef>) {
         if !self.supports(op) {
-            return ExecutionOutcome::Failed {
-                err: format!("FileExecutor cannot execute op of tier {:?}", op.tier()),
-            };
+            return (
+                ExecutionOutcome::Failed {
+                    err: format!("FileExecutor cannot execute op of tier {:?}", op.tier()),
+                },
+                None,
+            );
         }
         // #214: a parent directory that is missing and whose mode no
         // journaled op restores is made 0700, which cannot widen access,
@@ -96,7 +214,7 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         if dry_run {
             // A dry run applies nothing, so an earlier step that would
             // recreate the parent has not run; say both.
-            return match missing.first() {
+            let outcome = match missing.first() {
                 Some(top) => ExecutionOutcome::WouldApplyWithNote {
                     note: format!(
                         "{} is missing now; unless an earlier step recreates it, \
@@ -106,12 +224,48 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
                 },
                 None => ExecutionOutcome::WouldApply,
             };
+            return (outcome, None);
         }
-        if let Err(err) = make_private_dirs(&missing) {
-            return ExecutionOutcome::Failed { err };
+        if let Err(err) = staging.make_private(&missing) {
+            return (ExecutionOutcome::Failed { err }, None);
         }
-        let outcome = self.dispatch(op);
-        match (note, outcome) {
+        if let InverseOp::Unlink { path } | InverseOp::RemoveBornDir { path } = op
+            && let Err(err) = staging.prune_below(Some(path))
+        {
+            return (ExecutionOutcome::Failed { err }, None);
+        }
+        let (outcome, mut inode) = if let InverseOp::RestoreContent { path, blob, .. } = op {
+            match self.restore_content_inner(path, blob) {
+                Ok(inode) => (ExecutionOutcome::Applied, Some(inode)),
+                Err(err) => (ExecutionOutcome::Failed { err }, None),
+            }
+        } else {
+            (self.dispatch(op, staging), None)
+        };
+        if matches!(
+            outcome,
+            ExecutionOutcome::Applied | ExecutionOutcome::AppliedWithNote { .. }
+        ) {
+            match op {
+                InverseOp::RecreatePath {
+                    path,
+                    kind: crate::FileKind::Directory,
+                    ..
+                } => {
+                    inode = fs::symlink_metadata(path)
+                        .ok()
+                        .filter(fs::Metadata::is_dir)
+                        .map(|metadata| InodeRef::new(metadata.dev(), metadata.ino()));
+                    staging.keep(path);
+                }
+                InverseOp::EnsureDir { path, .. } | InverseOp::RecreatePath { path, .. } => {
+                    staging.keep(path)
+                }
+                InverseOp::Rename { from, to } => staging.moved(from, to),
+                _ => {}
+            }
+        }
+        let outcome = match (note, outcome) {
             (Some(note), ExecutionOutcome::Applied) => ExecutionOutcome::AppliedWithNote { note },
             (Some(note), ExecutionOutcome::AppliedWithNote { note: more }) => {
                 ExecutionOutcome::AppliedWithNote {
@@ -119,22 +273,24 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
                 }
             }
             (_, outcome) => outcome,
-        }
+        };
+        (outcome, inode)
     }
 }
 
 impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
-    fn dispatch(&self, op: &InverseOp) -> ExecutionOutcome {
+    fn dispatch(&self, op: &InverseOp, staging: &StagingDirectories) -> ExecutionOutcome {
         match op {
-            InverseOp::RestoreContent { .. } => self.apply_restore_content(op),
             InverseOp::RestoreMetadata { .. } => self.apply_restore_metadata(op),
             InverseOp::RestoreFlags { .. } => self.apply_restore_flags(op),
             InverseOp::Unlink { .. } => self.apply_unlink(op),
             InverseOp::RecreatePath { .. } => self.apply_recreate_path(op),
-            InverseOp::Rename { .. } => self.apply_rename(op),
+            InverseOp::Rename { .. } => self.apply_rename(op, staging),
             InverseOp::CreateSymlink { .. } => self.apply_create_symlink(op),
             InverseOp::CreateHardlink { .. } => self.apply_create_hardlink(op),
-            InverseOp::FileExtend { .. } => self.apply_file_extend(op),
+            InverseOp::FileExtend { .. } | InverseOp::FileExtendWithInode { .. } => {
+                self.apply_file_extend(op)
+            }
             InverseOp::EnsureDir { path, mode } => outcome(ensure_dir(path, *mode)),
             InverseOp::RemoveBornDir { path } => remove_born_dir(path),
             other => ExecutionOutcome::Failed {
@@ -147,25 +303,13 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
 }
 
 impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
-    fn apply_restore_content(&self, op: &InverseOp) -> ExecutionOutcome {
-        let InverseOp::RestoreContent { path, blob, .. } = op else {
-            return ExecutionOutcome::Failed {
-                err: "apply_restore_content: wrong variant".into(),
-            };
-        };
-        match self.restore_content_inner(path, blob) {
-            Ok(()) => ExecutionOutcome::Applied,
-            Err(e) => ExecutionOutcome::Failed { err: e },
-        }
-    }
-
     /// Atomic write: read blob → tmpfile in same dir → fsync → rename.
     ///
     /// Not yet hardlink-aware: when the target has `nlink > 1` the
     /// rename breaks the hardlink relationship. Stage 1 documents that
     /// limitation; the hardlink path lands in stage 2 (gated on
     /// integration with the live state probe — S11.6/11.7).
-    fn restore_content_inner(&self, path: &Path, blob: &BlobHash) -> Result<(), String> {
+    fn restore_content_inner(&self, path: &Path, blob: &BlobHash) -> Result<InodeRef, String> {
         let bytes = self
             .blob_reader
             .read(blob)
@@ -187,17 +331,21 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
         let tmp_path: PathBuf = parent.join(tmp_name);
 
         // Write + fsync the tmpfile.
-        let write_result = (|| -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp_path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("create tmpfile {tmp_path:?}: {e}"))?;
+        let write_result = (|| -> std::io::Result<InodeRef> {
             f.write_all(&bytes)?;
             f.sync_all()?;
-            Ok(())
+            let meta = f.metadata()?;
+            Ok(InodeRef::new(meta.dev(), meta.ino()))
         })();
-        if let Err(e) = write_result {
-            // Best-effort cleanup of partial tmpfile.
+        let inode = write_result.map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("tmpfile write {tmp_path:?}: {e}"));
-        }
+            format!("tmpfile write {tmp_path:?}: {e}")
+        })?;
 
         // Atomic rename. On the same filesystem this overwrites the
         // target atomically. Cross-filesystem rename returns EXDEV and
@@ -206,7 +354,7 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("rename {tmp_path:?} -> {path:?}: {e}"));
         }
-        Ok(())
+        Ok(inode)
     }
 
     fn apply_restore_metadata(&self, op: &InverseOp) -> ExecutionOutcome {
@@ -384,7 +532,7 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
         }
     }
 
-    fn apply_rename(&self, op: &InverseOp) -> ExecutionOutcome {
+    fn apply_rename(&self, op: &InverseOp, staging: &StagingDirectories) -> ExecutionOutcome {
         let InverseOp::Rename { from, to } = op else {
             return ExecutionOutcome::Failed {
                 err: "apply_rename: wrong variant".into(),
@@ -413,15 +561,8 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
             && !parent.as_os_str().is_empty()
             && !parent.exists()
         {
-            use std::os::unix::fs::DirBuilderExt;
-            if let Err(e) = fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-            {
-                return ExecutionOutcome::Failed {
-                    err: format!("mkdir -p {parent:?}: {e}"),
-                };
+            if let Err(err) = staging.make_private(&missing_ancestors(parent)) {
+                return ExecutionOutcome::Failed { err };
             }
             note = Some(format!(
                 "{} did not exist and its mode was not captured; recreated it 0700",
@@ -485,7 +626,11 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
     /// Append-only ops are the common case (logs, command output
     /// captured via `>>`).
     fn apply_file_extend(&self, op: &InverseOp) -> ExecutionOutcome {
-        let InverseOp::FileExtend { path, truncate_to } = op else {
+        let (InverseOp::FileExtend { path, truncate_to }
+        | InverseOp::FileExtendWithInode {
+            path, truncate_to, ..
+        }) = op
+        else {
             return ExecutionOutcome::Failed {
                 err: "apply_file_extend: wrong variant".into(),
             };
@@ -497,6 +642,11 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
         // truncating UP would write zero bytes the user never put
         // there.
         match fs::metadata(path) {
+            Ok(m) if !m.is_file() => {
+                return ExecutionOutcome::Failed {
+                    err: format!("FileExtend: {path:?} is not a regular file"),
+                };
+            }
             Ok(m) if m.len() < *truncate_to => {
                 return ExecutionOutcome::Failed {
                     err: format!(
@@ -700,26 +850,16 @@ fn restore_mtime_only(path: &Path, target: &crate::metadata::FileMetadata) -> Re
 /// For symlinks: removes the symlink itself, not the target — matches
 /// the `unlink(2)` semantic.
 ///
-/// For directories: try empty rmdir first. If ENOTEMPTY, fall back to
-/// `remove_dir_all`. W01.B.fix-rename-coalescing surfaced this: when
-/// the user's command creates a directory AND populates it (e.g.
-/// `git commit` creates `.git/objects/2d/` then writes the new object
-/// file inside), kqueue may capture the dir's TreeOpCreate but miss
-/// the file-inside's TreeOpCreate (race between dir-create and the
-/// watch wiring up via add_path). At undo time the planner emits
-/// `Unlink` for the dir but not for its leftover contents — the dir
-/// is "not empty" in a way the planner couldn't have known about.
-/// Recursive removal is correct here because the dir didn't exist
-/// pre-command, so by construction every file inside was also
-/// created by the command and is part of the undo scope.
+/// A directory's creation says nothing about the origin of its entries.
+/// Require the other inverses to empty it before removing it.
 fn unlink_inner(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("lstat {path:?}: {e}"))?;
     if meta.file_type().is_dir() {
         match fs::remove_dir(path) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => {
-                fs::remove_dir_all(path).map_err(|e2| format!("rmdir-recursive {path:?}: {e2}"))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(format!(
+                "refusing to remove {path:?}: directory still contains entries after its planned removals"
+            )),
             Err(e) => Err(format!("rmdir {path:?}: {e}")),
         }
     } else {
@@ -749,27 +889,15 @@ fn require_parent(parent: &Path) -> Result<(), String> {
 fn missing_ancestors(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = dir
         .ancestors()
-        .take_while(|a| !a.as_os_str().is_empty() && fs::symlink_metadata(a).is_err())
+        .take_while(|a| {
+            !a.as_os_str().is_empty()
+                && fs::symlink_metadata(a)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        })
         .map(Path::to_path_buf)
         .collect();
     out.reverse();
     out
-}
-
-/// #214: make each directory 0700, top down. 0700 is set after mkdir so
-/// no umask can change it.
-fn make_private_dirs(dirs: &[PathBuf]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    for d in dirs {
-        match fs::create_dir(d) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("mkdir {d:?}: {e}")),
-        }
-        fs::set_permissions(d, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {d:?} -> 700: {e}"))?;
-    }
-    Ok(())
 }
 
 /// #215: recreate a directory the command created and removed, with
@@ -799,8 +927,8 @@ fn remove_born_dir(path: &Path) -> ExecutionOutcome {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExecutionOutcome::Applied,
         Ok(m) if !m.is_dir() => {
-            return ExecutionOutcome::AppliedWithNote {
-                note: format!(
+            return ExecutionOutcome::Skipped {
+                reason: format!(
                     "{} was created by the command and is now not a directory; left in place",
                     path.display()
                 ),
@@ -811,14 +939,12 @@ fn remove_born_dir(path: &Path) -> ExecutionOutcome {
     match fs::remove_dir(path) {
         Ok(()) => ExecutionOutcome::Applied,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExecutionOutcome::Applied,
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-            ExecutionOutcome::AppliedWithNote {
-                note: format!(
-                    "{} was created by the command but is not empty after undo; left in place",
-                    path.display()
-                ),
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => ExecutionOutcome::Skipped {
+            reason: format!(
+                "{} was created by the command but is not empty after undo; left in place",
+                path.display()
+            ),
+        },
         Err(e) => ExecutionOutcome::Failed {
             err: format!("rmdir {path:?}: {e}"),
         },
@@ -1114,30 +1240,26 @@ mod tests {
     }
 
     #[test]
-    fn unlink_recursively_removes_nonempty_directory() {
-        // Models the W01.B git-commit-undo case: the command created a
-        // directory AND populated it (e.g. .git/objects/2d/ + an object
-        // file inside), but kqueue only captured the dir's TreeOpCreate.
-        // At undo time the dir is "not empty" — fall back to recursive
-        // removal because by construction the contents were also created
-        // by the command.
+    fn unlink_of_born_directory_preserves_unjournaled_moved_file() {
         let tmpdir = tempfile::tempdir().expect("tempdir");
-        let target = tmpdir.path().join("dir-with-stuff");
+        let original = tmpdir.path().join("original");
+        std::fs::write(&original, b"before the command").unwrap();
+        let target = tmpdir.path().join("born");
         std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("inner-file"), b"x").unwrap();
-        std::fs::create_dir(target.join("inner-dir")).unwrap();
-        std::fs::write(target.join("inner-dir/nested"), b"y").unwrap();
+        let moved = target.join("moved");
+        std::fs::rename(original, &moved).unwrap();
 
         let r = InMemoryBlobReader::new();
         let e = FileExecutor::new(&r);
         let op = InverseOp::Unlink {
             path: target.clone(),
         };
-        assert_eq!(
+        assert!(matches!(
             e.execute(&op, false, ConflictPolicy::default()),
-            ExecutionOutcome::Applied
-        );
-        assert!(!target.exists());
+            ExecutionOutcome::Failed { err }
+                if err.contains("refusing to remove") && err.contains("born")
+        ));
+        assert_eq!(std::fs::read(&moved).unwrap(), b"before the command");
     }
 
     #[test]
@@ -1292,6 +1414,34 @@ mod tests {
     }
 
     #[test]
+    fn staging_cleanup_keeps_existing_replaced_and_nonempty_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("existing");
+        let replaced = root.path().join("replaced");
+        let nonempty = root.path().join("nonempty");
+        let empty = root.path().join("empty");
+        fs::create_dir(&existing).unwrap();
+        let staging = StagingDirectories::default();
+        staging
+            .make_private(&[
+                existing.clone(),
+                replaced.clone(),
+                nonempty.clone(),
+                empty.clone(),
+            ])
+            .unwrap();
+        fs::remove_dir(&replaced).unwrap();
+        fs::create_dir(&replaced).unwrap();
+        fs::write(nonempty.join("unrelated"), b"keep").unwrap();
+
+        staging.prune_below(Some(root.path())).unwrap();
+        assert!(!empty.exists());
+        assert!(existing.is_dir());
+        assert!(replaced.is_dir());
+        assert!(nonempty.join("unrelated").is_file());
+    }
+
+    #[test]
     fn remove_born_dir_takes_an_empty_dir_and_keeps_a_full_one() {
         let tmpdir = tempfile::tempdir().expect("tempdir");
         let r = InMemoryBlobReader::new();
@@ -1317,10 +1467,7 @@ mod tests {
             ExecutionOutcome::Applied,
             "gone already is fine"
         );
-        assert!(matches!(
-            run(&full),
-            ExecutionOutcome::AppliedWithNote { .. }
-        ));
+        assert!(matches!(run(&full), ExecutionOutcome::Skipped { .. }));
         assert!(full.join("later").exists());
     }
 

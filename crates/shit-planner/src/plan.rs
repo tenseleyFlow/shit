@@ -26,11 +26,15 @@ use crate::events::{
 };
 use crate::inode::InodeRef;
 use crate::inverse::{
-    Conflict, ContainerOp, InverseOp, NativeDelegation, PlanNode, PlanWarning, UndoPlan,
+    Conflict, ContainerOp, EntryBinding, EntryGuard, InverseOp, NativeDelegation, PlanNode,
+    PlanWarning, UndoPlan,
 };
+use crate::metadata::FileKind;
 use crate::probe::StateProbe;
 use crate::store::PlannerStore;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Planner knobs the daemon sets from its configuration.
@@ -49,6 +53,119 @@ pub fn plan(
     events: &[CaptureEvent],
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
+) -> UndoPlan {
+    plan_for_paths(command, events, probe, store, None)
+}
+
+pub(crate) fn plan_for_paths(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+    paths: Option<&globset::GlobSet>,
+) -> UndoPlan {
+    let probe = PlanningProbe {
+        probe,
+        failures: RefCell::default(),
+    };
+    let mut plan = plan_inner(command, events, &probe, store, paths);
+    for (path, err) in probe.failures.into_inner() {
+        // A selected inverse can depend on a path the glob excludes, such
+        // as the source of a rename selected by its destination.
+        if let Some(paths) = paths
+            && !paths.is_match(&path)
+            && !plan.nodes.iter().any(|node| {
+                node.op.primary_path().is_some_and(|primary| {
+                    paths.is_match(primary)
+                        && (paths_overlap(primary, &path)
+                            || match &node.op {
+                                InverseOp::Rename { from, .. } => paths_overlap(from, &path),
+                                InverseOp::CreateHardlink { source, .. } => {
+                                    paths_overlap(source, &path)
+                                }
+                                _ => false,
+                            })
+                })
+            })
+        {
+            continue;
+        }
+        plan.nodes.push(PlanNode {
+            op: InverseOp::Refuse {
+                class: "path-unverified".into(),
+                reason: format!("{}: {err}", path.display()),
+                remediation: None,
+            },
+            cohort: plan.nodes.last().map_or(0, |node| node.cohort),
+            conflict: None,
+        });
+    }
+    plan
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+struct PlanningProbe<'a> {
+    probe: &'a dyn StateProbe,
+    failures: RefCell<BTreeMap<PathBuf, String>>,
+}
+
+impl StateProbe for PlanningProbe<'_> {
+    fn stat(&self, path: &Path) -> Option<crate::ProbeStat> {
+        self.probe.checked_stat(path).unwrap_or_else(|err| {
+            self.failures
+                .borrow_mut()
+                .insert(path.to_path_buf(), err.to_string());
+            None
+        })
+    }
+
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        self.probe.checked_parent_identity(path)
+    }
+
+    fn checked_captured_inode(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        self.probe.checked_captured_inode(path).inspect_err(|err| {
+            self.failures
+                .borrow_mut()
+                .insert(path.to_path_buf(), err.to_string());
+        })
+    }
+
+    fn content_hash(&self, path: &Path) -> Option<crate::BlobHash> {
+        self.probe.content_hash(path)
+    }
+
+    fn checked_content_hash(&self, path: &Path) -> io::Result<Option<crate::BlobHash>> {
+        self.probe
+            .checked_content_hash(path)
+            .and_then(|hash| {
+                if hash.is_none()
+                    && (self.probe.has_projected_content_change(path)
+                        || self.stat(path).is_some_and(|stat| {
+                            FileKind::from_mode(stat.meta.mode) == Some(FileKind::Regular)
+                        }))
+                {
+                    return Err(io::Error::other("cannot verify post-command content"));
+                }
+                Ok(hash)
+            })
+            .inspect_err(|err| {
+                self.failures
+                    .borrow_mut()
+                    .insert(path.to_path_buf(), err.to_string());
+            })
+    }
+}
+
+fn plan_inner(
+    command: CommandRecord,
+    events: &[CaptureEvent],
+    probe: &dyn StateProbe,
+    store: &dyn PlannerStore,
+    paths: Option<&globset::GlobSet>,
 ) -> UndoPlan {
     // AR07.1: refuse-list short-circuit. If the original command
     // matches a refuse-list entry, the plan is a single Refuse node
@@ -74,6 +191,8 @@ pub fn plan(
                 conflict: None,
             }],
             warnings: Vec::new(),
+            entry_guards: BTreeMap::new(),
+            blocked_by_transfer: Vec::new(),
         };
     }
 
@@ -96,9 +215,111 @@ pub fn plan(
     // inode), the same set redo plans from (see `rename_calls`).
     let mut adjusted = crate::rename_calls::live_events(events);
     adjusted.iter_mut().for_each(upgrade_legacy_xattr_record);
-    let mut live: Vec<&CaptureEvent> = adjusted.iter().collect();
+    let mut live: Vec<&CaptureEvent> = adjusted
+        .iter()
+        .filter(|event| {
+            command.ended_at.is_some() || !matches!(event.kind, CaptureEventKind::EntryEvidence(_))
+        })
+        .collect();
+    crate::birth::fold_identical_births(&mut live);
     // Reverse-chronological: latest events first.
     live.sort_by_key(|e| std::cmp::Reverse((e.ts, e.id)));
+
+    let kernel_births = crate::birth::KernelBirths::resolve(&live);
+    let displaced: Vec<_> = live
+        .iter()
+        .copied()
+        .filter_map(|ev| {
+            kernel_births
+                .displaced
+                .get(&ev.id)
+                .map(|binding| (ev, binding))
+        })
+        .collect();
+    live.retain(|ev| {
+        !kernel_births.consumed.contains(&ev.id) && !kernel_births.displaced.contains_key(&ev.id)
+    });
+
+    let shim_births = crate::birth::LiveBirths::resolve(&live, probe);
+    let recovery_images: BTreeMap<_, _> = live.iter().map(|event| (event.id, *event)).collect();
+    let mut entry_guards = BTreeMap::new();
+    for &(image, parent, object) in &shim_births.replaced_births {
+        let event = recovery_images[&image];
+        let CaptureEventKind::FilePreImage { path, .. } = &event.kind else {
+            unreachable!("entry resolver selected a non-image event");
+        };
+        emit_displaced_image(
+            &mut nodes,
+            &mut entry_guards,
+            vec![EntryGuard {
+                path: path.clone(),
+                parent,
+                expected: EntryBinding::Present {
+                    inode: object,
+                    kind: crate::FileKind::Regular,
+                },
+            }],
+            parent,
+            event,
+        );
+    }
+    for transfer in &shim_births.transfers {
+        let mut guards: Vec<_> = transfer
+            .source_guard
+            .clone()
+            .into_iter()
+            .chain(std::iter::once(EntryGuard {
+                path: transfer.to.clone(),
+                parent: transfer.to_parent,
+                expected: EntryBinding::Present {
+                    inode: transfer.object,
+                    kind: crate::FileKind::Regular,
+                },
+            }))
+            .collect();
+        guards.extend(
+            transfer
+                .earlier_sources
+                .iter()
+                .map(|(path, parent)| EntryGuard {
+                    path: path.clone(),
+                    parent: *parent,
+                    expected: EntryBinding::Absent,
+                }),
+        );
+        guards.extend(transfer.aliases.iter().cloned());
+        if let Some(image) = transfer.restore {
+            emit_displaced_image(
+                &mut nodes,
+                &mut entry_guards,
+                guards,
+                transfer.to_parent,
+                recovery_images[&image],
+            );
+        } else {
+            entry_guards.insert(nodes.len(), guards);
+            nodes.push(PlanNode {
+                op: InverseOp::Unlink {
+                    path: transfer.to.clone(),
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        }
+        for alias in &transfer.aliases {
+            entry_guards.insert(nodes.len(), vec![alias.clone()]);
+            nodes.push(PlanNode {
+                op: InverseOp::Unlink {
+                    path: alias.path.clone(),
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        }
+    }
+    live.retain(|event| !shim_births.consumed.contains(&event.id));
+    let absent_births = absent_births(&live, &shim_births.creates, probe);
+    let transfer_nodes = nodes.len();
 
     // W01.B.fix-rename-coalescing — recognize atomic-rename / replace
     // patterns (git commit, vim :wq, sed -i, etc.) where a single
@@ -118,6 +339,23 @@ pub fn plan(
     //      already-gone file). No user-meaningful change to undo.
     //      Skip all three inverses entirely.
     let mut class = classify_replace_paths(&live, probe);
+    for path in &shim_births.reopened_directories {
+        class.transient_paths.remove(path);
+        class.atomic_replace_paths.remove(path);
+    }
+    for (unlink, reason) in &shim_births.unbound_alias_removals {
+        if live.iter().any(|row| {
+            row.id == *unlink
+                && event_path(row)
+                    .is_some_and(|path| !class.hardlink_dead_to_source.contains_key(path))
+        }) {
+            class.dropped_events.remove(unlink);
+            class
+                .refused_unlinks
+                .entry(*unlink)
+                .or_insert(reason.clone());
+        }
+    }
     // FreeBSD observes an in-watch chflags twice: the shim's pre-state
     // snapshot and kqueue's before/after MetadataChange. Pair each helper
     // event with at most one earlier shim event and drop the shim copy so
@@ -129,23 +367,353 @@ pub fn plan(
     };
 
     class.dropped_events.extend(covered_capture_gaps(&live));
-
-    for ev in &live {
-        emit_unless_skipped(ev, probe, store, &class, &mut nodes, &mut warnings);
+    for (unlink, reason) in kernel_births.unproved {
+        class.dropped_events.remove(&unlink);
+        class.refused_unlinks.entry(unlink).or_insert(reason);
     }
-    bracket_born_dirs(&live, probe, &mut nodes);
 
+    class
+        .proved_creates
+        .extend(shim_births.creates.keys().copied());
+    for ev in &live {
+        if let Some(reason) = shim_births.refused.get(&ev.id) {
+            nodes.push(PlanNode {
+                op: InverseOp::Refuse {
+                    class: "ambiguous-generation".into(),
+                    reason: reason.clone(),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        } else if !matches!(&ev.kind,
+            CaptureEventKind::TreeOp(TreeOp::Create { path, .. } | TreeOp::Symlink { path, .. }
+                | TreeOp::Link { target: path, .. })
+                if absent_births.iter().any(|dir| path.starts_with(dir)))
+        {
+            emit_unless_skipped(ev, probe, store, &class, &mut nodes, &mut warnings);
+        }
+    }
+    // Independently proved live transfers operate on the post-command
+    // bindings. The remaining nodes may stage directories for older effects.
+    let mut remaining = nodes.split_off(transfer_nodes);
+    bracket_born_dirs(&live, &shim_births.creates, probe, &mut remaining);
+    nodes.append(&mut remaining);
+    for ev in &live {
+        if let CaptureEventKind::TreeOp(TreeOp::Create {
+            path, inode, kind, ..
+        }) = &ev.kind
+            && let Some(&parent) = shim_births.creates.get(&ev.id)
+        {
+            let mut unlinks = nodes.iter().enumerate().skip(transfer_nodes).filter(|(_, node)| {
+                matches!(&node.op, InverseOp::Unlink { path: removed } if removed == path)
+            });
+            if let Some((index, _)) = unlinks.next()
+                && unlinks.next().is_none()
+            {
+                entry_guards.entry(index).or_insert_with(|| {
+                    vec![EntryGuard {
+                        path: path.clone(),
+                        parent,
+                        expected: EntryBinding::Present {
+                            inode: *inode,
+                            kind: *kind,
+                        },
+                    }]
+                });
+            }
+        }
+    }
+    for (event, binding) in displaced {
+        let guards = vec![
+            EntryGuard {
+                path: binding.from.clone(),
+                parent: binding.source_parent,
+                expected: EntryBinding::Absent,
+            },
+            EntryGuard {
+                path: binding.to.clone(),
+                parent: binding.dest_parent,
+                expected: EntryBinding::Absent,
+            },
+        ];
+        emit_displaced_image(
+            &mut nodes,
+            &mut entry_guards,
+            guards,
+            binding.dest_parent,
+            event,
+        );
+    }
+
+    let mut missing_required = HashSet::new();
+    for path in absent_births {
+        let needed = nodes.iter().any(|node| {
+            let op = &node.op;
+            paths.is_none_or(|glob| op.primary_path().is_none_or(|p| glob.is_match(p)))
+                && inverse_paths(op).any(|operand| operand.starts_with(path))
+        });
+        if needed {
+            missing_required.insert(path);
+            nodes.push(PlanNode {
+                op: InverseOp::Refuse {
+                    class: "missing-born-entry".into(),
+                    reason: format!(
+                        "An inverse requires {}, which is already absent.",
+                        path.display()
+                    ),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        } else if paths.is_none_or(|glob| {
+            live.iter()
+                .filter_map(|event| event_path(event))
+                .any(|entry| entry.starts_with(path) && glob.is_match(entry))
+                || nodes.iter().enumerate().any(|(index, node)| {
+                    node.op
+                        .primary_path()
+                        .is_some_and(|entry| glob.is_match(entry))
+                        && entry_guards
+                            .get(&index)
+                            .is_some_and(|guards| guards.iter().any(|guard| guard.path == path))
+                })
+        }) {
+            warnings.push(PlanWarning::AlreadyAbsent {
+                path: path.to_owned(),
+            });
+        }
+    }
     // DR-14: partition nodes into cohorts so the orchestrator's
     // `run_parallel` only runs commuting ops concurrently. Without
     // this pass every node would land in cohort 0 and the parallel
     // path would race conflicting ops on the same path/inode.
     crate::cohort::assign_cohorts(&mut nodes);
+    let mut blocked_by_transfer =
+        blocked_transfer_inverses(&live, &shim_births.refused, &nodes, &entry_guards);
+    if !shim_births.unbound_alias_removals.is_empty() {
+        blocked_by_transfer.extend(blocked_transfer_inverses(
+            &live,
+            &shim_births.unbound_alias_removals,
+            &nodes,
+            &entry_guards,
+        ));
+    }
+    blocked_by_transfer.extend(dependent_inverses(
+        missing_required,
+        HashSet::new(),
+        &nodes,
+        &entry_guards,
+    ));
+    blocked_by_transfer.sort_unstable();
+    blocked_by_transfer.dedup();
 
     UndoPlan {
         command,
         nodes,
         warnings,
+        entry_guards,
+        blocked_by_transfer,
     }
+}
+
+fn absent_births<'a>(
+    events: &[&'a CaptureEvent],
+    bindings: &std::collections::HashMap<crate::EventId, InodeRef>,
+    probe: &dyn StateProbe,
+) -> std::collections::BTreeSet<&'a Path> {
+    // Journaled departures have their own inverses. An omitted departure
+    // supplies no authority to recreate a missing entry or stage its children.
+    let departures: HashSet<_> = events
+        .iter()
+        .filter_map(|row| match &row.kind {
+            CaptureEventKind::TreeOp(TreeOp::Unlink { path, inode, .. }) => Some((path, *inode)),
+            CaptureEventKind::TreeOp(TreeOp::Rename { from, inode, .. }) => Some((from, *inode)),
+            _ => None,
+        })
+        .collect();
+    events
+        .iter()
+        .filter_map(|row| {
+            let CaptureEventKind::TreeOp(TreeOp::Create { path, inode, .. }) = &row.kind else {
+                return None;
+            };
+            let &parent = bindings.get(&row.id)?;
+            (!departures.contains(&(path, *inode))
+                && matches!(probe.checked_stat(path), Ok(None))
+                && probe.checked_parent_identity(path).ok().flatten() == Some(parent))
+            .then_some(path.as_path())
+        })
+        .collect()
+}
+
+fn inverse_paths(op: &InverseOp) -> impl Iterator<Item = &Path> {
+    let other = match op {
+        InverseOp::Rename { from, .. } => Some(from.as_path()),
+        InverseOp::CreateHardlink { source, .. } => Some(source.as_path()),
+        _ => None,
+    };
+    [op.primary_path(), other].into_iter().flatten()
+}
+
+fn blocked_transfer_inverses(
+    events: &[&CaptureEvent],
+    refused: &std::collections::HashMap<crate::EventId, String>,
+    nodes: &[PlanNode],
+    guards: &BTreeMap<usize, Vec<EntryGuard>>,
+) -> Vec<usize> {
+    let mut paths = HashSet::new();
+    let mut inodes = HashSet::new();
+    for event in events
+        .iter()
+        .filter(|event| refused.contains_key(&event.id))
+    {
+        if let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }) = &event.kind {
+            paths.extend([from.as_path(), to.as_path()]);
+            inodes.extend(Some(*inode).filter(|inode| inode.inode != 0));
+        } else if let CaptureEventKind::TreeOp(
+            TreeOp::Unlink { path, .. } | TreeOp::Create { path, .. },
+        ) = &event.kind
+        {
+            paths.insert(path);
+        }
+    }
+    for event in events {
+        match &event.kind {
+            CaptureEventKind::TreeOp(TreeOp::Create { path, inode, .. })
+                if inodes.contains(inode) =>
+            {
+                paths.insert(path);
+            }
+            CaptureEventKind::TreeOp(TreeOp::Link { target, source })
+                if inodes.contains(source) =>
+            {
+                paths.insert(target);
+            }
+            _ => {}
+        }
+    }
+    dependent_inverses(paths, inodes, nodes, guards)
+}
+
+fn dependent_inverses<'a>(
+    mut paths: HashSet<&'a Path>,
+    mut inodes: HashSet<InodeRef>,
+    nodes: &'a [PlanNode],
+    guards: &'a BTreeMap<usize, Vec<EntryGuard>>,
+) -> Vec<usize> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut blocked = HashSet::new();
+    loop {
+        let before = (paths.len(), inodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            let op = &node.op;
+            let guarded_paths = || {
+                guards
+                    .get(&index)
+                    .into_iter()
+                    .flatten()
+                    .map(|guard| guard.path.as_path())
+            };
+            let has_second_path = matches!(
+                op,
+                InverseOp::Rename { .. } | InverseOp::CreateHardlink { .. }
+            );
+            let by_inode = op
+                .primary_inode()
+                .is_some_and(|inode| inodes.contains(&inode));
+            if by_inode
+                || inverse_paths(op)
+                    .chain(guarded_paths())
+                    .any(|path| paths.iter().any(|entry| paths_overlap(path, entry)))
+            {
+                blocked.insert(index);
+                if has_second_path
+                    || by_inode
+                    || op
+                        .primary_path()
+                        .is_some_and(|path| paths.iter().any(|entry| path.starts_with(entry)))
+                {
+                    inodes.extend(op.primary_inode().filter(|inode| inode.inode != 0));
+                }
+                // Moving a binding, or giving it another name, spreads the
+                // dependency to both endpoints. A plain ancestor operation
+                // is skipped without blocking unrelated siblings.
+                if by_inode
+                    || has_second_path
+                    || matches!(
+                        op,
+                        InverseOp::RecreatePath {
+                            kind: FileKind::Directory,
+                            ..
+                        } | InverseOp::EnsureDir { .. }
+                    )
+                {
+                    paths.extend(inverse_paths(op));
+                }
+                // A guarded transfer and its alias unlinks share a binding.
+                if guards.get(&index).is_some_and(|guards| guards.len() > 1) {
+                    paths.extend(inverse_paths(op).chain(guarded_paths()));
+                }
+            }
+        }
+        if before == (paths.len(), inodes.len()) {
+            break;
+        }
+    }
+    let mut blocked: Vec<_> = blocked.into_iter().collect();
+    blocked.sort_unstable();
+    blocked
+}
+
+fn emit_displaced_image(
+    nodes: &mut Vec<PlanNode>,
+    entry_guards: &mut BTreeMap<usize, Vec<EntryGuard>>,
+    guards: Vec<EntryGuard>,
+    parent: InodeRef,
+    event: &CaptureEvent,
+) {
+    let CaptureEventKind::FilePreImage {
+        inode,
+        path,
+        blob,
+        meta,
+        ..
+    } = &event.kind
+    else {
+        unreachable!("entry resolver selected a non-image event");
+    };
+    entry_guards.insert(nodes.len(), guards);
+    nodes.push(PlanNode {
+        op: InverseOp::RestoreContent {
+            inode: *inode,
+            path: path.to_owned(),
+            blob: *blob,
+        },
+        cohort: 0,
+        conflict: None,
+    });
+    entry_guards.insert(
+        nodes.len(),
+        vec![EntryGuard {
+            path: path.to_owned(),
+            parent,
+            expected: EntryBinding::Restored { blob: *blob },
+        }],
+    );
+    nodes.push(PlanNode {
+        op: InverseOp::RestoreMetadata {
+            inode: *inode,
+            path: path.to_owned(),
+            target: meta.clone(),
+        },
+        cohort: 0,
+        conflict: None,
+    });
 }
 
 /// #214, #215: directories undo has to pass through but no op recreates.
@@ -163,20 +731,46 @@ pub fn plan(
 /// For each such directory with a journaled mode (its removal's, else
 /// for a directory the command made, its mkdir's), an `EnsureDir` with
 /// that mode goes right before the first op under it. A directory
-/// the command created also gets a `RemoveBornDir` after every op,
-/// deepest first. A removal is looked up at the path it was journaled
+/// the command created also gets a `RemoveBornDir` after its last use
+/// and ahead of any later ancestor removal. A removal is looked up at the path it was journaled
 /// at and at that path mapped back through earlier renames of its
 /// ancestors, since ops can land at either.
-fn bracket_born_dirs(live: &[&CaptureEvent], probe: &dyn StateProbe, nodes: &mut Vec<PlanNode>) {
+fn bracket_born_dirs(
+    live: &[&CaptureEvent],
+    proved_creates: &std::collections::HashMap<crate::EventId, InodeRef>,
+    probe: &dyn StateProbe,
+    nodes: &mut Vec<PlanNode>,
+) {
     use crate::metadata::FileKind;
 
     // Chronological.
     let events: Vec<&CaptureEvent> = live.iter().rev().copied().collect();
     let mut removed: Vec<(PathBuf, u32)> = Vec::new();
     let mut born: Vec<PathBuf> = Vec::new();
+    let mut unproved_creates = HashSet::new();
+    let mut unproved_removed = std::collections::BTreeSet::new();
     let mut created_mode: std::collections::BTreeMap<PathBuf, u32> =
         std::collections::BTreeMap::new();
     for (i, e) in events.iter().enumerate() {
+        match &e.kind {
+            CaptureEventKind::TreeOp(TreeOp::Create {
+                path,
+                inode,
+                kind: FileKind::Directory,
+                ..
+            }) if !proved_creates.contains_key(&e.id) && inode.inode != 0 => {
+                unproved_creates.insert((path, *inode));
+            }
+            CaptureEventKind::TreeOp(TreeOp::Unlink {
+                path,
+                inode,
+                kind: FileKind::Directory,
+                ..
+            }) if unproved_creates.contains(&(path, *inode)) => {
+                unproved_removed.insert(path);
+            }
+            _ => {}
+        }
         let (path, mode, is_create) = match &e.kind {
             CaptureEventKind::TreeOp(TreeOp::Unlink {
                 path,
@@ -189,7 +783,7 @@ fn bracket_born_dirs(live: &[&CaptureEvent], probe: &dyn StateProbe, nodes: &mut
                 kind: FileKind::Directory,
                 mode,
                 ..
-            }) => (path, *mode, true),
+            }) if proved_creates.contains_key(&e.id) => (path, *mode, true),
             _ => continue,
         };
         let mut names = vec![path.clone()];
@@ -289,13 +883,57 @@ fn bracket_born_dirs(live: &[&CaptureEvent], probe: &dyn StateProbe, nodes: &mut
             removals.push(dir.clone());
         }
     }
-    // Deepest first, so a born parent goes after its born children.
+    // A required removal of an ancestor needs the scratch subtree gone
+    // by then. Also clean up before a later rename takes that ancestor away.
     removals.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    nodes.extend(removals.into_iter().map(|d| PlanNode {
-        op: InverseOp::RemoveBornDir { path: d },
-        cohort: 0,
-        conflict: None,
-    }));
+    for dir in removals {
+        let last_child = nodes.iter().rposition(|n| strictly_under(&n.op, &dir));
+        let first_later = last_child.map_or(0, |i| i + 1);
+        let before_ancestor = nodes
+            .iter()
+            .enumerate()
+            .skip(first_later)
+            .find_map(|(i, n)| {
+                let ancestor = match &n.op {
+                    InverseOp::Unlink { path } | InverseOp::RemoveBornDir { path } => path,
+                    InverseOp::Rename { from, .. } => from,
+                    _ => return None,
+                };
+                (dir != *ancestor && dir.starts_with(ancestor)).then_some(i)
+            });
+        nodes.insert(
+            before_ancestor.unwrap_or(nodes.len()),
+            PlanNode {
+                op: InverseOp::RemoveBornDir { path: dir },
+                cohort: 0,
+                conflict: None,
+            },
+        );
+    }
+    for dir in unproved_removed {
+        if probe.exists(dir) || born.contains(dir) {
+            continue;
+        }
+        let retained = nodes.iter().enumerate().any(|(index, node)| {
+            matches!(&node.op, InverseOp::RestoreContent {path: child, .. }
+                if child.starts_with(dir) && !nodes[index + 1..].iter().any(|later| match &later.op {
+                    InverseOp::Rename { from, .. } => child.starts_with(from),
+                    InverseOp::Unlink { path } | InverseOp::RemoveBornDir { path } => child.starts_with(path),
+                    _ => false,
+                }))
+        });
+        if retained {
+            nodes.push(PlanNode {
+                op: InverseOp::Refuse {
+                    class: "unproved-retained-directory".into(),
+                    reason: format!("Restoring the saved children of {} leaves a directory whose creation was not proved.", dir.display()),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        }
+    }
 }
 
 /// L5 (review of #232, item 2): a shim capture-gap marker for `P` says
@@ -448,6 +1086,7 @@ fn is_flags_only_event(ev: &CaptureEvent) -> bool {
 struct EventClassification {
     atomic_replace_paths: HashSet<PathBuf>,
     transient_paths: HashSet<PathBuf>,
+    proved_creates: HashSet<crate::EventId>,
     rename_subsumed_creates: HashSet<PathBuf>,
     /// M03.x.OPEN-UNDO — paths that have BOTH a `FilePreImage` AND a
     /// `TreeOp::Create` in the same command, but NO matching
@@ -490,6 +1129,7 @@ struct EventClassification {
     /// Unlinks of moved data that undo cannot prove it can restore;
     /// each becomes a Refuse node with this reason.
     refused_unlinks: std::collections::HashMap<crate::events::EventId, String>,
+    uncaptured_first_unlinks: HashSet<crate::EventId>,
 }
 
 fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> EventClassification {
@@ -898,9 +1538,25 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     dropped_events.extend(disproved);
     dropped_events.extend(duplicate_device_unlinks);
     dropped_events.extend(symlink_removal_markers(&chrono));
+    let mut seen_paths = HashSet::new();
+    let mut uncaptured_first_unlinks = HashSet::new();
+    for event in chrono {
+        if let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) = &event.kind {
+            seen_paths.extend([from.as_path(), to.as_path()]);
+        } else if let Some(path) = event_path(event)
+            && seen_paths.insert(path)
+            && matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Unlink {
+                inode, kind: FileKind::Regular, mode, ..
+            }) if inode.inode != 0 && FileKind::from_mode(mode) == Some(FileKind::Regular))
+            && !pre_images.contains(path)
+        {
+            uncaptured_first_unlinks.insert(event.id);
+        }
+    }
     EventClassification {
         atomic_replace_paths: atomic,
         transient_paths: transient,
+        proved_creates: HashSet::new(),
         rename_subsumed_creates,
         spurious_creates_with_preimage,
         hardlink_live_paths,
@@ -909,6 +1565,7 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
         paired_flags_shims: HashSet::new(),
         dropped_events,
         refused_unlinks: provenance.refused_unlinks,
+        uncaptured_first_unlinks,
     }
 }
 
@@ -1311,7 +1968,7 @@ impl Provenance {
 /// but the skip pass missed the MetadataChange event so a
 /// RestoreMetadata inverse leaked through and tripped ConflictMissing
 /// because the swap path is gone at undo time.
-fn event_path(ev: &CaptureEvent) -> Option<&PathBuf> {
+pub(crate) fn event_path(ev: &CaptureEvent) -> Option<&PathBuf> {
     match &ev.kind {
         CaptureEventKind::FilePreImage { path, .. } => Some(path),
         CaptureEventKind::MetadataChange { path, .. } => Some(path),
@@ -1371,8 +2028,7 @@ fn emit_for_event(
             // the xattr's old value, and never the bytes.
             if matches!(source, FilePreImageSource::ShimXattrPreMutation) {
                 // The shim could not stat the file before the call, so the
-                // record has no identity to check. Refuse this one xattr
-                // restore; the rest of the plan is unaffected.
+                // record has no identity to check.
                 if *inode == InodeRef::new(0, 0) {
                     nodes.push(PlanNode {
                         op: InverseOp::Refuse {
@@ -1453,6 +2109,13 @@ fn emit_for_event(
             } else {
                 file_path_conflict(path, *inode, probe)
             };
+            if matches!(source, FilePreImageSource::ShimPreMutation)
+                && let Some(Conflict::Phantom { detail }) = &conflict
+            {
+                conflict = Some(Conflict::Hard {
+                    detail: detail.clone(),
+                });
+            }
             if conflict.is_none() && store.blob_size_hint(*blob).is_none() {
                 conflict = Some(Conflict::Missing {
                     detail: format!("blob {blob} no longer in store (GC'd or evicted)"),
@@ -1462,18 +2125,21 @@ fn emit_for_event(
             // content hash and the current content doesn't match, the user has
             // edited the file since our command — applying the restore would
             // clobber those edits. Surface as Hard so the user must opt in.
-            if conflict.is_none()
-                && let Some(expected_post) = post_content_hash
-                && let Some(current) = probe.content_hash(path)
-                && &current != expected_post
-            {
-                conflict = Some(Conflict::Hard {
-                    detail: format!(
-                        "{} has been modified since the original command; \
-                         restore would overwrite the later edits",
-                        path.display()
-                    ),
-                });
+            if let Some(expected_post) = post_content_hash {
+                match probe.checked_content_hash(path) {
+                    Ok(Some(current)) if &current != expected_post => {
+                        conflict = Some(Conflict::Hard {
+                            detail: format!(
+                                "{} has been modified since the original command; \
+                                 restore would overwrite the later edits",
+                                path.display()
+                            ),
+                        });
+                    }
+                    // The planning probe records the failure with its path.
+                    Err(_) => return,
+                    _ => {}
+                }
             }
             nodes.push(PlanNode {
                 op: InverseOp::RestoreContent {
@@ -1545,7 +2211,8 @@ fn emit_for_event(
             // rather than silently growing.
             let conflict = file_path_conflict(path, *inode, probe);
             nodes.push(PlanNode {
-                op: InverseOp::FileExtend {
+                op: InverseOp::FileExtendWithInode {
+                    inode: *inode,
                     path: path.clone(),
                     truncate_to: *pre_size,
                 },
@@ -1954,7 +2621,10 @@ fn emit_for_event(
             });
         }
         // L5 (PR B): read by `rename_calls`; no inverse of their own.
-        CaptureEventKind::RenameCall { .. } | CaptureEventKind::RenameOutcome { .. } => {}
+        CaptureEventKind::RenameCall { .. }
+        | CaptureEventKind::RenameOutcome { .. }
+        | CaptureEventKind::EntryEvidence(_)
+        | CaptureEventKind::FilePreImageObservation { .. } => {}
         CaptureEventKind::CaptureRefused {
             class,
             path,
@@ -2270,7 +2940,7 @@ fn emit_for_tree_op(
             // file back to its origin; an Unlink inverse here would
             // either race and delete the moved-back file or beat the
             // rename to it and leave the original location empty.
-            if rename_subsumed_creates.contains(path) {
+            if rename_subsumed_creates.contains(path) && !class.proved_creates.contains(&id) {
                 return;
             }
             // M03.x.OPEN-UNDO: FSEvents-on-macOS race — Create observed
@@ -2328,6 +2998,21 @@ fn emit_for_tree_op(
                     },
                     cohort: 0,
                     conflict,
+                });
+                return;
+            }
+            if class.uncaptured_first_unlinks.contains(&id) {
+                nodes.push(PlanNode {
+                    op: InverseOp::Refuse {
+                        class: "file-content-uncaptured".into(),
+                        reason: format!(
+                            "{} was removed before its bytes were captured.",
+                            path.display()
+                        ),
+                        remediation: None,
+                    },
+                    cohort: 0,
+                    conflict: None,
                 });
                 return;
             }
@@ -2439,15 +3124,15 @@ fn file_path_conflict(
     expected_inode: InodeRef,
     probe: &dyn StateProbe,
 ) -> Option<Conflict> {
-    match probe.stat(path) {
+    match probe.checked_captured_inode(path).ok().flatten() {
         None => Some(Conflict::Missing {
             detail: format!("{} no longer exists", path.display()),
         }),
-        Some(s) if s.inode != expected_inode => Some(Conflict::Phantom {
+        Some(inode) if inode != expected_inode => Some(Conflict::Phantom {
             detail: format!(
                 "{} now points at inode {} (was {})",
                 path.display(),
-                s.inode,
+                inode,
                 expected_inode
             ),
         }),
@@ -2468,6 +3153,115 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[test]
+    fn refused_transfer_blocks_source_destination_and_dependent_moves() {
+        let event = CaptureEvent {
+            id: EventId(1),
+            command: dummy_command().command,
+            ts: TimePoint::min(),
+            partial: false,
+            kind: CaptureEventKind::TreeOp(TreeOp::Rename {
+                from: "/d/source".into(),
+                to: "/d/destination".into(),
+                inode: InodeRef::new(5, 7),
+            }),
+        };
+        let nodes = [
+            InverseOp::Unlink {
+                path: "/carried".into(),
+            },
+            InverseOp::Rename {
+                from: "/d/source".into(),
+                to: "/carried".into(),
+            },
+            InverseOp::Unlink {
+                path: "/d/destination".into(),
+            },
+            InverseOp::Unlink {
+                path: "/d/sibling".into(),
+            },
+        ]
+        .map(|op| PlanNode {
+            op,
+            cohort: 0,
+            conflict: None,
+        });
+
+        assert_eq!(
+            blocked_transfer_inverses(
+                &[&event],
+                &[(event.id, String::new())].into(),
+                &nodes,
+                &BTreeMap::new(),
+            ),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn refused_transfer_keeps_alias_when_its_destination_restore_is_blocked() {
+        let event = CaptureEvent {
+            id: EventId(1),
+            command: dummy_command().command,
+            ts: TimePoint::min(),
+            partial: false,
+            kind: CaptureEventKind::TreeOp(TreeOp::Rename {
+                from: "/g/tmp/file-1".into(),
+                to: "/out/dest-1".into(),
+                inode: InodeRef::new(5, 7),
+            }),
+        };
+        let nodes = [
+            InverseOp::RestoreContent {
+                path: "/out/dest-0".into(),
+                inode: InodeRef::new(5, 8),
+                blob: BlobHash::from_bytes([0; 32]),
+            },
+            InverseOp::Unlink {
+                path: "/g/alias".into(),
+            },
+            InverseOp::Unlink {
+                path: "/out/unrelated".into(),
+            },
+        ]
+        .map(|op| PlanNode {
+            op,
+            cohort: 0,
+            conflict: None,
+        });
+        let alias = EntryGuard {
+            path: "/g/alias".into(),
+            parent: InodeRef::new(5, 1),
+            expected: EntryBinding::Present {
+                inode: InodeRef::new(5, 9),
+                kind: FileKind::Regular,
+            },
+        };
+        let guards = BTreeMap::from([
+            (
+                0,
+                vec![
+                    EntryGuard {
+                        path: "/g/tmp".into(),
+                        parent: alias.parent,
+                        expected: EntryBinding::Absent,
+                    },
+                    alias.clone(),
+                ],
+            ),
+            (1, vec![alias]),
+        ]);
+        assert_eq!(
+            blocked_transfer_inverses(
+                &[&event],
+                &[(event.id, String::new())].into(),
+                &nodes,
+                &guards
+            ),
+            [0, 1]
+        );
+    }
 
     fn meta(size: u64) -> FileMetadata {
         FileMetadata {
@@ -3797,10 +4591,7 @@ mod tests {
     }
 
     #[test]
-    fn regular_file_unlink_emits_recreate_with_captured_mode() {
-        // G02 — same shape as the dir test but for a regular file.
-        // Verifies the captured mode survives through the planner
-        // (was hard-coded 0o100644 pre-G02).
+    fn regular_file_unlink_with_only_mode_captured_refuses() {
         let probe = InMemoryProbe::new();
         let store = InMemoryStore::new();
         let inode = InodeRef::new(1, 43);
@@ -3821,26 +4612,9 @@ mod tests {
             }),
         };
         let p = plan(dummy_command(), &[unlink_exec], &probe, &store);
-        let node = p
-            .nodes
-            .iter()
-            .find(|n| matches!(&n.op, InverseOp::RecreatePath { path: pp, .. } if pp == &path))
-            .expect("expected RecreatePath for the unlinked file");
-        match &node.op {
-            InverseOp::RecreatePath {
-                kind: emitted_kind,
-                mode: emitted_mode,
-                ..
-            } => {
-                assert_eq!(*emitted_kind, crate::metadata::FileKind::Regular);
-                assert_eq!(
-                    *emitted_mode & 0o7777,
-                    0o0755,
-                    "RecreatePath mode should preserve executable bit"
-                );
-            }
-            other => panic!("expected RecreatePath, got {other:?}"),
-        }
+        assert!(matches!(&p.nodes[..], [PlanNode {
+            op: InverseOp::Refuse { class, reason, .. }, ..
+        }] if class == "file-content-uncaptured" && reason.contains(path.to_str().unwrap())));
     }
 
     #[test]
@@ -5066,7 +5840,7 @@ mod tests {
     }
 
     /// AU27 — FileAppendPreStash event with `pre_size = 100`
-    /// emits exactly one `InverseOp::FileExtend { truncate_to:
+    /// emits exactly one `InverseOp::FileExtendWithInode { truncate_to:
     /// 100 }` plan node, with no Conflict when the inode at
     /// undo time matches the captured one.
     #[test]
@@ -5101,14 +5875,16 @@ mod tests {
         let p = plan(dummy_command(), &[ev], &probe, &store);
         assert_eq!(p.nodes.len(), 1, "expected exactly one plan node");
         match &p.nodes[0].op {
-            InverseOp::FileExtend {
+            InverseOp::FileExtendWithInode {
+                inode: captured,
                 path: p,
                 truncate_to,
             } => {
+                assert_eq!(*captured, inode);
                 assert_eq!(*p, path);
                 assert_eq!(*truncate_to, 100);
             }
-            other => panic!("expected FileExtend, got {other:?}"),
+            other => panic!("expected FileExtendWithInode, got {other:?}"),
         }
         assert!(
             p.nodes[0].conflict.is_none(),

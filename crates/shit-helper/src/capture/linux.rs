@@ -56,6 +56,9 @@ use crate::capture::streaming::{STREAM_COPY_CAP, StreamError, stream_copy_to_sta
 use crate::ebpf::DentryChain;
 use crate::ipc::Conn;
 
+#[path = "linux_entry.rs"]
+pub(crate) mod entry;
+
 /// `FMODE_CREATED` from `include/linux/fs.h` (`1 << 20` since 4.19). A
 /// macro, so not in BTF. The helper checks it with a probe at start
 /// (`main.rs`) and ignores the bit if the probe fails.
@@ -91,6 +94,8 @@ pub const MAX_PRE_IMAGE_BYTES: usize = STREAM_COPY_CAP as usize;
 /// `HelperRequest::UnwatchTree` clears it.
 #[derive(Debug, Default)]
 struct WatchState {
+    entry_evidence: entry::WatchEvidence,
+    entry_decode_losses: Option<u64>,
     /// `(dev, inode) → DedupeEntry`. First-write-wins per inode.
     dedupe: BTreeMap<(u64, u64), DedupeEntry>,
     /// Pre-opened fds for files in the watched cwd. Populated by
@@ -398,6 +403,28 @@ impl LinuxCaptureRuntime {
         self.watches.entry(command).or_default();
     }
 
+    pub fn record_lsm_entry(
+        &mut self,
+        command: CommandId,
+        stamp: entry::Stamp,
+        record: entry::Record,
+    ) {
+        if let Some(watch) = self.watches.get_mut(&command) {
+            watch.entry_evidence.note(stamp, record);
+        }
+    }
+
+    pub fn mark_lsm_entry_ready(&mut self, command: CommandId, decode_losses: u64) {
+        if let Some(watch) = self.watches.get_mut(&command) {
+            watch.entry_decode_losses = Some(decode_losses);
+            watch.entry_evidence.ready(&watch.pre_snapshots);
+        }
+    }
+
+    pub fn finish_lsm_watch(&mut self, command: CommandId, kernel_losses: u64, drained: bool) {
+        self.finish_watch(command, Some(kernel_losses), drained);
+    }
+
     /// Stop watching. Drops the dedupe state and closes all
     /// pre-opened fds; subsequent events for this command's pids
     /// fall through `handle_event` without capture (the TreeMap will
@@ -416,6 +443,10 @@ impl LinuxCaptureRuntime {
     /// passed to [`Self::mark_kernel_losses`]. Loss observations go out
     /// here, before the caller sends `UnwatchTreeFlushed`.
     pub fn on_unwatch_tree_counting(&mut self, command: CommandId, kernel_losses_now: Option<u64>) {
+        self.finish_watch(command, kernel_losses_now, false);
+    }
+
+    fn finish_watch(&mut self, command: CommandId, kernel_losses_now: Option<u64>, drained: bool) {
         if let Some(ws) = self.watches.get(&command) {
             let pending = ws.pending_creates.values().map(|v| v.len()).sum::<usize>();
             if pending > 0 {
@@ -449,10 +480,36 @@ impl LinuxCaptureRuntime {
             // #233: a mount anywhere in the command's namespace since
             // WatchTree may have put a mount under the root, so the
             // dentry chains no longer match paths there.
-            if ws.mounts_watch.as_ref().is_none_or(MountsWatch::changed) {
+            let mounts_stable = ws
+                .mounts_watch
+                .as_ref()
+                .is_some_and(|watch| !watch.changed());
+            if !mounts_stable {
                 ws.acct.disable_dentry_rule();
             }
+            let may_prove_birth = drained
+                && self.fmode_created_trusted
+                && ws.entry_decode_losses == Some(crate::ebpf::ringbuf_reader::decode_loss_count())
+                && mounts_stable
+                && ws.acct.dentry_rule_enabled()
+                && ws.acct.listing_complete();
             let observations = ws.acct.close(ws.silent_send_failures, kernel_losses_now);
+            if may_prove_birth && observations.is_empty() {
+                for fact in ws
+                    .entry_evidence
+                    .close(ws.pending_creates.is_empty(), &ws.pre_opens)
+                {
+                    let response = HelperResponse::EntryEvidence {
+                        session: command.session,
+                        seq: command.seq,
+                        fact,
+                    };
+                    if let Err(err) = self.conn.send_response(&response) {
+                        tracing::warn!(%command, %err, "entry evidence send failed");
+                        break;
+                    }
+                }
+            }
             send_observations(&self.conn, command, observations);
         }
     }
@@ -548,7 +605,10 @@ impl LinuxCaptureRuntime {
         // the insert AND the recursion so the watch surfaces zero
         // events for this command instead of wrong ones.
         let root_dev_inode = match std::fs::metadata(cwd) {
-            Ok(m) => (m.dev(), m.ino()),
+            Ok(m) => {
+                ws.entry_evidence.note_start(cwd, &m);
+                (m.dev(), m.ino())
+            }
             Err(e) => {
                 tracing::error!(
                     session = %command.session,
@@ -2448,6 +2508,7 @@ fn pre_open_recurse(
             }
         };
         ws.acct.note_baseline_entry((meta.dev(), meta.ino()), &path);
+        ws.entry_evidence.note_start(&path, &meta);
         let ft = meta.file_type();
         if ft.is_symlink() {
             continue;

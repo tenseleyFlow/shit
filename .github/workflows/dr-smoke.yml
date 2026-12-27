@@ -624,6 +624,8 @@ jobs:
       - name: build binaries + shim
         run: cargo build --release -p shitd -p shit -p shit-helper -p shit-preload-shim
       - name: run smoke
+        env:
+          SHIT_REQUIRE_OUTCOME_A: "1"
         run: bash tests/smoke/cargo-install-force-undo-macos.sh
       - name: upload artifacts on failure
         if: failure()
@@ -1634,6 +1636,8 @@ jobs:
       - name: build binaries + shim
         run: cargo build --release -p shitd -p shit -p shit-helper -p shit-preload-shim
       - name: run smoke
+        env:
+          SHIT_REQUIRE_OUTCOME_A: "1"
         run: bash tests/smoke/cargo-install-force-undo-linux.sh
       - name: upload artifacts on failure
         if: failure()
@@ -1666,6 +1670,8 @@ jobs:
         env:
           SHIT_REQUIRE_OUTCOME_A: "1"
         run: bash tests/smoke/pip-install-user-undo-linux.sh
+      - name: verify preload undo across inode reuse
+        run: bash tests/smoke/preload-inode-reuse-undo-linux.sh
       - name: upload artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -1704,6 +1710,21 @@ jobs:
           path: |
             /tmp/shit-smoke.*/shitd.log
             /tmp/shit-smoke.*/state/shit/log/
+
+  refusal-atomicity-linux:
+    name: refusal atomicity smoke (R10)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: install python3 + sqlite
+        run: sudo apt-get update && sudo apt-get install -y python3 sqlite3
+      - name: build binaries and shim
+        run: cargo build --release -p shitd -p shit -p shit-preload-shim
+      - name: run smoke
+        run: bash tests/smoke/refusal-atomicity-linux.sh
 
   strict-redirect-relative:
     # R3 slice D -- relative redirect targets resolve against the shell cwd.

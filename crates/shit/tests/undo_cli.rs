@@ -76,6 +76,80 @@ fn shit_undo_accepts_steps_positional() {
 }
 
 #[test]
+fn refusal_is_nonzero_even_when_the_daemon_reports_an_applied_step() {
+    assert_mixed_report_is_nonzero(false);
+}
+
+#[test]
+fn partial_undo_is_explicit_and_names_what_stays_undone() {
+    assert_mixed_report_is_nonzero(true);
+}
+
+fn assert_mixed_report_is_nonzero(allow_partial: bool) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ctl.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let mut frame = header.to_vec();
+        frame.resize(4 + u32::from_be_bytes(header) as usize, 0);
+        stream.read_exact(&mut frame[4..]).unwrap();
+        let request: shit_proto::CtlRequest = shit_proto::decode_frame(&frame).unwrap();
+        assert!(match request {
+            shit_proto::CtlRequest::Undo(_) => !allow_partial,
+            shit_proto::CtlRequest::UndoPartial(_) => allow_partial,
+            _ => false,
+        });
+        let report = shit_proto::UndoReportWire {
+            commands_attempted: 1,
+            ops_applied: 1,
+            ops_skipped: 0,
+            ops_failed: 0,
+            ops_conflicted: 0,
+            ops_refused: 1,
+            dry_run: false,
+            summary: "undo report: commands=1 applied=1 skipped=0 refused=1 failed=0 conflicts=0 dry_run=false".into(),
+            detail_lines: vec![],
+            refusal_lines: vec!["refused (capture-gap): /old: missing pre-image".into()],
+        };
+        let reply = shit_proto::encode_frame(&shit_proto::CtlResponse::UndoReport(report)).unwrap();
+        stream.write_all(&reply).unwrap();
+    });
+    let mut cli = Command::new(shit_bin());
+    cli.args(["undo", "--ctl-sock"]).arg(path);
+    if allow_partial {
+        cli.arg("--allow-partial");
+    }
+    let out = cli.output().unwrap();
+    daemon.join().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("refused (capture-gap): /old: missing pre-image"),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.contains("Left undone (--allow-partial):"),
+        allow_partial
+    );
+    assert!(!out.status.success(), "undo exited zero\n{stdout}");
+}
+
+#[test]
+fn bare_shit_rejects_allow_partial() {
+    let out = Command::new(shit_bin())
+        .arg("--allow-partial")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-partial"));
+}
+
+#[test]
 fn top_level_dry_run_is_rejected() {
     let out = Command::new(shit_bin()).arg("--dry-run").output().unwrap();
     assert!(!out.status.success(), "bare `shit --dry-run` must fail");

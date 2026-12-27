@@ -468,6 +468,11 @@ impl CloseAccounting {
             && self.dentry_outside.get(id) == Some(&true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn dentry_rule_enabled(&self) -> bool {
+        self.dentry_rule_on && !self.dentry_rule_off
+    }
+
     /// Stop using dentry chains for this command: something (a mount,
     /// another mount namespace) may have broken the match between the
     /// dentry tree and paths under the root.

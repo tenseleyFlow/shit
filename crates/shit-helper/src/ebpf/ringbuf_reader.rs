@@ -52,6 +52,21 @@ use super::loader::{LossKey, LossMaps, LossRec};
 
 use aya::maps::{MapData, RingBuf};
 
+#[cfg(target_os = "linux")]
+use crate::capture::linux::{
+    entry::{Record, Slot, Stamp},
+    kernel_dev_to_userspace,
+};
+#[cfg(target_os = "linux")]
+use shit_proto::entry_evidence::Id;
+use shit_proto::entry_evidence::Operation;
+
+static DECODE_LOSSES: AtomicU64 = AtomicU64::new(0);
+
+pub fn decode_loss_count() -> u64 {
+    DECODE_LOSSES.load(Ordering::Relaxed)
+}
+
 /// Header common to every event, mirroring `struct shit_event_hdr`
 /// in `bpf/src/common.h`. The `kind` byte indicates the tail layout.
 #[repr(C)]
@@ -81,6 +96,15 @@ pub const ANCESTRY_DEPTH: usize = 8;
 const _: () = assert!(std::mem::size_of::<EventHeader>() == 72);
 
 impl EventHeader {
+    #[cfg(target_os = "linux")]
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            ts: self.ts_ns,
+            pid: self.tgid,
+            tid: self.pid,
+        }
+    }
+
     /// The event task's ancestry as recorded by BPF: parent first,
     /// then each tgid above it.
     pub fn ancestry(&self) -> [i32; ANCESTRY_DEPTH + 1] {
@@ -439,7 +463,7 @@ pub trait LsmEventSink: Send + Sync + 'static {
     fn on_unlink(&self, _ev: &UnlinkEvent) {}
     fn on_setattr(&self, _ev: &SetattrEvent) {}
     fn on_mkdir(&self, _ev: &MkdirEvent) {}
-    fn on_create(&self, _ev: &CreateEvent) {}
+    fn on_create(&self, _ev: &CreateEvent, _operation: Operation) {}
     fn on_open(&self, _ev: &OpenEvent) {}
     fn on_rename(&self, _ev: &RenameEvent) {}
     /// G03 — `inode_rmdir` events. Wire shape is identical to
@@ -566,7 +590,24 @@ impl LsmEventSink for LinuxCaptureSink {
             basename: &basename_cow,
             is_directory: false,
         };
-        self.runtime.lock().unwrap().handle_lsm_unlink(&view);
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.record_lsm_entry(
+            view.command,
+            ev.hdr.stamp(),
+            Record::Unlink {
+                id: Id {
+                    dev: kernel_dev_to_userspace(ev.dev),
+                    inode: ev.inode,
+                },
+                slot: Slot::new(
+                    kernel_dev_to_userspace(ev.dev),
+                    ev.parent_inode,
+                    view.basename,
+                ),
+                directory: false,
+            },
+        );
+        runtime.handle_lsm_unlink(&view);
     }
 
     fn on_rmdir(&self, ev: &UnlinkEvent) {
@@ -597,7 +638,24 @@ impl LsmEventSink for LinuxCaptureSink {
             basename: &basename_cow,
             is_directory: true,
         };
-        self.runtime.lock().unwrap().handle_lsm_unlink(&view);
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.record_lsm_entry(
+            view.command,
+            ev.hdr.stamp(),
+            Record::Unlink {
+                id: Id {
+                    dev: kernel_dev_to_userspace(ev.dev),
+                    inode: ev.inode,
+                },
+                slot: Slot::new(
+                    kernel_dev_to_userspace(ev.dev),
+                    ev.parent_inode,
+                    view.basename,
+                ),
+                directory: true,
+            },
+        );
+        runtime.handle_lsm_unlink(&view);
     }
 
     fn on_release(&self, ev: &ReleaseEvent) {
@@ -684,10 +742,24 @@ impl LsmEventSink for LinuxCaptureSink {
             mode: ev.mode,
             basename: &basename_cow,
         };
-        self.runtime.lock().unwrap().handle_lsm_mkdir(&view);
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.record_lsm_entry(
+            view.command,
+            ev.hdr.stamp(),
+            Record::Intent {
+                slot: Slot::new(
+                    kernel_dev_to_userspace(ev.parent_dev),
+                    ev.parent_inode,
+                    view.basename,
+                ),
+                kind: Operation::Mkdir,
+                mode: ev.mode,
+            },
+        );
+        runtime.handle_lsm_mkdir(&view);
     }
 
-    fn on_create(&self, ev: &CreateEvent) {
+    fn on_create(&self, ev: &CreateEvent, operation: Operation) {
         if self.is_excluded(&ev.hdr) {
             return;
         }
@@ -710,7 +782,21 @@ impl LsmEventSink for LinuxCaptureSink {
             mode: ev.mode,
             basename: &basename_cow,
         };
-        self.runtime.lock().unwrap().handle_lsm_create(&view);
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.record_lsm_entry(
+            view.command,
+            ev.hdr.stamp(),
+            Record::Intent {
+                slot: Slot::new(
+                    kernel_dev_to_userspace(ev.parent_dev),
+                    ev.parent_inode,
+                    view.basename,
+                ),
+                kind: operation,
+                mode: ev.mode,
+            },
+        );
+        runtime.handle_lsm_create(&view);
     }
 
     fn on_open(&self, ev: &OpenEvent) {
@@ -737,7 +823,25 @@ impl LsmEventSink for LinuxCaptureSink {
             f_flags: ev.f_flags,
             chain: ev.chain,
         };
-        self.runtime.lock().unwrap().handle_lsm_open(&view);
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.record_lsm_entry(
+            view.command,
+            ev.hdr.stamp(),
+            Record::Open {
+                id: Id {
+                    dev: kernel_dev_to_userspace(ev.dev),
+                    inode: ev.inode,
+                },
+                parent: ev.chain.ancestors().first().map(|&inode| Id {
+                    dev: kernel_dev_to_userspace(ev.dev),
+                    inode,
+                }),
+                links: ev.chain.nlink,
+                mode: ev.f_mode,
+                flags: ev.f_flags,
+            },
+        );
+        runtime.handle_lsm_open(&view);
     }
 
     fn on_rename(&self, ev: &RenameEvent) {
@@ -766,7 +870,28 @@ impl LsmEventSink for LinuxCaptureSink {
             old_basename: &old_basename,
             new_basename: &new_basename,
         };
-        self.runtime.lock().unwrap().handle_lsm_rename(&view);
+        let mut runtime = self.runtime.lock().unwrap();
+        runtime.record_lsm_entry(
+            view.command,
+            ev.hdr.stamp(),
+            Record::Rename {
+                id: Id {
+                    dev: kernel_dev_to_userspace(ev.dev),
+                    inode: ev.inode,
+                },
+                from: Slot::new(
+                    kernel_dev_to_userspace(ev.dev),
+                    ev.old_parent_inode,
+                    view.old_basename,
+                ),
+                to: Slot::new(
+                    kernel_dev_to_userspace(ev.dev),
+                    ev.new_parent_inode,
+                    view.new_basename,
+                ),
+            },
+        );
+        runtime.handle_lsm_rename(&view);
     }
 }
 
@@ -826,7 +951,7 @@ impl LsmEventSink for LoggingSink {
         );
     }
 
-    fn on_create(&self, ev: &CreateEvent) {
+    fn on_create(&self, ev: &CreateEvent, _operation: Operation) {
         let comm = comm_to_string(&ev.hdr.comm);
         let basename = ev.basename_str();
         tracing::info!(
@@ -1297,6 +1422,7 @@ impl LsmReader {
                 if let Some(ev) = decode_unlink(bytes) {
                     sink.on_unlink(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1327,6 +1453,7 @@ impl LsmReader {
                 if let Some(ev) = decode_rmdir(bytes) {
                     sink.on_rmdir(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1357,6 +1484,7 @@ impl LsmReader {
                 if let Some(ev) = decode_release(bytes) {
                     sink.on_release(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1385,6 +1513,7 @@ impl LsmReader {
                 if let Some(ev) = decode_setattr(bytes) {
                     sink.on_setattr(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1413,6 +1542,7 @@ impl LsmReader {
                 if let Some(ev) = decode_mkdir(bytes) {
                     sink.on_mkdir(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1432,15 +1562,17 @@ impl LsmReader {
         sink: Arc<dyn LsmEventSink>,
         idle_sleep: Duration,
         loss_counter: LossMaps,
+        operation: Operation,
     ) -> Self {
         Self::spawn_with_handler(
             "shit-lsm-create",
             create_rb,
             sink,
-            Box::new(|bytes, sink| {
+            Box::new(move |bytes, sink| {
                 if let Some(ev) = decode_create(bytes) {
-                    sink.on_create(&ev);
+                    sink.on_create(&ev, operation);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1472,8 +1604,9 @@ impl LsmReader {
             sink,
             Box::new(|bytes, sink| {
                 if let Some(ev) = decode_mknod(bytes) {
-                    sink.on_create(&ev);
+                    sink.on_create(&ev, Operation::Mknod);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1502,6 +1635,7 @@ impl LsmReader {
                 if let Some(ev) = decode_open(bytes) {
                     sink.on_open(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),
@@ -1530,6 +1664,7 @@ impl LsmReader {
                 if let Some(ev) = decode_rename(bytes) {
                     sink.on_rename(&ev);
                 } else {
+                    DECODE_LOSSES.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         bytes = bytes.len(),
                         first_byte = bytes.first().copied().unwrap_or(0),

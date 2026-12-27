@@ -14,8 +14,10 @@
 //! user accepts the plan. Re-probing right before mutation is the
 //! authoritative answer.
 
+use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::inode::{BlobHash, InodeRef};
 use crate::metadata::FileMetadata;
@@ -32,10 +34,62 @@ impl LiveStateProbe {
 }
 
 impl StateProbe for LiveStateProbe {
+    fn may_alias_paths(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn names_may_alias(&self, dir: &Path) -> bool {
+        !matches!(linux_casefold(dir), Ok(Some(false)))
+    }
+
+    fn same_missing_name(&self, dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
+        let temp_root = Path::new("/tmp");
+        #[cfg(target_os = "linux")]
+        let casefold = linux_casefold(dir)?;
+        #[cfg(target_os = "linux")]
+        if casefold == Some(false) {
+            return Ok(first == second);
+        }
+        if std::fs::metadata(dir)?.dev() != std::fs::metadata(temp_root)?.dev() {
+            return Err(io::Error::other(
+                "no private temporary directory on the same filesystem",
+            ));
+        }
+        let scratch = tempfile::tempdir_in(temp_root)?;
+        #[cfg(target_os = "linux")]
+        if casefold != linux_casefold(scratch.path())? {
+            return Err(io::Error::other(
+                "temporary directory has different filename lookup rules",
+            ));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(scratch.path().join(first))?;
+        match std::fs::symlink_metadata(scratch.path().join(second)) {
+            Ok(_) => Ok(true),
+            Err(err) if absent(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::read_link(path)
+    }
+
     fn stat(&self, path: &Path) -> Option<ProbeStat> {
+        self.checked_stat(path).ok().flatten()
+    }
+
+    fn checked_stat(&self, path: &Path) -> io::Result<Option<ProbeStat>> {
         use std::os::unix::fs::MetadataExt;
 
-        let meta = std::fs::symlink_metadata(path).ok()?;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if absent(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let inode = InodeRef::new(meta.dev(), meta.ino());
         // mtime: MetadataExt gives sec + nsec; combine into i128.
         let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
@@ -56,16 +110,84 @@ impl StateProbe for LiveStateProbe {
             acl: None,
             flags,
         };
-        Some(ProbeStat { inode, meta: fm })
+        Ok(Some(ProbeStat { inode, meta: fm }))
+    }
+
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        match std::fs::metadata(parent) {
+            Ok(meta) => Ok(meta.is_dir().then(|| InodeRef::new(meta.dev(), meta.ino()))),
+            Err(err) if absent(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn content_hash(&self, path: &Path) -> Option<BlobHash> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        hash_file(path).ok()
+        self.checked_content_hash(path).ok().flatten()
     }
+
+    fn checked_content_hash(&self, path: &Path) -> io::Result<Option<BlobHash>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if absent(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_file() {
+            return Ok(None);
+        }
+        hash_file(path).map(Some)
+    }
+
+    fn content_hash_prefix(&self, path: &Path, bytes: u64) -> Option<BlobHash> {
+        self.checked_content_hash_prefix(path, bytes).ok().flatten()
+    }
+
+    fn checked_content_hash_prefix(&self, path: &Path, bytes: u64) -> io::Result<Option<BlobHash>> {
+        use std::io::Read;
+
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut prefix = io::BufReader::new(file).take(bytes);
+        let mut hasher = blake3::Hasher::new();
+        let read = io::copy(&mut prefix, &mut hasher)?;
+        Ok((read == bytes).then(|| BlobHash::from_bytes(*hasher.finalize().as_bytes())))
+    }
+}
+
+fn absent(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_casefold(dir: &Path) -> io::Result<Option<bool>> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(dir)?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: writable statfs buffer and a live directory descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatfs succeeded and populated the buffer.
+    let kind = unsafe { info.assume_init() }.f_type;
+    if kind != libc::EXT4_SUPER_MAGIC && kind != libc::F2FS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let mut flags: libc::c_int = 0;
+    // SAFETY: FS_IOC_GETFLAGS writes the inode flags into the supplied int.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+    Ok(Some(flags & FS_CASEFOLD_FL != 0))
 }
 
 /// M03.x.SETATTR — read BSD/macOS `st_flags` for the path. Linux has

@@ -266,21 +266,7 @@ async fn handle_one(
             })
     };
 
-    // Ack — never block the user's command on journaling. We're
-    // fail-open by design: even if the journal write below errors,
-    // the syscall proceeds.
-    let ack = ShimAck::Allow;
-    let frame = encode_frame(&ack)?;
-    // A write error here means the shim gave up waiting (50ms ack
-    // timeout) and the caller already moved on, often exiting. The
-    // notification was fully received, so journal it anyway; returning
-    // early would silently drop the event (macOS create/overwrite
-    // smokes regressed on this under slow pid resolution).
-    if let Err(e) = stream.write_all(&frame).await {
-        debug!(err = %e, pid = note.pid, "shim ack write failed; ingesting anyway");
-    }
-
-    match resolution {
+    let mut ingest = Some(|| match resolution {
         Resolution::Closed(command) => {
             ingest_late_note(&note, command, ingest_ts, &index, &live_baseline);
         }
@@ -302,6 +288,28 @@ async fn handle_one(
             &blob_store,
             &live_baseline,
         ),
+    });
+    // A caller can issue PostExec as soon as its last syscall returns.
+    // Journal an evidence note before acknowledging it to that caller.
+    if note.obs.is_some()
+        && let Some(ingest) = ingest.take()
+    {
+        ingest();
+    }
+    // Ack ordinary notes before ingesting their pre-images.
+    let ack = ShimAck::Allow;
+    let frame = encode_frame(&ack)?;
+    // A write error here means the shim gave up waiting (50ms ack
+    // timeout) and the caller already moved on, often exiting. The
+    // notification was fully received, so journal it anyway; returning
+    // early would silently drop the event (macOS create/overwrite
+    // smokes regressed on this under slow pid resolution).
+    if let Err(e) = stream.write_all(&frame).await {
+        debug!(err = %e, pid = note.pid, "shim ack write failed; ingesting anyway");
+    }
+
+    if let Some(ingest) = ingest {
+        ingest();
     }
     Ok(())
 }
@@ -623,7 +631,7 @@ fn late_note_left_to_kernel(
     if note.failure.is_some() {
         return false;
     }
-    let path = Path::new(&note.arg);
+    let path = shit_proto::wire_path::decode(&note.arg);
     if !path.is_absolute() {
         return false;
     }
@@ -634,8 +642,8 @@ fn late_note_left_to_kernel(
     }
     let in_command_watch = cfg!(target_os = "linux")
         && create
-        && live_baseline.defer_create_to_kernel(command, path, at);
-    in_command_watch || live_baseline.path_in_watched_subtree(path)
+        && live_baseline.defer_create_to_kernel(command, &path, at);
+    in_command_watch || live_baseline.path_in_watched_subtree(&path)
 }
 
 /// Why a command got a capture-gap refusal from this listener.
@@ -1019,6 +1027,7 @@ pub(crate) fn ingest_notification(
     // A pre-call note of a rename-family call: journal the rows it wrote
     // under the call's id.
     if note.call_id != 0
+        && is_rename_note(&note.syscall)
         && let Some(command) = resolved
         && !ids.is_empty()
     {
@@ -1087,6 +1096,78 @@ fn put(
     Ok(id)
 }
 
+fn is_rename_note(syscall: &str) -> bool {
+    matches!(syscall, "rename" | "renameat" | "renameat2")
+}
+
+fn rename_note_paths(note: &ShimNotification) -> Option<(PathBuf, PathBuf)> {
+    if let Some(obs) = &note.obs
+        && let (Some(from), Some(to)) = (&obs.from, &obs.to)
+    {
+        return Some((
+            shit_proto::wire_path::decode(&from.path),
+            shit_proto::wire_path::decode(&to.path),
+        ));
+    }
+    let (from, to) = note.arg.split_once('\t')?;
+    if to.contains('\t') {
+        return None;
+    }
+    Some((PathBuf::from(from), PathBuf::from(to)))
+}
+
+fn shim_evidence(
+    command: shit_planner::events::CommandId,
+    ts: shit_planner::TimePoint,
+    fact: shit_proto::entry_evidence::Fact<String>,
+) -> CaptureEvent {
+    CaptureEvent {
+        id: EventId(0),
+        command,
+        ts,
+        partial: false,
+        kind: CaptureEventKind::EntryEvidence(fact.map_paths(|path| {
+            shit_planner::events::EvidencePath(shit_proto::wire_path::decode(&path))
+        })),
+    }
+}
+
+fn journal_create_evidence(
+    note: &ShimNotification,
+    command: shit_planner::events::CommandId,
+    ts: shit_planner::TimePoint,
+    index: &Index,
+) -> Option<InodeRef> {
+    use shit_proto::entry_evidence::{Fact, Operation, Phase, State, Tier};
+    let kind = match note.syscall.as_str() {
+        "open_create" => Operation::Create,
+        "mkdir" | "mkdirat" => Operation::Mkdir,
+        _ => return None,
+    };
+    let obs = note.obs.as_ref()?;
+    let to = obs.to.as_ref()?;
+    let id = to.after.id()?;
+    if note.failure.is_some()
+        || obs.phase != Phase::Success
+        || obs.op != kind
+        || !matches!(obs.tier, Tier::Preload | Tier::Dyld)
+        || obs.pid != Some(note.pid)
+        || to.parent.is_none()
+        || to.before != State::Absent
+        || id.inode == 0
+        || !shit_proto::wire_path::decode(&to.path).is_absolute()
+        || to.path != note.arg
+    {
+        return None;
+    }
+    let evidence = shim_evidence(command, ts, Fact::Birth { obs: obs.clone() });
+    if let Err(err) = index.put_event(&evidence) {
+        warn!(%err, %command, "cannot journal successful shim create");
+        return None;
+    }
+    Some(InodeRef::new(id.dev, id.inode))
+}
+
 /// L5 (PR B): journal what a rename-family call did.
 fn journal_rename_outcome(
     note: &ShimNotification,
@@ -1095,6 +1176,7 @@ fn journal_rename_outcome(
     ts: shit_planner::time::TimePoint,
     index: &Index,
 ) {
+    use shit_proto::entry_evidence::{Fact, Operation, Phase, State, Tier};
     let event = CaptureEvent {
         id: EventId(0),
         command,
@@ -1107,7 +1189,29 @@ fn journal_rename_outcome(
             source: InodeRef::new(out.source_dev, out.source_inode),
         },
     };
-    if let Err(e) = index.put_event(&event) {
+    let mut rows = vec![event];
+    if out.errno == 0
+        && is_rename_note(&note.syscall)
+        && let Some(obs) = &note.obs
+        && obs.op == Operation::Rename
+        && obs.phase == Phase::Success
+        && matches!(obs.tier, Tier::Preload | Tier::Dyld)
+        && obs.pid == Some(note.pid)
+        && obs.call_id == Some(note.call_id)
+        && let (Some(from), Some(to)) = (&obs.from, &obs.to)
+        && from.after == State::Absent
+        && let Some(id) = from.before.id()
+        && id.dev == out.source_dev
+        && id.inode == out.source_inode
+        && to.after.id() == Some(id)
+    {
+        rows.push(shim_evidence(
+            command,
+            ts,
+            Fact::Transfer { obs: obs.clone() },
+        ));
+    }
+    if let Err(e) = index.put_event_batch(&rows) {
         warn!(err = %e, pid = note.pid, "shim notify: RenameOutcome journal failed");
     }
 }
@@ -1136,6 +1240,8 @@ fn ingest_note(
         warn_unattributed(note);
         return;
     };
+
+    let created = journal_create_evidence(note, command, ingest_ts, index);
 
     // AU10 — when the shim reported a structured capture failure
     // (canonicalize_path tripping its load-bearing fallback is the
@@ -1304,9 +1410,10 @@ fn ingest_note(
     // record of the same create, and undo would unlink the path twice
     // (the second one a conflict). Outside the root the shim is the only
     // record. The BSD baseline gate below is the same rule for kqueue.
+    let note_path = shit_proto::wire_path::decode(&note.arg);
     let create_in_command_watch = cfg!(target_os = "linux")
         && matches!(note.syscall.as_str(), "open_create" | "mkdir" | "mkdirat")
-        && live_baseline.defer_create_to_kernel(command, Path::new(&note.arg), ingest_ts);
+        && live_baseline.defer_create_to_kernel(command, &note_path, ingest_ts);
     if note.syscall == "open_create" {
         // AR05.1: the shim saw the path absent before an O_CREAT open
         // that then succeeded. On in-watch paths the dir-diff Create event
@@ -1325,7 +1432,7 @@ fn ingest_note(
         // LiveBaseline's cached cwds and suppress when the wire arg
         // falls inside any of them — kqueue dir-diff is
         // authoritative there.
-        if live_baseline.path_in_watched_subtree(Path::new(&note.arg)) || create_in_command_watch {
+        if live_baseline.path_in_watched_subtree(&note_path) || create_in_command_watch {
             debug!(
                 pid = note.pid,
                 syscall = %note.syscall,
@@ -1337,7 +1444,7 @@ fn ingest_note(
         // A relative path would be resolved against the daemon's cwd at
         // undo time; the shim's CaptureRefused marker (if any) is the only
         // record we keep for it.
-        if !Path::new(&note.arg).is_absolute() {
+        if !note_path.is_absolute() {
             debug!(pid = note.pid, arg = %note.arg, "shim notify: relative Create path; dropping");
             return;
         }
@@ -1355,8 +1462,8 @@ fn ingest_note(
             ts: ingest_ts,
             partial: false,
             kind: CaptureEventKind::TreeOp(TreeOp::Create {
-                inode: InodeRef::new(0, 0),
-                path: PathBuf::from(&note.arg),
+                inode: created.unwrap_or_else(|| InodeRef::new(0, 0)),
+                path: note_path.clone(),
                 kind: FileKind::Regular,
                 mode: 0o644,
             }),
@@ -1442,8 +1549,8 @@ fn ingest_note(
             ..
         }) = &note.pre_stat
         && FileKind::from_mode(*mode) == Some(FileKind::Symlink)
-        && let Some((_, to)) = note.arg.split_once('\t')
-        && Path::new(to).is_absolute()
+        && let Some((_, to)) = rename_note_paths(note)
+        && to.is_absolute()
     {
         let event = CaptureEvent {
             id: EventId(0),
@@ -1452,7 +1559,7 @@ fn ingest_note(
             partial: false,
             kind: CaptureEventKind::TreeOp(TreeOp::SymlinkRemoved {
                 target: target.clone(),
-                path: PathBuf::from(to),
+                path: to,
             }),
         };
         if let Err(e) = put(index, ids, &event) {
@@ -1478,9 +1585,19 @@ fn ingest_note(
     // Fall through to journal the TreeOp::Unlink below.
     let racy_unlink = racy_unlink_reason(note, unlink_stat.as_ref());
 
-    let Some(kind) =
+    let kind = if is_rename_note(&note.syscall) {
+        rename_note_paths(note).map(|(from, to)| {
+            CaptureEventKind::TreeOp(TreeOp::Rename {
+                from,
+                to,
+                // rename_calls binds the source reported by the outcome.
+                inode: InodeRef::new(0, 0),
+            })
+        })
+    } else {
         classify_tree_op(&note.syscall, &note.arg).map(|k| apply_unlink_stat(k, unlink_stat))
-    else {
+    };
+    let Some(mut kind) = kind else {
         // Fd-based content syscalls (ftruncate, pwrite, mmap_shared_w)
         // have no path in the wire payload; they need fd→path resolution
         // which is FreeBSD-specific (procstat/kvm). Deferred.
@@ -1539,7 +1656,7 @@ fn ingest_note(
             partial: false,
             kind: CaptureEventKind::CaptureRefused {
                 class: "capture-incomplete".to_string(),
-                path: PathBuf::from(&note.arg),
+                path: note_path.clone(),
                 detail,
             },
         };
@@ -1571,7 +1688,7 @@ fn ingest_note(
     if matches!(
         note.syscall.as_str(),
         "link" | "linkat" | "mkdir" | "mkdirat"
-    ) && (live_baseline.path_in_watched_subtree(Path::new(&note.arg)) || create_in_command_watch)
+    ) && (live_baseline.path_in_watched_subtree(&note_path) || create_in_command_watch)
     {
         debug!(
             pid = note.pid,
@@ -1580,6 +1697,12 @@ fn ingest_note(
             "shim notify: Create path is in-watch; defer to the kernel tier"
         );
         return;
+    }
+
+    if let Some(created) = created
+        && let CaptureEventKind::TreeOp(TreeOp::Create { inode, .. }) = &mut kind
+    {
+        *inode = created;
     }
 
     let event = CaptureEvent {
@@ -1701,7 +1824,7 @@ fn ingest_pre_image_with_source(
         acl: None,
         flags: pre.flags,
     };
-    let path = PathBuf::from(&pre.path);
+    let path = shit_proto::wire_path::decode(&pre.path);
     let event = CaptureEvent {
         id: EventId(0),
         command,
@@ -1720,7 +1843,18 @@ fn ingest_pre_image_with_source(
             source,
         },
     };
-    put(index, ids, &event).map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    let image = put(index, ids, &event).map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    if let Some(observed) = pre.observed {
+        put(
+            index,
+            ids,
+            &CaptureEvent {
+                kind: CaptureEventKind::FilePreImageObservation { image, observed },
+                ..event
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1728,16 +1862,12 @@ fn ingest_pre_image_with_source(
 /// event. Returns `None` for non-TreeOp syscalls — the caller routes
 /// pre-image syscalls separately.
 ///
-/// Inodes are best-effort: for `Rename` we stat the destination
-/// (which is the inode-preserved post-state, so stat-after-syscall
-/// works). For `Unlink` the path is gone by ingest time so we use
-/// `InodeRef::new(0, 0)` as a sentinel — the planner doesn't
-/// require a valid inode for the Unlink-inverse-is-RecreatePath
-/// path.
+/// Unlinks carry a sentinel here. The caller attaches the pre-call stat
+/// before it journals the event.
 fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
     match syscall {
         "unlink" | "unlinkat" | "rmdir" | "unlinkat_dir" => {
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             // G02: shim doesn't carry kind/mode in its notification
             // wire (the shim's notify happens pre-syscall and
             // doesn't fstat). Default to Regular/0o100644, matching
@@ -1758,18 +1888,6 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
                 mode,
             }))
         }
-        "rename" | "renameat" | "renameat2" => {
-            // The shim packs `from\tto` into a single arg field
-            // (see `crates/shit-preload-shim/src/lib.rs` rename
-            // interposer).
-            let (from, to) = arg.split_once('\t')?;
-            let inode = inode_of(to).unwrap_or_else(|| InodeRef::new(0, 0));
-            Some(CaptureEventKind::TreeOp(TreeOp::Rename {
-                from: PathBuf::from(from),
-                to: PathBuf::from(to),
-                inode,
-            }))
-        }
         "mkfifo" | "mkfifoat" => {
             // W09.10.1 — FreeBSD kqueue NOTE_WRITE on the parent dir
             // doesn't fire for FIFO/special-file creation, so the
@@ -1781,7 +1899,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
             // exist at ingest time → inode_of returns None → sentinel
             // (0,0). The executor's TreeOp::Create reverse only uses
             // the path, so the sentinel is fine.
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             let inode = inode_of(arg).unwrap_or_else(|| InodeRef::new(0, 0));
             Some(CaptureEventKind::TreeOp(TreeOp::Create {
                 inode,
@@ -1798,7 +1916,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
             // never touch it. kind=Regular matches the typical
             // hardlink target (links to dirs are forbidden on
             // macOS unless via special privilege).
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             let inode = inode_of(arg).unwrap_or_else(|| InodeRef::new(0, 0));
             Some(CaptureEventKind::TreeOp(TreeOp::Create {
                 inode,
@@ -1813,7 +1931,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
             // that return EEXIST no longer fabricate Create events
             // for pre-existing parent directories. In-watch creates
             // are gated above; this classifies the out-of-watch path.
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             let inode = inode_of(arg).unwrap_or_else(|| InodeRef::new(0, 0));
             Some(CaptureEventKind::TreeOp(TreeOp::Create {
                 inode,
@@ -1831,7 +1949,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
 /// already moved it; the planner handles missing inodes gracefully).
 fn inode_of(path: &str) -> Option<InodeRef> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(shit_proto::wire_path::decode(path)).ok()?;
     Some(InodeRef::new(meta.dev(), meta.ino()))
 }
 
@@ -1882,7 +2000,8 @@ fn build_xattrs_target(
 #[cfg(target_os = "macos")]
 fn read_all_user_xattrs(path: &str) -> BTreeMap<String, Vec<u8>> {
     use std::ffi::CString;
-    let Ok(c_path) = CString::new(path) else {
+    let path = shit_proto::wire_path::decode(path);
+    let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
         return BTreeMap::new();
     };
     // First call sizes the buffer. XATTR_NOFOLLOW so we operate on
@@ -1964,7 +2083,7 @@ fn read_all_user_xattrs(path: &str) -> BTreeMap<String, Vec<u8>> {
 
 #[cfg(target_os = "freebsd")]
 fn read_all_user_xattrs(path: &str) -> BTreeMap<String, Vec<u8>> {
-    crate::xattr::read_user_xattrs_at_path(std::path::Path::new(path))
+    crate::xattr::read_user_xattrs_at_path(&shit_proto::wire_path::decode(path))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
@@ -2088,6 +2207,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         }
     }
 
@@ -2655,6 +2775,7 @@ mod tests {
                 call_id: 0,
                 outcome: None,
                 command_key: None,
+                obs: None,
             };
             let frame = shit_proto::encode_shim_frame(&note).unwrap();
             s.write_all(&frame).unwrap();
@@ -2714,6 +2835,7 @@ mod tests {
             bytes: b"hello".to_vec(),
             xattr: None,
             flags: 0,
+            observed: None,
         };
         let reserved_ts = TimePoint::new(777, 42);
         ingest_pre_image(
@@ -2793,6 +2915,7 @@ mod tests {
                 bytes: Vec::new(),
                 xattr: None,
                 flags: 7,
+                observed: None,
             }),
             extra_pre_images: Vec::new(),
             failure: None,
@@ -2800,6 +2923,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let reserved_ts = TimePoint::new(778, 43);
 
@@ -2873,6 +2997,7 @@ mod tests {
             bytes: bytes.to_vec(),
             xattr: None,
             flags: 0,
+            observed: None,
         }
     }
 
@@ -2899,6 +3024,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         ingest_notification(
             &note,
@@ -2976,6 +3102,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let fifo = tmp.path().join("p");
         let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
@@ -3043,6 +3170,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let stat = pre_syscall_unlink_stat(&note);
         let (_t, index, blob_store, command) = ingest_fixture("rm link");
@@ -3083,6 +3211,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
             pre_stat: Some(shit_proto::ShimStat {
                 dev: 1,
                 inode: 2,
@@ -3127,6 +3256,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
             pre_stat: Some(shit_proto::ShimStat {
                 dev: 0x803,
                 inode: 77,
@@ -3164,6 +3294,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let (_tmp, index, blob_store, command) = ingest_fixture("rm -rf d");
         ingest_notification(
@@ -3310,6 +3441,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         }
     }
 
@@ -3906,6 +4038,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         for (stat, want_mode) in [
             (

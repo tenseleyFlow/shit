@@ -202,7 +202,12 @@ async fn handle_client(
             }
         }
         CtlRequest::Metrics => CtlResponse::Metrics(metrics_snapshot(&stats, &index)),
-        CtlRequest::Undo(req) => {
+        request @ (CtlRequest::Undo(_) | CtlRequest::UndoPartial(_)) => {
+            let (req, allow_partial) = match request {
+                CtlRequest::Undo(req) => (req, false),
+                CtlRequest::UndoPartial(req) => (req, true),
+                _ => unreachable!(),
+            };
             // AU22 — handle_undo blocks on HelperLinkPrivilegedOpRouter's
             // synchronous mpsc::recv_timeout when a Fifo/Socket mknod
             // restore lands. Daemon's tokio runtime is single-threaded
@@ -221,7 +226,7 @@ async fn handle_client(
             let blob_store = Arc::clone(&blob_store);
             let helper_link = helper_link.as_ref().map(Arc::clone);
             match tokio::task::spawn_blocking(move || {
-                handle_undo(req, &index, &blob_store, helper_link)
+                handle_undo(req, allow_partial, &index, &blob_store, helper_link)
             })
             .await
             {
@@ -656,6 +661,14 @@ impl shit_planner::BlobReader for BlobReaderShim<'_> {
         self.blob_store
             .get(*hash)
             .map_err(|e| shit_planner::BlobReadError::NotFound(format!("{hash:?}: {e}")))
+    }
+
+    fn verify(&self, hash: &shit_planner::BlobHash) -> Result<(), shit_planner::BlobReadError> {
+        self.blob_store
+            .stat(hash)
+            .map_err(|e| shit_planner::BlobReadError::NotFound(format!("{hash:?}: {e}")))?
+            .ok_or_else(|| shit_planner::BlobReadError::NotFound(hash.to_string()))?;
+        Ok(())
     }
 }
 
@@ -1122,6 +1135,28 @@ impl shit_planner::executor::InverseOpExecutor for MultiTierExecutor<'_> {
             || self.shell_state_executor.supports(op)
     }
 
+    fn verify_sources(&self, op: &shit_planner::InverseOp) -> Result<(), String> {
+        self.file_executor.verify_sources(op)
+    }
+
+    fn execute_in_request(
+        &self,
+        op: &shit_planner::InverseOp,
+        dry_run: bool,
+        policy: shit_planner::ConflictPolicy,
+        staging: &shit_planner::executors::file::StagingDirectories,
+    ) -> (
+        shit_planner::ExecutionOutcome,
+        Option<shit_planner::InodeRef>,
+    ) {
+        if self.file_executor.supports(op) {
+            self.file_executor
+                .execute_in_request(op, dry_run, policy, staging)
+        } else {
+            (self.execute(op, dry_run, policy), None)
+        }
+    }
+
     fn execute(
         &self,
         op: &shit_planner::InverseOp,
@@ -1387,6 +1422,8 @@ fn capture_event_kind_label(kind: &shit_planner::events::CaptureEventKind) -> &'
         K::CaptureRefused { .. } => "CaptureRefused",
         K::RenameCall { .. } => "RenameCall",
         K::RenameOutcome { .. } => "RenameOutcome",
+        K::EntryEvidence(_) => "EntryEvidence",
+        K::FilePreImageObservation { .. } => "FilePreImageObservation",
     }
 }
 
@@ -1437,13 +1474,13 @@ fn time_point_to_unix_nanos(tp: shit_planner::TimePoint) -> i64 {
 /// commands. Returns a wire-friendly report; the CLI prints it as-is.
 fn handle_undo(
     req: UndoRequest,
+    allow_partial: bool,
     index: &Index,
     blob_store: &BlobStore,
     helper_link: Option<Arc<crate::helper_link::HelperLink>>,
 ) -> CtlResponse {
-    use shit_planner::{
-        ConflictPolicy, FileExecutor, LiveStateProbe, Orchestrator, OutcomeKind, plan,
-    };
+    use shit_planner::orchestrator::{UndoOptions, run_undo_request};
+    use shit_planner::{ConflictPolicy, FileExecutor, LiveStateProbe, OutcomeKind};
 
     let policy = match req.on_conflict {
         ConflictPolicyWire::Abort => ConflictPolicy::Abort,
@@ -1482,7 +1519,7 @@ fn handle_undo(
     let probe = LiveStateProbe::new();
     let reader = BlobReaderShim { blob_store };
 
-    let mut commands_attempted = 0u32;
+    let commands_attempted = commands.len() as u32;
     let mut ops_applied = 0u32;
     let mut ops_skipped = 0u32;
     let mut ops_failed = 0u32;
@@ -1491,11 +1528,7 @@ fn handle_undo(
     let mut detail_lines: Vec<String> = Vec::new();
     let mut refusal_lines: Vec<String> = Vec::new();
 
-    use shit_planner::PlannerStore;
-    for cmd in commands {
-        commands_attempted += 1;
-        let events = index.events_for_command(cmd.command);
-        let undo_plan = plan(cmd.clone(), &events, &probe, index);
+    let executor_for = |cmd: &shit_planner::CommandRecord| {
         // AR06.1: per-command executor so the shell-state runner
         // can be wired with the session-specific precmd-queue
         // path. Other tier executors are cheap stateless wrappers
@@ -1528,7 +1561,7 @@ fn handle_undo(
         let priv_router = crate::priv_op_router::EitherRouter::from_optional_link(
             helper_link.as_ref().map(Arc::clone),
         );
-        let executor = MultiTierExecutor {
+        MultiTierExecutor {
             file_executor: FileExecutor::with_privileged_router(&reader, priv_router),
             package_executor: shit_planner::executors::PackageExecutor::new(PrivilegedPkgRunner),
             service_executor: shit_planner::executors::ServiceExecutor::new(PrivilegedSvcRunner),
@@ -1544,9 +1577,49 @@ fn handle_undo(
             ),
             gh_executor: shit_planner::executors::gh::GhExecutor::new(DaemonGhRunner),
             shell_state_executor: shell_state_exec,
-        };
-        let orch = Orchestrator::new(&executor, &probe).with_paths_filter(paths_filter.clone());
-        let report = orch.run(&undo_plan, req.dry_run, policy);
+        }
+    };
+
+    let commands = commands.into_iter().map(|cmd| {
+        use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
+        let events = index
+            .checked_events_for_command(cmd.command)
+            .unwrap_or_else(|err| {
+                vec![CaptureEvent {
+                    id: EventId(0),
+                    command: cmd.command,
+                    ts: crate::server::next_ts(),
+                    partial: false,
+                    kind: CaptureEventKind::CaptureRefused {
+                        class: shit_planner::COMMAND_CAPTURE_GAP.to_string(),
+                        path: cmd.cwd.clone(),
+                        detail: format!("cannot read command events: {err}"),
+                    },
+                }]
+            });
+        (cmd, events)
+    });
+    let reports = run_undo_request(
+        commands,
+        index,
+        &reader,
+        &probe,
+        executor_for,
+        &UndoOptions {
+            dry_run: req.dry_run,
+            policy,
+            paths_filter,
+            allow_partial,
+        },
+    );
+    for report in reports {
+        detail_lines.extend(
+            report
+                .plan_summary
+                .notes
+                .iter()
+                .map(|note| format!("note: {note}")),
+        );
         for rec in &report.records {
             match rec.outcome_kind {
                 OutcomeKind::Applied | OutcomeKind::WouldApply => {
@@ -1573,7 +1646,11 @@ fn handle_undo(
                     if matches!(rec.op, shit_planner::InverseOp::Refuse { .. }) {
                         ops_refused += 1;
                         if let Some(d) = rec.detail.as_deref() {
-                            let cmd_str = cmd.cmd_string.as_deref().unwrap_or("<unknown command>");
+                            let cmd_str = report
+                                .plan_summary
+                                .cmd_string
+                                .as_deref()
+                                .unwrap_or("<unknown command>");
                             refusal_lines.push(format!("`{cmd_str}` -> {d}"));
                         }
                     } else {
@@ -1585,10 +1662,19 @@ fn handle_undo(
                         // by --paths, conflict-skip) stay silent here
                         // — their detail is either obvious from
                         // context or already surfaced elsewhere.
-                        if matches!(rec.op, shit_planner::InverseOp::ShellStateRestore { .. })
-                            && let Some(d) = rec.detail.as_deref()
-                        {
-                            detail_lines.push(format!("shell-state: {d}"));
+                        if let Some(d) = rec.detail.as_deref() {
+                            match rec.op {
+                                _ if allow_partial => {
+                                    detail_lines.push(format!("left undone: {:?} — {d}", rec.op));
+                                }
+                                shit_planner::InverseOp::ShellStateRestore { .. } => {
+                                    detail_lines.push(format!("shell-state: {d}"));
+                                }
+                                shit_planner::InverseOp::RemoveBornDir { .. } => {
+                                    detail_lines.push(format!("directory cleanup skipped: {d}"));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }

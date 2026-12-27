@@ -110,12 +110,13 @@ fn touches(op: &InverseOp) -> Vec<TouchKey> {
     let mut out = Vec::new();
     match op {
         InverseOp::Rename { from, to, .. } => {
-            out.push(TouchKey::Path(from.clone()));
-            out.push(TouchKey::Path(to.clone()));
+            out.push(TouchKey::Subtree(from.clone()));
+            out.push(TouchKey::Subtree(to.clone()));
         }
         InverseOp::RestoreContent { path, inode, .. }
         | InverseOp::RestoreMetadata { path, inode, .. }
-        | InverseOp::RestoreFlags { path, inode, .. } => {
+        | InverseOp::RestoreFlags { path, inode, .. }
+        | InverseOp::FileExtendWithInode { path, inode, .. } => {
             out.push(TouchKey::Path(path.clone()));
             out.push(TouchKey::Inode(*inode));
         }
@@ -128,11 +129,11 @@ fn touches(op: &InverseOp) -> Vec<TouchKey> {
             ..
         }
         | InverseOp::EnsureDir { path, .. }
+        | InverseOp::Unlink { path }
         | InverseOp::RemoveBornDir { path } => {
             out.push(TouchKey::Subtree(path.clone()));
         }
-        InverseOp::Unlink { path }
-        | InverseOp::RecreatePath { path, .. }
+        InverseOp::RecreatePath { path, .. }
         | InverseOp::CreateSymlink { path, .. }
         | InverseOp::FileExtend { path, .. } => {
             out.push(TouchKey::Path(path.clone()));
@@ -283,6 +284,13 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(nodes[0].cohort, 0);
         assert_eq!(nodes[1].cohort, 1);
+    }
+
+    #[test]
+    fn unlink_child_precedes_unlink_of_its_parent() {
+        let mut nodes = [unlink("/born/child"), unlink("/born")];
+        assert_eq!(assign_cohorts(&mut nodes), 2);
+        assert!(nodes[0].cohort < nodes[1].cohort);
     }
 
     #[test]

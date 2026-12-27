@@ -138,8 +138,16 @@ pub struct HelperLink {
 /// after which no marker can arrive.
 #[derive(Debug, Default)]
 struct UnwatchState {
-    waiters: std::collections::HashMap<CommandId, tokio::sync::oneshot::Sender<()>>,
+    waiters: std::collections::HashMap<CommandId, UnwatchWaiter>,
     closed: bool,
+}
+
+pub(crate) type EntryFacts = Vec<shit_proto::entry_evidence::Fact<String>>;
+
+#[derive(Debug)]
+struct UnwatchWaiter {
+    tx: tokio::sync::oneshot::Sender<EntryFacts>,
+    facts: Option<EntryFacts>,
 }
 
 type UnwatchWaiters = std::sync::Mutex<UnwatchState>;
@@ -157,14 +165,14 @@ pub enum UnwatchError {
 
 /// Receiver half of the close barrier for one command.
 pub struct PendingUnwatch {
-    rx: tokio::sync::oneshot::Receiver<()>,
+    rx: tokio::sync::oneshot::Receiver<EntryFacts>,
 }
 
 impl PendingUnwatch {
     /// Wait for the helper's `UnwatchTreeFlushed` marker.
-    pub async fn wait(self, timeout: std::time::Duration) -> Result<(), UnwatchError> {
+    pub async fn wait(self, timeout: std::time::Duration) -> Result<EntryFacts, UnwatchError> {
         match tokio::time::timeout(timeout, self.rx).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(facts)) => Ok(facts),
             Ok(Err(_)) => Err(UnwatchError::LinkClosed),
             Err(_) => Err(UnwatchError::Timeout(timeout)),
         }
@@ -185,7 +193,13 @@ impl HelperLink {
             if state.closed {
                 return Err(UnwatchError::LinkClosed);
             }
-            state.waiters.insert(command, tx);
+            state.waiters.insert(
+                command,
+                UnwatchWaiter {
+                    tx,
+                    facts: Some(Vec::new()),
+                },
+            );
         }
         let req = HelperRequest::UnwatchTree {
             session: command.session,
@@ -209,7 +223,7 @@ impl HelperLink {
         command: CommandId,
         pending: PendingUnwatch,
         timeout: std::time::Duration,
-    ) -> Result<(), UnwatchError> {
+    ) -> Result<EntryFacts, UnwatchError> {
         let result = pending.wait(timeout).await;
         if matches!(result, Err(UnwatchError::Timeout(_))) {
             self.pending_unwatch
@@ -244,6 +258,28 @@ impl HelperLink {
         )
     }
 
+    fn buffer_entry_evidence(
+        &self,
+        command: CommandId,
+        fact: shit_proto::entry_evidence::Fact<String>,
+    ) {
+        const MAX_CLOSE_FACTS: usize = 4096;
+
+        let mut state = self
+            .pending_unwatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(waiter) = state.waiters.get_mut(&command)
+            && let Some(facts) = waiter.facts.as_mut()
+        {
+            if facts.len() == MAX_CLOSE_FACTS {
+                waiter.facts = None;
+            } else {
+                facts.push(fact);
+            }
+        }
+    }
+
     fn complete_unwatch(&self, command: CommandId) {
         let waiter = self
             .pending_unwatch
@@ -252,8 +288,8 @@ impl HelperLink {
             .waiters
             .remove(&command);
         match waiter {
-            Some(tx) => {
-                let _ = tx.send(());
+            Some(waiter) => {
+                let _ = waiter.tx.send(waiter.facts.unwrap_or_default());
             }
             None => tracing::debug!(
                 %command,
@@ -806,6 +842,12 @@ async fn dispatch_loop_inner(
             r = recv_task => {
                 match r {
                     Ok(Ok((resp, fd))) => {
+                        if let HelperResponse::EntryEvidence { session, seq, fact } = resp {
+                            if fd.is_none() && link.kernel_tier == "ebpf-lsm" {
+                                link.buffer_entry_evidence(CommandId { session, seq }, fact);
+                            }
+                            continue;
+                        }
                         if let HelperResponse::UnwatchTreeFlushed { session, command_seq } = &resp {
                             link.complete_unwatch(CommandId {
                                 session: *session,
@@ -2803,6 +2845,7 @@ mod tests_dispatch {
                 call_id: 0,
                 outcome: None,
                 command_key: None,
+                obs: None,
             };
             crate::shim_listener::ingest_notification(
                 &gap,

@@ -468,7 +468,17 @@ pub enum CaptureEventKind {
         errno: i32,
         source: InodeRef,
     },
+    EntryEvidence(shit_proto::entry_evidence::Fact<EvidencePath>),
+    /// Producer observation tied to the exact pre-image row it describes.
+    FilePreImageObservation {
+        image: EventId,
+        observed: shit_proto::entry_evidence::ImageObservation,
+    },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EvidencePath(#[serde(with = "crate::path_bytes")] pub PathBuf);
 
 /// Mirror of [`shit_proto::DbEngineWire`] on the planner side so
 /// events can serialize without dragging the wire crate into the
