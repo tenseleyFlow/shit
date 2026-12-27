@@ -37,10 +37,8 @@ GB disk unless `SHIT_TART_DISK_GB` is set. Remove an unused image with
 
 The scripts keep the guest's SSH key, a throwaway `known_hosts` and the
 last guest IP in a work directory. It defaults to
-`tools/macos-tart-vm/work/` (gitignored). Set `SHIT_TART_WORK_DIR` to
-put it elsewhere. The `macos-es` workflow uses `$HOME/.shit-tart-vm`
-so the key survives `actions/checkout`; use the same value by hand on
-the runner host so CI and manual runs share one key:
+`tools/macos-tart-vm/work/` (gitignored). Set `SHIT_TART_WORK_DIR` on
+the Tart host to reuse the same key across worktrees:
 
 ```sh
 export SHIT_TART_WORK_DIR="$HOME/.shit-tart-vm"
@@ -121,29 +119,37 @@ At the host's keyboard (or over Screen Sharing), in Terminal:
 ## Running the ES smokes
 
 ```sh
-# Build, ad-hoc sign the helper with the ES entitlement, and run one
-# smoke as root in the guest.
+# Sync to the guest, build in release mode, sign the helper, and run one smoke.
 tools/macos-tart-vm/run-es-smoke.sh tests/smoke/es-unlink-undo-macos.sh
 ```
+
+`run-es-smoke.sh --guest` runs directly in the guest and accepts
+multiple smoke paths. It builds once into `~/shit/target/release` and
+runs the paths in order. The FSEvents fallback smoke runs as the guest
+user, and the ES smokes run as root. A smoke that reports SKIP fails.
 
 `run-smoke.sh <script>` runs a smoke without the signing step, as the
 guest's `admin` user.
 
 ## The macos-es runner
 
-`.github/workflows/macos-es.yml` runs the ES smokes on a self-hosted
-runner labelled `macos-es`. The runner executes jobs on the host as the
-owner's user, so the workflow has no `pull_request` trigger: fork code
-never runs there. It runs on `workflow_dispatch`, and on pushes to
-`trunk` once the repo variable `MACOS_ES_ENABLED` is `true`. The
-smoke list is `tools/audit/smoke-driver.sh bucket macos-es`: every
-smoke with `SMOKE_RUNNER_HINT: macos-es` and no `EXCLUDED_BY`. A smoke
-that logs SKIP fails there, because this host meets every ES
-precondition.
+`.github/workflows/macos-es.yml` runs on pushes to `trunk` and manual
+dispatches. It targets a self-hosted runner labelled `macos-es` inside
+`shit-m03`. The hosted plan job skips cleanly unless the repo variable
+`MACOS_ES_ENABLED` is `true`. The guest runs the selected smokes serially
+from `tools/audit/smoke-driver.sh bucket macos-es`, reusing the source
+tree and release target in `~/shit`. Avoid syncing or running manual
+builds in that tree while a job is active.
 
 ### Installing the runner
 
-On the host, as the user that owns `~/.tart` and `~/.shit-tart-vm`:
+On the Tart host, start the VM with `tools/macos-tart-vm/boot.sh` and
+connect with `tools/macos-tart-vm/ssh.sh`. Run the following commands in
+the guest as `admin`, with the guest's `admin` login session available
+for the launchd user agent. Obtain the registration token on the host
+from **Settings → Actions → Runners → New self-hosted runner** or with
+`gh api -X POST repos/tenseleyFlow/shit/actions/runners/registration-token --jq .token`.
+Keep the token out of logs and shell history.
 
 ```sh
 mkdir -p ~/actions-runner-shit && cd ~/actions-runner-shit
@@ -151,9 +157,10 @@ curl -sSfLO https://github.com/actions/runner/releases/download/v2.338.2/actions
 shasum -a 256 actions-runner-osx-arm64-2.338.2.tar.gz
 # compare with the SHA in the release notes, then:
 tar xzf actions-runner-osx-arm64-2.338.2.tar.gz
-# token: gh api -X POST repos/tenseleyFlow/shit/actions/runners/registration-token --jq .token
+read -rs runner_token
 ./config.sh --unattended --url https://github.com/tenseleyFlow/shit \
-  --token <token> --name nomad-macos-es --labels macos-es --work _work
+  --token "$runner_token" --name shit-m03-macos-es --labels macos-es --work _work
+unset runner_token
 ./svc.sh install    # writes a launchd user agent in ~/Library/LaunchAgents
 ./svc.sh start
 ./svc.sh status
@@ -163,20 +170,32 @@ Once the runner shows Idle under Settings, Actions, Runners, set the
 repo variable `MACOS_ES_ENABLED` to `true`
 (`gh variable set MACOS_ES_ENABLED --body true --repo tenseleyFlow/shit`).
 
-### Stopping and removing the runner
+### Starting, stopping and removing the runner
+
+Start the guest from the Tart host with `tools/macos-tart-vm/boot.sh`.
+The user agent starts the runner in the guest's login session. Run
+`./svc.sh start` in the guest if the service was stopped manually.
+When nomad sleeps, the guest stops, or the service stops, GitHub can
+queue jobs while `MACOS_ES_ENABLED` is `true`. Before planned downtime,
+set the variable to `false` on the host so new runs skip the plan and
+guest jobs. Already queued jobs wait until the runner is back, GitHub
+times them out, or a maintainer cancels them.
+
+Run these commands in the guest. Obtain the removal token on the host
+with `gh api -X POST repos/tenseleyFlow/shit/actions/runners/remove-token --jq .token`.
 
 ```sh
 cd ~/actions-runner-shit
 ./svc.sh stop        # stop it; ./svc.sh start brings it back
 ./svc.sh uninstall   # remove the launchd agent
-# token: gh api -X POST repos/tenseleyFlow/shit/actions/runners/remove-token --jq .token
-./config.sh remove --token <token>
-gh variable delete MACOS_ES_ENABLED --repo tenseleyFlow/shit
+read -rs runner_token
+./config.sh remove --token "$runner_token"
+unset runner_token
 ```
 
-Then delete `~/actions-runner-shit`. Stopping the runner leaves the
-guest running; `tart stop shit-m03` stops it, and
-`tools/macos-tart-vm/teardown.sh` deletes it.
+You can then remove `~/actions-runner-shit` in the guest and delete
+`MACOS_ES_ENABLED` on GitHub. To shut down the guest, run
+`tools/macos-tart-vm/ssh.sh 'sudo shutdown -h now'` from the host.
 
 ## Scripts
 
@@ -189,8 +208,8 @@ guest running; `tart stop shit-m03` stops it, and
   tooling work dirs.
 - `build-signed.sh` builds `shit-helper` in the guest and ad-hoc signs
   it with `packaging/codesign/macos-entitlements.plist`.
-- `run-es-smoke.sh <script>` builds and signs the helper, builds `shit`
-  and `shitd`, and runs the smoke as root.
+- `run-es-smoke.sh <script>` syncs and runs the release ES smoke setup.
+  Pass `--guest` to run directly in the guest.
 - `run-smoke.sh <script>` syncs, builds and runs a smoke unsigned.
 - `doctor.sh` reports VM state, SIP, guest boot-args, Rust, repo sync
   and whether the helper is built.
