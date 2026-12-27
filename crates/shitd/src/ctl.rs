@@ -326,7 +326,9 @@ async fn handle_gc(req: GcRequest, index: Arc<Index>, blob_store: Arc<BlobStore>
         });
     }
     let join = tokio::task::spawn_blocking(move || {
-        shit_store::run_pass(&index, &blob_store, &config, cancel, 1)
+        let report = shit_store::run_pass(&index, &blob_store, &config, cancel, 1)?;
+        crate::zfs_snap::after_prune(&index);
+        Ok::<_, shit_store::GcError>(report)
     })
     .await;
     match join {

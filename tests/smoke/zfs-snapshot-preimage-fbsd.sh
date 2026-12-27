@@ -159,6 +159,13 @@ sed 's/^/    /' "${SHIT_SMOKE_TMP}/undo.log" >&2
 smoke_log "undo restored both files"
 "${SHIT_BIN}" hook-send session-close --session "${S1}" --sock "${SHIT_HOOK_SOCK}"
 
+# Explicit GC must release a snapshot after pruning its journal entry.
+"${SHIT_BIN}" gc --size-cap 1 > "${SHIT_SMOKE_TMP}/gc.log" 2>&1 \
+    || smoke_fail "explicit gc failed"
+if /sbin/zfs list -H -t snapshot "${SNAP}" >/dev/null 2>&1; then
+    smoke_fail "explicit gc left pruned snapshot ${SNAP}"
+fi
+
 # 5. contrast: read-time only.
 smoke_stop_shitd || smoke_fail "daemon did not stop"
 export SHIT_ZFS_SNAPSHOTS=0
