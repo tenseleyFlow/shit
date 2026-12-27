@@ -292,6 +292,7 @@ pub struct SnapshotManager<Z: ZfsOps = SystemZfs> {
     cap: usize,
     /// Datasets the last snapshot attempt failed on, with the reason.
     denied: Mutex<HashMap<String, (Instant, String)>>,
+    permissions_checked: Mutex<HashMap<String, Instant>>,
     /// Serializes creation and destruction, including the cap check.
     active: Mutex<HashSet<CommandId>>,
     taken: Mutex<HashMap<CommandId, Taken>>,
@@ -305,6 +306,7 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
             identities: state_dir.join("zfs-snapshot-identities"),
             cap: cap.max(1),
             denied: Mutex::new(HashMap::new()),
+            permissions_checked: Mutex::new(HashMap::new()),
             active: Mutex::new(HashSet::new()),
             taken: Mutex::new(HashMap::new()),
         }
@@ -390,6 +392,22 @@ impl<Z: ZfsOps> SnapshotManager<Z> {
                 ));
             }
             Err(e) => return PreImageSource::ReadTime(format!("cannot count zfs snapshots: {e}")),
+        }
+        {
+            let mut checked = self.permissions_checked.lock().unwrap();
+            if !checked
+                .get(&dataset.name)
+                .is_some_and(|at| at.elapsed() < DENIED_RETRY)
+            {
+                if let Err(why) = probe_permissions(&self.zfs, &dataset.name) {
+                    self.denied
+                        .lock()
+                        .unwrap()
+                        .insert(dataset.name, (Instant::now(), why.clone()));
+                    return PreImageSource::ReadTime(why);
+                }
+                checked.insert(dataset.name.clone(), Instant::now());
+            }
         }
         if let Err(e) = self.zfs.snapshot(&id) {
             let why = format!("cannot snapshot {}: {e}", dataset.name);
@@ -664,30 +682,31 @@ pub fn copy_checked(
     Ok(())
 }
 
+/// Test both permissions with a real snapshot. A stable name bounds
+/// failed destroy probes to one snapshot per uid and dataset.
+fn probe_permissions(zfs: &impl ZfsOps, dataset: &str) -> Result<(), String> {
+    // SAFETY: geteuid takes no arguments and has no side effects.
+    let uid = unsafe { libc::geteuid() };
+    let id = SnapshotId {
+        dataset: dataset.to_string(),
+        name: format!("{SNAPSHOT_PREFIX}doctor-{uid}"),
+    };
+    zfs.snapshot(&id).map_err(|e| format!(
+        "cannot create permission probe {id}: {e} (delegate with `zfs allow -u <user> snapshot,destroy,mount {dataset}`)"
+    ))?;
+    zfs.destroy(&id)
+        .map_err(|e| format!("cannot destroy permission probe {id}, which may remain: {e}"))
+}
+
 /// Doctor's view: would a command in `cwd` get snapshot pre-images?
-/// Takes and destroys a probe snapshot, since `zfs allow` output does
-/// not show group or root rights in one place.
 pub fn probe_source(zfs: &impl ZfsOps, cwd: &Path) -> PreImageSource {
     let dataset = match zfs.dataset_for(cwd) {
         Ok(Some(d)) => d,
         Ok(None) => return PreImageSource::ReadTime(format!("{} is not on ZFS", cwd.display())),
         Err(e) => return PreImageSource::ReadTime(format!("zfs list failed: {e}")),
     };
-    let id = SnapshotId {
-        dataset: dataset.name.clone(),
-        name: format!("{SNAPSHOT_PREFIX}doctor-{}", std::process::id()),
-    };
-    if let Err(e) = zfs.snapshot(&id) {
-        return PreImageSource::ReadTime(format!(
-            "cannot snapshot {}: {e} (delegate with `zfs allow -u <user> snapshot,destroy,mount {}`)",
-            dataset.name, dataset.name
-        ));
-    }
-    if let Err(e) = zfs.destroy(&id) {
-        return PreImageSource::ReadTime(format!(
-            "can snapshot {} but not destroy the snapshot: {e}",
-            dataset.name
-        ));
+    if let Err(why) = probe_permissions(zfs, &dataset.name) {
+        return PreImageSource::ReadTime(why);
     }
     let dev = std::fs::metadata(&dataset.mountpoint)
         .map(|m| std::os::unix::fs::MetadataExt::dev(&m))
@@ -718,6 +737,7 @@ mod tests {
         snaps: Mutex<Vec<(SnapshotId, u64)>>,
         next_guid: std::sync::atomic::AtomicU64,
         deny: bool,
+        deny_destroy: bool,
     }
 
     impl FakeZfs {
@@ -727,6 +747,7 @@ mod tests {
                 snaps: Mutex::new(Vec::new()),
                 next_guid: std::sync::atomic::AtomicU64::new(1),
                 deny: false,
+                deny_destroy: false,
             }
         }
         fn names(&self) -> Vec<String> {
@@ -753,13 +774,20 @@ mod tests {
             if self.deny {
                 return Err("permission denied".into());
             }
+            let mut snapshots = self.snaps.lock().unwrap();
+            if snapshots.iter().any(|(snapshot, _)| snapshot == id) {
+                return Err("snapshot already exists".into());
+            }
             let guid = self
                 .next_guid
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.snaps.lock().unwrap().push((id.clone(), guid));
+            snapshots.push((id.clone(), guid));
             Ok(())
         }
         fn destroy(&self, id: &SnapshotId) -> Result<(), String> {
+            if self.deny_destroy {
+                return Err("destroy permission denied".into());
+            }
             let mut s = self.snaps.lock().unwrap();
             let before = s.len();
             s.retain(|(x, _)| x != id);
@@ -1038,5 +1066,28 @@ mod tests {
             probe_source(&z, dir.path()),
             PreImageSource::ReadTime(why) if why.contains("zfs allow")
         ));
+    }
+
+    #[test]
+    fn doctor_and_daemon_both_require_destroy_and_limit_failed_probes() {
+        let dir = tempdir();
+        let mut z = FakeZfs::new(dir.path());
+        z.deny_destroy = true;
+        assert!(matches!(
+            probe_source(&z, dir.path()),
+            PreImageSource::ReadTime(why) if why.contains("cannot destroy permission probe pool/w@shitd-doctor-")
+        ));
+        let m = SnapshotManager::new(z, "0a1b2c3d".into(), 8, dir.path());
+        for seq in 1..=2 {
+            assert!(matches!(
+                m.take(cmd(seq), dir.path()),
+                PreImageSource::ReadTime(_)
+            ));
+            assert!(matches!(
+                probe_source(&m.zfs, dir.path()),
+                PreImageSource::ReadTime(_)
+            ));
+        }
+        assert_eq!(m.zfs.names().len(), 1);
     }
 }
