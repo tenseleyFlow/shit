@@ -11,8 +11,9 @@
 # Lane M2: undo of the SIP-protected /bin/mv under EndpointSecurity.
 #
 # /bin/mv is an Apple platform binary, so the DYLD shim never loads
-# into it. ES AUTH_RENAME is the only capture path. The smoke moves a
-# file into a subdirectory under a new name and checks that
+# into it. Both paths are outside the FSEvents watch root, leaving
+# ES AUTH_RENAME as the capture path. The smoke moves a file into
+# a subdirectory under a new name and checks that
 # `shit undo` puts it back at its old path with the same bytes.
 # Moving over an existing file is es-rename-undo-macos (#279).
 #
@@ -56,23 +57,23 @@ export SHIT_HELPER_BIN="${HELPER_BIN}"
 smoke_start_shitd
 sleep 0.5
 
-SCRATCH="${SHIT_SMOKE_TMP}/scratch"
-mkdir -p "${SCRATCH}/dest"
-SCRATCH="$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${SCRATCH}")"
-SRC="${SCRATCH}/src.txt"
-DST="${SCRATCH}/dest/moved.txt"
+SCRATCH="$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${SHIT_SMOKE_TMP}")"
+WATCH_ROOT="${SCRATCH}/watch"
+mkdir -p "${WATCH_ROOT}" "${SCRATCH}/fixture/dest"
+SRC="${SCRATCH}/fixture/src.txt"
+DST="${SCRATCH}/fixture/dest/moved.txt"
 printf 'mv canary %s\n' "$(date -u +%s)" >"${SRC}"
 WANT="$(shasum -a 256 "${SRC}" | awk '{print $1}')"
 
 SESSION="$(/usr/bin/python3 -c 'import uuid; print(uuid.uuid4())')"
 SEQ=1
 PID="$$"
-cd "${SCRATCH}"
+cd "${WATCH_ROOT}"
 
 "${SHIT_BIN}" hook-send session-open --session "${SESSION}" --pid "${PID}" \
     --shell bash --tty /dev/null --sock "${SHIT_HOOK_SOCK}"
 "${SHIT_BIN}" hook-send pre-exec --session "${SESSION}" --seq "${SEQ}" \
-    --pid "${PID}" --cwd "${SCRATCH}" --shell bash --sock "${SHIT_HOOK_SOCK}"
+    --pid "${PID}" --cwd "${WATCH_ROOT}" --shell bash --sock "${SHIT_HOOK_SOCK}"
 sleep 0.5
 
 smoke_log "/bin/mv ${SRC} ${DST}"
@@ -82,7 +83,25 @@ sleep 0.5
 "${SHIT_BIN}" hook-send post-exec --session "${SESSION}" --seq "${SEQ}" \
     --exit-code 0 --sock "${SHIT_HOOK_SOCK}"
 
-smoke_wait_for_event "discriminant = 'TreeOpRename'" 1 10
+smoke_wait_for_event "seq = ${SEQ} AND discriminant = 'TreeOpRename'" 1 10
+"${SHIT_BIN}" show "${SESSION}:${SEQ}" --json >"${SHIT_SMOKE_TMP}/rename-events.json"
+/usr/bin/python3 - "${SHIT_SMOKE_TMP}/rename-events.json" "${SRC}" "${DST}" <<'PY' \
+    || smoke_fail "the tracked command did not journal the ES rename"
+import json
+import sys
+
+report, source, destination = sys.argv[1:]
+with open(report) as journal:
+    events = json.load(journal)["data"]["events"]
+for event in events:
+    if event["kind_label"] == "TreeOp":
+        rename = json.loads(event["kind_json"]).get("Rename")
+        if rename is not None and (rename["from"], rename["to"]) == (source, destination):
+            break
+else:
+    sys.exit(f"missing rename {source} -> {destination}")
+PY
+smoke_log "EndpointSecurity rename journaled for both paths outside the watch root"
 [ ! -e "${SRC}" ] || smoke_fail "src.txt should be gone after /bin/mv"
 [ -f "${DST}" ] || smoke_fail "dest/moved.txt should exist after /bin/mv"
 
