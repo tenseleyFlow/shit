@@ -111,20 +111,30 @@ def sequence_cases(tier):
     return cases
 
 
-# Cases that would give a result known-failures.json does not list in more than
-# 2% of their runs, by the estimate of stability.py. The CI set leaves them out;
-# the full set and the comparison of two builds keep them.
-UNSTABLE = frozenset((
-    "ebpf-lsm/mixed/hook/off/19",
-    "ebpf-lsm/mixed/static/off/19",
-    "ebpf-lsm/pip-shape/hook/off/0",
-    "ebpf-lsm/dir-churn/hook/off/19",
-    "ebpf-lsm/repeat-path/hook/off/19",
-    "ebpf-lsm/uncaptured-step/hook/off/19",
-    "ebpf-lsm/uncaptured-step/preload/off/19",
-    "ebpf-lsm/uncaptured-step.3/preload/off/19",
-    "ebpf-lsm/uncaptured-step.3.last/preload/off/19",
-))
+def load_runs(path):
+    """Reads {case: {"runs": ..., "once": ...}}, as stability.py --write writes it:
+    the saved runs of trunk, and how many had a result that no other run had."""
+    cases = json.loads(path.read_text())
+    for case, entry in cases.items():
+        known = case.split("/")[0] in TIERS and set(entry) == {"runs", "once"}
+        if not known or not 0 <= entry["once"] <= entry["runs"] > 0:
+            raise ValueError(f"invalid run counts of {case!r}")
+    return cases
+
+
+# The chance that a run of the CI set, which has one run of each case, may have
+# of a result known-failures.json does not list.
+CI_LIMIT = 0.02
+
+
+def unstable_cases(runs):
+    """Cases above the limit. A single run says nothing about the next one."""
+    return frozenset(case for case, n in runs.items() if n["runs"] > 1 and n["once"] / n["runs"] > CI_LIMIT)
+
+
+# The CI set leaves these out; the full set and the comparison of two builds
+# keep them.
+UNSTABLE = unstable_cases(load_runs(HERE / "trunk-runs.json"))
 
 
 def in_ci_shape(case):

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import stability
-from scoreboard import SUITES, TIERS, UNSTABLE, OutcomeResult, VaryingResult
+from scoreboard import SUITES, TIERS, UNSTABLE, OutcomeResult, VaryingResult, in_ci_shape, load_runs, unstable_cases
 from stability import Estimate, clean_run
 
 
@@ -58,34 +58,53 @@ class EstimateTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def run_tool(self, rows):
+    def run_tool(self, rows, *options):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
             output = io.StringIO()
-            with mock.patch.object(sys, "argv", ["stability.py", tmp]), contextlib.redirect_stdout(output):
+            with mock.patch.object(sys, "argv", ["stability.py", *options, tmp]), contextlib.redirect_stdout(output):
                 return stability.main(), output.getvalue()
 
     def test_an_unstable_case_may_not_stay_in_the_ci_set(self):
-        stable, moved = "ebpf-lsm/create/hook/off/19", "ebpf-lsm/pip-shape/hook/off/0"
+        stable = "ebpf-lsm/create/hook/off/19"
+        moved = min(case.id for case in SUITES["all"]("ebpf-lsm") if case.id in UNSTABLE)
         self.assertEqual(self.run_tool(right(10, case=stable))[0], 0)
         status, output = self.run_tool(right(9, case=stable) + wrong(A, case=stable))
         self.assertEqual(status, 1)
-        self.assertIn(f"{stable} is above 2% and in the CI set", output)
+        self.assertIn(f"{stable} is above 2% by these results, but not by trunk-runs.json", output)
         self.assertIn(f"{stable} has 1 run(s) that the catalog does not list", output)
         _, output = self.run_tool(right(9, case=moved) + wrong(A, case=moved))
-        self.assertNotIn("in the CI set", output)
+        self.assertNotIn("above 2%", output)
         self.assertIn(f"| `{moved}` | 10 | 2 | 1 | 10.0% |", output)
+
+    def test_writes_the_counts_it_then_checks(self):
+        case = "ebpf-lsm/create/hook/off/19"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runs.json"
+            _, output = self.run_tool(right(9, case=case) + wrong(A, case=case), "--write", str(path))
+            self.assertEqual(load_runs(path), {case: {"runs": 10, "once": 1}})
+            self.assertEqual(unstable_cases(load_runs(path)), {case})
+            self.assertNotIn("above 2%", output)
+            # A case that never varied is written too: its number of runs matters.
+            self.run_tool(right(10, case=case), "--write", str(path))
+            self.assertEqual(load_runs(path), {case: {"runs": 10, "once": 0}})
+            self.assertEqual(unstable_cases(load_runs(path)), frozenset())
+            for entry in ({"runs": 10}, {"runs": 1, "once": 2}, {"runs": 0, "once": 0}, {"runs": 10, "once": -1}):
+                path.write_text(json.dumps({case: entry}))
+                with self.subTest(entry=entry), self.assertRaises(ValueError):
+                    load_runs(path)
 
 
 class CiSetTest(unittest.TestCase):
     def test_moved_cases_stay_in_the_full_and_compare_sets(self):
         def ids(suite):
             return {case.id for tier in TIERS for case in SUITES[suite](tier)}
-        self.assertTrue(UNSTABLE)
+        moved = [case.id for case in SUITES["all"]("ebpf-lsm") if in_ci_shape(case) and case.id in UNSTABLE]
+        self.assertTrue(moved)
         self.assertEqual(UNSTABLE & ids("ci"), set())
         for suite in ("all", "compare"):
             self.assertLessEqual(UNSTABLE, ids(suite))
-        self.assertEqual(len(SUITES["ci"]("ebpf-lsm")), 377 - len(UNSTABLE))
+        self.assertEqual(len(SUITES["ci"]("ebpf-lsm")), 377 - len(moved))
         self.assertEqual(len(SUITES["ci"]("fanotify-perm")), 377)
 
 
