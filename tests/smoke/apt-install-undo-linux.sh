@@ -70,6 +70,13 @@ export SHIT_HELPER_BIN="${HELPER_BIN}"
 # pure userspace, widely available in the apt repos. If already
 # installed, remove first for a clean baseline.
 TARGET_PKG="jq"
+# The runner image can carry an older dependency (libjq1) than the archive
+# serves. The measured install would then upgrade it, and undo cannot
+# downgrade to a version the mirror dropped (#281). Install once before the
+# baseline so dependencies are current and the measured command only adds
+# the target.
+${PRIV} DEBIAN_FRONTEND=noninteractive apt-get install -y "${TARGET_PKG}" \
+    >/dev/null 2>&1 || true
 if dpkg-query -s "${TARGET_PKG}" >/dev/null 2>&1; then
     smoke_log "${TARGET_PKG} already installed; removing for clean baseline"
     ${PRIV} DEBIAN_FRONTEND=noninteractive apt-get remove -y "${TARGET_PKG}" \
