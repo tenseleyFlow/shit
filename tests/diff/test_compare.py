@@ -200,6 +200,12 @@ class AllowFileTest(unittest.TestCase):
             with self.subTest(content=content), self.assertRaises(ValueError):
                 self.load(content)
 
+    def test_the_repository_file_only_accepts_refusals_without_the_preload_library(self):
+        allowed = load_allowed(compare.HERE / "accepted-changes.json")
+        self.assertIn(("ebpf-lsm/carried-replace/hook/off/0", "refused"), allowed)
+        for case, kind in allowed:
+            self.assertEqual((case.split("/")[0], case.split("/")[2], kind), ("ebpf-lsm", "hook", "refused"))
+
     def test_reports_entries_that_were_not_needed(self):
         result = judge(rows("exact", 1), rows("exact", 1))
         self.assertIn("Allowed but not seen", "\n".join(report([result], {(CASE, "refused"): 320}, 0.2)))

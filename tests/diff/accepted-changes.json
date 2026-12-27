@@ -1,1 +1,17 @@
-{}
+{
+  "320": {
+    "note": "D-50: refused on the R11a stack without the preload library, for lack of creation facts, until R11b",
+    "refused": [
+      "ebpf-lsm/implicit/hook/off/0",
+      "ebpf-lsm/implicit-split/hook/off/0",
+      "ebpf-lsm/carried-replace/hook/off/0",
+      "ebpf-lsm/directory-atomic-split/hook/off/0",
+      "ebpf-lsm/r3-case-image/hook/off/0",
+      "ebpf-lsm/r3-case-deep-image/hook/off/0",
+      "ebpf-lsm/r3-nested-image/hook/off/0",
+      "ebpf-lsm/r3-back-image/hook/off/0",
+      "ebpf-lsm/r3-reuse/hook/off/0",
+      "ebpf-lsm/r3-reuse-split/hook/off/0"
+    ]
+  }
+}
