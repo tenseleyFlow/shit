@@ -204,7 +204,7 @@ You can then remove `~/actions-runner-shit` in the guest and delete
 - `ssh.sh` wraps `ssh` with the per-VM key and a throwaway
   `known_hosts`. Arguments go to ssh.
 - `sync.sh` rsyncs the repo to `/Users/admin/shit` in the guest,
-  without `target/`, `vendor/`, `.docs/`, `.refs/`, `.git/` and the VM
+  without `target/`, `vendor/`, `.docs/`, `.refs/`, `.git` and the VM
   tooling work dirs.
 - `build-signed.sh` builds `shit-helper` in the guest and ad-hoc signs
   it with `packaging/codesign/macos-entitlements.plist`.
