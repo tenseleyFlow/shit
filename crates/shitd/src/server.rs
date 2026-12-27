@@ -90,15 +90,16 @@ impl ClosingCommands {
         // arrived before this ctl request may still be queued.
         tokio::task::yield_now().await;
         let targets = self.snapshot();
-        if targets.is_empty() {
-            return 0;
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
+        self.wait_for(&targets, tokio::time::Instant::now() + timeout)
+            .await
+    }
+
+    async fn wait_for(&self, targets: &[CommandId], deadline: tokio::time::Instant) -> usize {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.any_of(&targets) {
+            if !self.any_of(targets) {
                 return 0;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -375,6 +376,69 @@ fn finalize_post_exec(
         map.forget(command);
     }
     ctx.closing.finish(command);
+}
+
+fn finish_session_close(
+    ctx: &CloseCtx,
+    session: uuid::Uuid,
+    at: TimePoint,
+    commands_without_post_exec: Vec<CommandId>,
+) {
+    let Some(link) = ctx.helper_link.clone() else {
+        close_session_row(&ctx.index, session, at);
+        return;
+    };
+    let post_exec_closes: Vec<_> = ctx
+        .closing
+        .snapshot()
+        .into_iter()
+        .filter(|command| command.session == session)
+        .collect();
+    if post_exec_closes.is_empty() && commands_without_post_exec.is_empty() {
+        close_session_row(&ctx.index, session, at);
+        return;
+    }
+    let pending_unwatches: Vec<_> = commands_without_post_exec
+        .into_iter()
+        .map(|command| (command, link.begin_unwatch_tree(command)))
+        .collect();
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        // Share one helper deadline across the whole session. Leave the
+        // hook consumer available to other sessions during the flush.
+        let deadline = tokio::time::Instant::now() + UNWATCH_FLUSH_TIMEOUT;
+        for (command, pending) in pending_unwatches {
+            let result = match pending {
+                Ok(pending) => {
+                    link.wait_unwatch(
+                        command,
+                        pending,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(facts) => journal_closed_entry_evidence(&ctx, command, facts),
+                Err(e) => warn!(%command, err = %e, "helper flush failed during session close"),
+            }
+            if let Some(map) = ctx.watch_ready.as_ref() {
+                map.forget(command);
+            }
+        }
+        let pending = ctx.closing.wait_for(&post_exec_closes, deadline).await;
+        if pending > 0 {
+            warn!(%session, pending, "command close was still pending at session close");
+        }
+        close_session_row(&ctx.index, session, at);
+    });
+}
+
+fn close_session_row(index: &Index, session: uuid::Uuid, at: TimePoint) {
+    if let Err(e) = index.close_session(session, at) {
+        warn!(err = %e, "close_session failed");
+    }
 }
 
 /// L5 (review of #232, item 1): record the root a kernel tier will watch
@@ -670,14 +734,13 @@ async fn handle(
             close_ctx
                 .live_baseline
                 .close_session_watches(session, shim_cut);
-            for command in active.remove_session(session) {
+            let commands_without_post_exec = active.remove_session(session);
+            for &command in &commands_without_post_exec {
                 if let Some(shim) = shim_drain {
                     shim.seal(command, shim_cut);
                 }
             }
-            if let Err(e) = index.close_session(session, ts) {
-                warn!(err = %e, "close_session failed");
-            }
+            finish_session_close(close_ctx, session, ts, commands_without_post_exec);
         }
     }
     debug!(?msg, "decoded frame");
