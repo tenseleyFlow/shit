@@ -1657,6 +1657,9 @@ fn handle_undo(
                         // context or already surfaced elsewhere.
                         if let Some(d) = rec.detail.as_deref() {
                             match rec.op {
+                                _ if allow_partial => {
+                                    detail_lines.push(format!("left undone: {:?} — {d}", rec.op));
+                                }
                                 shit_planner::InverseOp::ShellStateRestore { .. } => {
                                     detail_lines.push(format!("shell-state: {d}"));
                                 }

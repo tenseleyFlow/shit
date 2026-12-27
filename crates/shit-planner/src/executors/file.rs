@@ -234,7 +234,7 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         {
             return (ExecutionOutcome::Failed { err }, None);
         }
-        let (outcome, inode) = if let InverseOp::RestoreContent { path, blob, .. } = op {
+        let (outcome, mut inode) = if let InverseOp::RestoreContent { path, blob, .. } = op {
             match self.restore_content_inner(path, blob) {
                 Ok(inode) => (ExecutionOutcome::Applied, Some(inode)),
                 Err(err) => (ExecutionOutcome::Failed { err }, None),
@@ -247,6 +247,17 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
             ExecutionOutcome::Applied | ExecutionOutcome::AppliedWithNote { .. }
         ) {
             match op {
+                InverseOp::RecreatePath {
+                    path,
+                    kind: crate::FileKind::Directory,
+                    ..
+                } => {
+                    inode = fs::symlink_metadata(path)
+                        .ok()
+                        .filter(fs::Metadata::is_dir)
+                        .map(|metadata| InodeRef::new(metadata.dev(), metadata.ino()));
+                    staging.keep(path);
+                }
                 InverseOp::EnsureDir { path, .. } | InverseOp::RecreatePath { path, .. } => {
                     staging.keep(path)
                 }

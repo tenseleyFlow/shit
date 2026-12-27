@@ -805,6 +805,85 @@ fn cargo_transfer_uses_the_removed_source_parent_binding() {
 }
 
 #[test]
+fn staged_transfer_family_restores_each_selected_command_range() {
+    let cases = [
+        (1, 1, "same", "none", false),
+        (2, 1, "same", "outside", false),
+        (3, 3, "same", "none", false),
+        (2, 1, "next", "none", false),
+        (2, 2, "next", "outside", false),
+        (3, 3, "next", "none", true),
+        (1, 1, "next", "outside", true),
+        (3, 3, "later", "outside", false),
+        (3, 2, "later", "none", true),
+        (2, 2, "never", "inside", false),
+    ];
+    for (files, depth, removal, alias, remake) in cases {
+        for allow_partial in [false, true] {
+            let mut sim = Sim::new();
+            sim.seed_dir("g", 0o755);
+            sim.seed_dir("out", 0o750);
+            for index in 0..files {
+                if index % 2 == 0 {
+                    sim.seed_file(&format!("out/dest-{index}"), b"original", 0o640);
+                }
+            }
+            let before = sim.snapshot();
+            let dirs = &['p', 'q', 'r'][..depth];
+            let mut paths = Vec::new();
+            let mut path = "g".to_owned();
+            for dir in dirs {
+                path.push('/');
+                path.push(*dir);
+                sim.recorded_mkdir(&path);
+                paths.push(path.clone());
+            }
+            for index in 0..files {
+                let dir = &paths[index % depth];
+                let src = format!("{dir}/file-{index}");
+                sim.recorded_write(&src, &[index as u8]);
+                if index == 0 && alias != "none" {
+                    let target = if alias == "inside" {
+                        "g/p/alias"
+                    } else {
+                        "g/alias"
+                    };
+                    std::fs::hard_link(sim.p(&src), sim.p(target)).unwrap();
+                    journal_diff(&mut sim, target, FileKind::Regular);
+                }
+                sim.recorded_move(&src, &format!("out/dest-{index}"), RenameImage::Shim);
+            }
+            let mut splits = Vec::new();
+            if matches!(removal, "next" | "later") {
+                splits.push(sim.events.len());
+            }
+            if removal == "later" {
+                sim.recorded_write("unrelated", b"newer command");
+                splits.push(sim.events.len());
+            }
+            if removal != "never" {
+                let held = remake.then(|| std::fs::File::open(sim.p("g/p")).unwrap());
+                sim.rm_rf("g/p");
+                if remake {
+                    sim.recorded_mkdir("g/p");
+                }
+                drop(held);
+            }
+            check_birth_requests_with_options(
+                &sim,
+                &splits,
+                &before,
+                true,
+                UndoOptions {
+                    allow_partial,
+                    ..UndoOptions::default()
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn split_rmdir_requires_the_transfer_that_used_the_directory() {
     let mut sim = Sim::new();
     sim.seed_file("original", b"existing entry", 0o640);

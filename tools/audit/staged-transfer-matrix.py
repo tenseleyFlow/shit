@@ -190,6 +190,11 @@ def worker(case, mode, output, build):
 
     if case.removal == "outside":
         mutate(case, 0)
+        removed = str(stage_paths(case)[0])
+        for state in checkpoints:
+            for name in list(state):
+                if name == removed or name.startswith(removed + "/"):
+                    del state[name]
     post = snapshot(tree)
     target = case.recorded - case.request
     expected = checkpoints[target]

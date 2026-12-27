@@ -190,6 +190,7 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
     let mut prepared = Vec::new();
     let mut commands: Vec<_> = commands.into_iter().collect();
     pair_temporary_parent_removals(&mut commands, &state);
+    let mut newer_left_undone = false;
     for (command, events) in commands {
         let executor = executor_for(&command);
         let plan = crate::plan::plan_for_paths(
@@ -201,7 +202,22 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
         );
         let orch =
             Orchestrator::new(&executor, probe).with_paths_filter(options.paths_filter.clone());
-        let preflight = orch.prepare(&plan, &mut state, options.policy, Dispatch::Serial);
+        let preflight = if newer_left_undone {
+            Preflight::left_undone(&plan, "a newer command was left undone")
+        } else if options.allow_partial {
+            let preflight = orch.prepare_partial(&plan, &mut state, options.policy, &events);
+            newer_left_undone = options.policy != ConflictPolicy::Force && preflight.has_blockers();
+            preflight
+        } else {
+            orch.prepare(
+                &plan,
+                &mut state,
+                options.policy,
+                Dispatch::Serial,
+                &events,
+                &BTreeMap::new(),
+            )
+        };
         prepared.push((plan, executor, preflight));
     }
 
@@ -229,6 +245,7 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
             &dispatch_state,
             options.dry_run,
             options.policy,
+            options.allow_partial,
         );
         // If a file operation diverged from its projection, an older plan
         // can no longer assume the stated starting tree.
@@ -236,7 +253,26 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
         reports.push(report);
         if diverged {
             reports.extend(prepared.filter_map(|(plan, _, preflight)| {
-                preflight.refusal_report(&plan, options.dry_run, options.policy)
+                if options.allow_partial {
+                    let records = plan
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, node)| {
+                            preflight.records[index].clone().unwrap_or_else(|| {
+                                skipped_record(index, &node.op, "a newer command was left undone")
+                            })
+                        })
+                        .collect();
+                    Some(ExecutionReport {
+                        plan_summary: PlanSummary::from_plan(&plan),
+                        records,
+                        dry_run: options.dry_run,
+                        policy: options.policy,
+                    })
+                } else {
+                    preflight.refusal_report(&plan, options.dry_run, options.policy)
+                }
             }));
             break;
         }
@@ -258,6 +294,29 @@ struct Preflight {
     file_effects: Vec<usize>,
     restored_by_op: BTreeMap<usize, InodeRef>,
     restores_required_by_guard: BTreeMap<(usize, usize), InodeRef>,
+    parents_required_by_guard: BTreeMap<(usize, usize), InodeRef>,
+}
+
+fn directory_removals(events: &[CaptureEvent]) -> BTreeMap<&std::path::Path, Option<InodeRef>> {
+    use crate::events::{CaptureEventKind, TreeOp};
+    let mut removals = BTreeMap::new();
+    for event in events.iter().filter(|event| !event.partial) {
+        if let CaptureEventKind::TreeOp(TreeOp::Unlink {
+            path,
+            inode,
+            kind: crate::FileKind::Directory,
+            mode,
+        }) = &event.kind
+            && inode.inode != 0
+            && crate::FileKind::from_mode(*mode) == Some(crate::FileKind::Directory)
+        {
+            removals
+                .entry(path.as_path())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(*inode));
+        }
+    }
+    removals
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +355,28 @@ fn content_dependency(nodes: &[PlanNode], index: usize) -> Option<usize> {
 }
 
 impl Preflight {
+    fn has_blockers(&self) -> bool {
+        self.records
+            .iter()
+            .flatten()
+            .any(|record| matches!(record.op, InverseOp::Refuse { .. }))
+            || self.conflicts.iter().flatten().any(|conflict| {
+                matches!(conflict, Conflict::Hard { .. } | Conflict::Phantom { .. })
+            })
+    }
+
+    fn left_undone(plan: &UndoPlan, reason: &str) -> Self {
+        Self {
+            records: plan
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| Some(skipped_record(index, &node.op, reason)))
+                .collect(),
+            conflicts: vec![None; plan.nodes.len()],
+            ..Self::default()
+        }
+    }
     fn refusal_report(
         &self,
         plan: &UndoPlan,
@@ -335,6 +416,33 @@ impl Preflight {
                     && self.file_effects.binary_search(&r.op_index).is_err()
             })
     }
+}
+
+fn skipped_record(op_index: usize, op: &InverseOp, reason: &str) -> ExecutionRecord {
+    ExecutionRecord {
+        op_index,
+        op: op.clone(),
+        tier: op.tier(),
+        outcome_kind: OutcomeKind::Skipped,
+        detail: Some(reason.into()),
+    }
+}
+
+fn bindings_for(plan: &UndoPlan, index: usize) -> impl Iterator<Item = &std::path::Path> {
+    let op = &plan.nodes[index].op;
+    let other = match op {
+        InverseOp::Rename { from, .. } | InverseOp::CreateHardlink { source: from, .. } => {
+            Some(from.as_path())
+        }
+        _ => None,
+    };
+    [op.primary_path(), other].into_iter().flatten().chain(
+        plan.entry_guards
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .map(|guard| guard.path.as_path()),
+    )
 }
 
 fn refusal_record(
@@ -428,6 +536,8 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         state: &mut ProjectedState<'_>,
         policy: ConflictPolicy,
         dispatch: Dispatch,
+        events: &[CaptureEvent],
+        suppressed: &BTreeMap<usize, ExecutionRecord>,
     ) -> Preflight {
         let mut preflight = Preflight {
             records: vec![None; plan.nodes.len()],
@@ -435,9 +545,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             ..Preflight::default()
         };
         let mut abort_at = plan.nodes.len();
+        let removals = directory_removals(events);
         for (op_index, node) in plan.nodes.iter().enumerate() {
             let op = &node.op;
             if self.filtered_out(op) {
+                continue;
+            }
+            if let Some(record) = suppressed.get(&op_index) {
+                preflight.records[op_index] = Some(record.clone());
                 continue;
             }
             if let InverseOp::Refuse {
@@ -498,7 +613,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 .get(&op_index)
                 .into_iter()
                 .flatten()
-                .find_map(|guard| verify_entry_guard(state, guard, None).err())
+                .find_map(|guard| verify_entry_guard(state, guard, None, None).err())
             {
                 preflight.records[op_index] = Some(refusal_record(
                     op_index,
@@ -516,10 +631,15 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 .enumerate()
             {
                 if !matches!(guard.expected, EntryBinding::Absent)
-                    && let Ok(Some(projected)) = state.content_restore_inode(&guard.path)
+                    && let Ok(Some(projected)) = state.restored_entry_inode(&guard.path)
                 {
                     preflight
                         .restores_required_by_guard
+                        .insert((op_index, guard_index), projected);
+                }
+                if let Ok(Some(projected)) = state.recreated_parent_inode(&guard.path) {
+                    preflight
+                        .parents_required_by_guard
                         .insert((op_index, guard_index), projected);
                 }
             }
@@ -676,6 +796,18 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 }
                 _ => {}
             }
+            let directory_lifetime = match op {
+                InverseOp::RecreatePath {
+                    path,
+                    kind: crate::FileKind::Directory,
+                    ..
+                } if matches!(state.checked_stat(path), Ok(None)) => removals
+                    .get(path.as_path())
+                    .copied()
+                    .flatten()
+                    .map(|inode| (path, inode)),
+                _ => None,
+            };
             if let Err(err) = state.apply(op) {
                 preflight.records[op_index] = Some(refusal_record(
                     op_index,
@@ -691,8 +823,71 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             {
                 preflight.restored_by_op.insert(op_index, projected);
             }
+            if let Some((path, captured)) = directory_lifetime
+                && let Ok(Some(projected)) = state.note_recreated_directory(path, captured)
+            {
+                preflight.restored_by_op.insert(op_index, projected);
+            }
         }
         preflight
+    }
+
+    fn prepare_partial(
+        &self,
+        plan: &UndoPlan,
+        state: &mut ProjectedState<'_>,
+        policy: ConflictPolicy,
+        events: &[CaptureEvent],
+    ) -> Preflight {
+        let checkpoint = state.clone();
+        let mut suppressed = BTreeMap::new();
+        loop {
+            let preflight =
+                self.prepare(plan, state, policy, Dispatch::Serial, events, &suppressed);
+            let blocked_before = suppressed.len();
+            let mut protected = Vec::new();
+            for (index, record) in preflight.records.iter().enumerate() {
+                if let Some(record) = record
+                    && matches!(record.op, InverseOp::Refuse { .. })
+                {
+                    suppressed.insert(index, record.clone());
+                    protected.extend(bindings_for(plan, index));
+                }
+            }
+            loop {
+                let snapshot = suppressed.len();
+                for (index, node) in plan.nodes.iter().enumerate() {
+                    if !suppressed.contains_key(&index)
+                        && !self.filtered_out(&node.op)
+                        && bindings_for(plan, index).any(|path| {
+                            protected.iter().any(|protected| {
+                                path.starts_with(protected) || protected.starts_with(path)
+                            })
+                        })
+                    {
+                        suppressed.insert(
+                            index,
+                            skipped_record(index, &node.op, "depends on a refused inverse"),
+                        );
+                        if plan.entry_guards.contains_key(&index)
+                            || matches!(
+                                node.op,
+                                InverseOp::Rename { .. } | InverseOp::CreateHardlink { .. }
+                            )
+                        {
+                            protected.extend(bindings_for(plan, index));
+                        }
+                    }
+                }
+                if snapshot == suppressed.len() {
+                    break;
+                }
+            }
+            if suppressed.len() == blocked_before {
+                return preflight;
+            }
+            *state = checkpoint.clone();
+        }
     }
 
     /// Run the plan with cohort-level parallelism (DR-14 / S12.12).
@@ -724,7 +919,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         P: Sync,
     {
         let mut state = ProjectedState::new(self.probe).with_blobs(self.executor.restore_blobs());
-        let preflight = self.prepare(plan, &mut state, policy, Dispatch::Parallel);
+        let preflight = self.prepare(
+            plan,
+            &mut state,
+            policy,
+            Dispatch::Parallel,
+            &[],
+            &BTreeMap::new(),
+        );
         if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }
@@ -894,7 +1096,27 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                         } else {
                             None
                         };
-                        verify_entry_guard(self.probe, guard, actual).err()
+                        let parent = if let Some(projected) = preflight
+                            .parents_required_by_guard
+                            .get(&(op_index, guard_index))
+                        {
+                            let Some(parent) = dispatch_state
+                                .restored
+                                .lock()
+                                .unwrap()
+                                .get(projected)
+                                .copied()
+                            else {
+                                return Some(format!(
+                                    "{}: the parent directory was not restored",
+                                    guard.path.display()
+                                ));
+                            };
+                            Some(parent)
+                        } else {
+                            None
+                        };
+                        verify_entry_guard(self.probe, guard, actual, parent).err()
                     })
         {
             return ExecutionRecord {
@@ -958,12 +1180,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             &mut ProjectedState::new(self.probe).with_blobs(self.executor.restore_blobs()),
             policy,
             Dispatch::Serial,
+            &[],
+            &BTreeMap::new(),
         );
         if let Some(report) = preflight.refusal_report(plan, dry_run, policy) {
             return report;
         }
         let dispatch_state = DispatchState::default();
-        let report = self.run_prepared(plan, &preflight, &dispatch_state, dry_run, policy);
+        let report = self.run_prepared(plan, &preflight, &dispatch_state, dry_run, policy, false);
         dispatch_state.staging.finish();
         report
     }
@@ -975,6 +1199,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         dispatch_state: &DispatchState,
         dry_run: bool,
         policy: ConflictPolicy,
+        allow_partial: bool,
     ) -> ExecutionReport {
         let plan_summary = PlanSummary::from_plan(plan);
         let mut records: Vec<ExecutionRecord> = Vec::with_capacity(plan.nodes.len());
@@ -1001,13 +1226,24 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                     ?outcome_kind,
                     "orchestrator: abort policy reached; halting remainder of plan"
                 );
-                records.extend(
-                    preflight.records[op_index + 1..]
-                        .iter()
-                        .flatten()
-                        .filter(|record| matches!(record.op, InverseOp::Refuse { .. }))
-                        .cloned(),
-                );
+                records.extend(plan.nodes.iter().enumerate().skip(op_index + 1).filter_map(
+                    |(index, node)| {
+                        if allow_partial {
+                            Some(preflight.records[index].clone().unwrap_or_else(|| {
+                                skipped_record(
+                                    index,
+                                    &node.op,
+                                    "an earlier inverse failed or conflicted",
+                                )
+                            }))
+                        } else {
+                            preflight.records[index]
+                                .as_ref()
+                                .filter(|record| matches!(record.op, InverseOp::Refuse { .. }))
+                                .cloned()
+                        }
+                    },
+                ));
                 break;
             }
         }
@@ -1025,10 +1261,11 @@ fn verify_entry_guard(
     probe: &dyn StateProbe,
     guard: &EntryGuard,
     restored: Option<crate::InodeRef>,
+    restored_parent: Option<InodeRef>,
 ) -> Result<(), String> {
     let path = &guard.path;
     let check = || -> std::io::Result<bool> {
-        if probe.checked_parent_identity(path)? != Some(guard.parent) {
+        if probe.checked_parent_identity(path)? != Some(restored_parent.unwrap_or(guard.parent)) {
             return Ok(false);
         }
         let entry = probe.checked_stat(path)?;

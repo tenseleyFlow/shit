@@ -286,6 +286,7 @@ fn plan_inner(
                     expected: EntryBinding::Absent,
                 }),
         );
+        guards.extend(transfer.aliases.iter().cloned());
         if let Some(image) = transfer.restore {
             emit_displaced_image(
                 &mut nodes,
@@ -299,6 +300,16 @@ fn plan_inner(
             nodes.push(PlanNode {
                 op: InverseOp::Unlink {
                     path: transfer.to.clone(),
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        }
+        for alias in &transfer.aliases {
+            entry_guards.insert(nodes.len(), vec![alias.clone()]);
+            nodes.push(PlanNode {
+                op: InverseOp::Unlink {
+                    path: alias.path.clone(),
                 },
                 cohort: 0,
                 conflict: None,
@@ -326,6 +337,23 @@ fn plan_inner(
     //      already-gone file). No user-meaningful change to undo.
     //      Skip all three inverses entirely.
     let mut class = classify_replace_paths(&live, probe);
+    for path in &shim_births.reopened_directories {
+        class.transient_paths.remove(path);
+        class.atomic_replace_paths.remove(path);
+    }
+    for (unlink, reason) in &shim_births.unbound_alias_removals {
+        if live.iter().any(|row| {
+            row.id == *unlink
+                && event_path(row)
+                    .is_some_and(|path| !class.hardlink_dead_to_source.contains_key(path))
+        }) {
+            class.dropped_events.remove(unlink);
+            class
+                .refused_unlinks
+                .entry(*unlink)
+                .or_insert(reason.clone());
+        }
+    }
     // FreeBSD observes an in-watch chflags twice: the shim's pre-state
     // snapshot and kqueue's before/after MetadataChange. Pair each helper
     // event with at most one earlier shim event and drop the shim copy so
@@ -417,8 +445,18 @@ fn plan_inner(
     // this pass every node would land in cohort 0 and the parallel
     // path would race conflicting ops on the same path/inode.
     crate::cohort::assign_cohorts(&mut nodes);
-    let blocked_by_transfer =
+    let mut blocked_by_transfer =
         blocked_transfer_inverses(&live, &shim_births.refused, &nodes, &entry_guards);
+    if !shim_births.unbound_alias_removals.is_empty() {
+        blocked_by_transfer.extend(blocked_transfer_inverses(
+            &live,
+            &shim_births.unbound_alias_removals,
+            &nodes,
+            &entry_guards,
+        ));
+        blocked_by_transfer.sort_unstable();
+        blocked_by_transfer.dedup();
+    }
 
     UndoPlan {
         command,
@@ -444,6 +482,26 @@ fn blocked_transfer_inverses(
         if let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }) = &event.kind {
             paths.extend([from.as_path(), to.as_path()]);
             inodes.extend(Some(*inode).filter(|inode| inode.inode != 0));
+        } else if let CaptureEventKind::TreeOp(
+            TreeOp::Unlink { path, .. } | TreeOp::Create { path, .. },
+        ) = &event.kind
+        {
+            paths.insert(path);
+        }
+    }
+    for event in events {
+        match &event.kind {
+            CaptureEventKind::TreeOp(TreeOp::Create { path, inode, .. })
+                if inodes.contains(inode) =>
+            {
+                paths.insert(path);
+            }
+            CaptureEventKind::TreeOp(TreeOp::Link { target, source })
+                if inodes.contains(source) =>
+            {
+                paths.insert(target);
+            }
+            _ => {}
         }
     }
     if paths.is_empty() {
@@ -488,7 +546,16 @@ fn blocked_transfer_inverses(
                 // Moving a binding, or giving it another name, spreads the
                 // dependency to both endpoints. A plain ancestor operation
                 // is skipped without blocking unrelated siblings.
-                if by_inode || other.is_some() {
+                if by_inode
+                    || other.is_some()
+                    || matches!(
+                        op,
+                        InverseOp::RecreatePath {
+                            kind: FileKind::Directory,
+                            ..
+                        } | InverseOp::EnsureDir { .. }
+                    )
+                {
                     paths.extend(operands);
                 }
             }
