@@ -339,7 +339,7 @@ impl SnapshotBlobs {
             .and_then(|m| m.snapshot_for(command))
             .ok_or_else(|| {
                 not_found(format!(
-                    "{hash:?}: the zfs snapshot that held {} was released",
+                    "{hash:?}: the zfs snapshot that holds {} is unavailable",
                     path.display()
                 ))
             })?;
@@ -352,6 +352,27 @@ mod tests {
     use super::*;
     use shit_capture::zfs_snapshot::SnapshotId;
     use shit_planner::time::TimePoint;
+
+    #[test]
+    fn unresolved_snapshot_lookup_reports_that_the_source_is_unavailable() {
+        let blobs = SnapshotBlobs::default();
+        let hash = BlobHash::from_bytes([7; 32]);
+        blobs.by_hash.lock().unwrap().insert(
+            hash,
+            (
+                CommandId {
+                    session: uuid::Uuid::nil(),
+                    seq: 1,
+                },
+                PathBuf::from("/watched/file"),
+            ),
+        );
+        let err = blobs.copy_to(&hash, &mut std::io::sink()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("snapshot that holds /watched/file is unavailable")
+        );
+    }
 
     #[test]
     fn logical_watch_root_resolves_to_the_physical_directory_with_the_reported_identity() {
