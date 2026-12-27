@@ -90,14 +90,16 @@ df -h /
 ```
 
 Check the host's free space before provisioning and builds. Stop work
-if it drops below 8 GiB. Measure allocated VM disk space with
-`du -sh "$FBSD_VM_WORK_DIR"`. The directory budget is 14 GiB.
+if it drops below 8 GiB. Measure allocated VM disk space in bytes with
+`du -s -B1 "$FBSD_VM_WORK_DIR"`. The directory budget is 14 GB.
 
 For a fresh VM, check the forwarding port with
 `ss -lnt "( sport = :$FBSD_VM_SSH_PORT )"`. If it is taken, select a
 free port for the new VM. hasu supplies QEMU and writable `/dev/kvm`.
 Use Nix to supply the seed ISO tool and save the clean disks before
-syncing and building:
+syncing and building. The stock image runs `freebsd-update` on first
+boot, so SSH can take several minutes. Watch
+`$FBSD_VM_WORK_DIR/vm.log` from another hasu session.
 
 ```sh
 nix-shell -p xorriso --run 'tools/freebsd-vm/provision.sh'
