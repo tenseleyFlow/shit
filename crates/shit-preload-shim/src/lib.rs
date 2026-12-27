@@ -1706,6 +1706,64 @@ mod policy {
         gap: Option<shit_proto::ShimFailure>,
     }
 
+    #[cfg(target_os = "freebsd")]
+    pub(super) struct GeneratedEntry {
+        parent: Option<shit_proto::entry_evidence::Id>,
+        begin: Option<u64>,
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub(super) fn generated_entry_begin(template: &str) -> Option<GeneratedEntry> {
+        if idle(template) {
+            return None;
+        }
+        let (path, failure) = entry_or_raw(template, "template");
+        if should_skip_path(&path) {
+            return None;
+        }
+        let parent = failure
+            .is_none()
+            .then(|| entry_note::parent_at(&decode_path(&path)))
+            .flatten();
+        Some(GeneratedEntry {
+            parent,
+            begin: entry_note::monotonic_ns(),
+        })
+    }
+
+    #[cfg(target_os = "freebsd")]
+    impl GeneratedEntry {
+        fn resolve(
+            self,
+            actual: &str,
+        ) -> (
+            PendingCreate,
+            Option<shit_proto::entry_evidence::Endpoint<String>>,
+            Option<u64>,
+        ) {
+            let (path, failure) = entry_or_raw(actual, "path");
+            // libc selected this name in a successful exclusive create. The
+            // absence comes from that call, and the parent comes from the
+            // template before libc ran. finish_birth checks the result.
+            let before = self
+                .parent
+                .map(|parent| shit_proto::entry_evidence::Endpoint {
+                    path: path.clone(),
+                    parent: Some(parent),
+                    before: State::Absent,
+                    after: State::Unknown,
+                });
+            (PendingCreate { path, gap: failure }, before, self.begin)
+        }
+
+        pub(super) fn file_created(self, actual: &str, fd: libc::c_int, flags: libc::c_int) {
+            let (created, before, begin) = self.resolve(actual);
+            if !should_skip_path(&created.path) {
+                write_open_end(Some(created), fd, before, begin, flags);
+            }
+        }
+    }
+
     /// True for opens that can change a file's bytes or create it.
     /// `O_TMPFILE` creates no name (a later `linkat` is its own event).
     pub fn is_write_open(flags: libc::c_int) -> bool {

@@ -129,7 +129,7 @@ fn identity(meta: &Metadata) -> Identity {
     }
 }
 
-fn parent_at(path: &Path) -> Option<Id> {
+pub(super) fn parent_at(path: &Path) -> Option<Id> {
     let meta = symlink_metadata(path.parent()?).ok()?;
     meta.is_dir().then(|| stat_id(&meta))
 }

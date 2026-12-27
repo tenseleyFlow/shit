@@ -10,7 +10,103 @@ use std::cell::Cell;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
-core::arch::global_asm!(".symver fopen, fopen@FBSD_1.0");
+core::arch::global_asm!(
+    ".symver fopen, fopen@FBSD_1.0",
+    ".symver mkstemp, mkstemp@FBSD_1.0",
+    ".symver mkostemp, mkostemp@FBSD_1.3",
+    ".symver mkstemps, mkstemps@FBSD_1.0",
+    ".symver mkostemps, mkostemps@FBSD_1.3",
+);
+
+macro_rules! real {
+    ($name:ident, $ty:ty) => {{
+        static SYMBOL: OnceLock<usize> = OnceLock::new();
+        let addr = policy::with_saved_errno(|| {
+            next::lookup(&SYMBOL, concat!(stringify!($name), "\0").as_bytes())
+        });
+        if addr == 0 {
+            None
+        } else {
+            // SAFETY: this is the next definition of the corresponding libc symbol.
+            Some(unsafe { std::mem::transmute::<usize, $ty>(addr) })
+        }
+    }};
+}
+
+type Mkstemp = unsafe extern "C" fn(*mut c_char) -> c_int;
+type MkstempWithInt = unsafe extern "C" fn(*mut c_char, c_int) -> c_int;
+type Mkostemps = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
+
+fn temp_file(template: *mut c_char, flags: c_int, call: impl FnOnce() -> c_int) -> c_int {
+    let capture = policy::with_saved_errno(|| {
+        policy::generated_entry_begin(&entry_note::wire_path(template))
+    });
+    let fd = call();
+    if fd >= 0
+        && let Some(capture) = capture
+    {
+        policy::with_saved_errno(|| {
+            capture.file_created(
+                &entry_note::wire_path(template),
+                fd,
+                flags | O_RDWR | O_CREAT | O_EXCL,
+            );
+        });
+    }
+    fd
+}
+
+/// # Safety
+/// `template` must satisfy the libc `mkstemp` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
+    let Some(real) = real!(mkstemp, Mkstemp) else {
+        return no_symbol(-1);
+    };
+    temp_file(template, 0, || unsafe { real(template) })
+}
+
+/// # Safety
+/// `template` must satisfy the libc `mkostemp` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkostemp(template: *mut c_char, flags: c_int) -> c_int {
+    let Some(real) = real!(mkostemp, MkstempWithInt) else {
+        return no_symbol(-1);
+    };
+    temp_file(template, flags, || unsafe { real(template, flags) })
+}
+
+/// # Safety
+/// `template` and `suffix_len` must satisfy the libc `mkstemps` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkstemps(template: *mut c_char, suffix_len: c_int) -> c_int {
+    let Some(real) = real!(mkstemps, MkstempWithInt) else {
+        return no_symbol(-1);
+    };
+    temp_file(template, 0, || unsafe { real(template, suffix_len) })
+}
+
+/// # Safety
+/// `template` and `suffix_len` must satisfy the libc `mkostemps` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkostemps(
+    template: *mut c_char,
+    suffix_len: c_int,
+    flags: c_int,
+) -> c_int {
+    let Some(real) = real!(mkostemps, Mkostemps) else {
+        return no_symbol(-1);
+    };
+    temp_file(template, flags, || unsafe {
+        real(template, suffix_len, flags)
+    })
+}
+
+fn no_symbol<T>(failure: T) -> T {
+    // SAFETY: set_errno writes the calling thread's errno slot.
+    unsafe { policy::set_errno(libc::ENOSYS) };
+    failure
+}
 
 /// Classify known characters for capture. Unknown modes go to libc untouched.
 fn observed_fopen_flags(mode: &[u8]) -> Option<c_int> {
@@ -40,16 +136,11 @@ fn observed_fopen_flags(mode: &[u8]) -> Option<c_int> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut FILE {
     type Fopen = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut FILE;
-    static SYMBOL: OnceLock<usize> = OnceLock::new();
     // SAFETY: __error returns the calling thread's errno slot.
     let errno = unsafe { *libc::__error() };
-    let addr = next::lookup(&SYMBOL, b"fopen\0");
-    if addr == 0 {
-        unsafe { policy::set_errno(libc::ENOSYS) };
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the next fopen symbol has the C signature above.
-    let real: Fopen = unsafe { std::mem::transmute(addr) };
+    let Some(real) = real!(fopen, Fopen) else {
+        return no_symbol(std::ptr::null_mut());
+    };
     let Some(mode_text) = (!mode.is_null()).then(|| unsafe { CStr::from_ptr(mode).to_bytes() })
     else {
         unsafe { policy::set_errno(errno) };
@@ -136,5 +227,57 @@ mod tests {
         });
         assert!(notes.is_empty());
         assert!(!path.exists());
+    }
+
+    fn check_temp_file(suffix: &str, cloexec: bool, create: impl FnOnce(*mut c_char) -> c_int) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("entry.XXXXXX{suffix}"));
+        let mut template = CString::new(path.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        let notes = test_capture::capture(|| {
+            let fd = create(template.as_mut_ptr().cast());
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: fd was returned by the successful creator.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
+                cloexec
+            );
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        });
+        let actual = CStr::from_bytes_until_nul(&template).unwrap();
+        assert!(actual.to_bytes().ends_with(suffix.as_bytes()));
+        let actual_path = std::path::Path::new(std::ffi::OsStr::from_bytes(actual.to_bytes()));
+        assert!(actual_path.is_file());
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(notes[0].syscall, "open_create");
+        assert_eq!(notes[0].arg.as_bytes(), actual.to_bytes());
+        assert!(notes[0].obs.is_some());
+    }
+
+    #[test]
+    fn mkstemp_reports_the_generated_birth() {
+        check_temp_file("", false, |template| unsafe { mkstemp(template) });
+    }
+
+    #[test]
+    fn mkostemp_reports_the_generated_birth_and_keeps_flags() {
+        check_temp_file("", true, |template| unsafe {
+            mkostemp(template, O_CLOEXEC)
+        });
+    }
+
+    #[test]
+    fn mkstemps_reports_the_generated_birth_and_keeps_the_suffix() {
+        check_temp_file(".suffix", false, |template| unsafe {
+            mkstemps(template, 7)
+        });
+    }
+
+    #[test]
+    fn mkostemps_reports_the_generated_birth_and_keeps_flags_and_suffix() {
+        check_temp_file(".suffix", true, |template| unsafe {
+            mkostemps(template, 7, O_CLOEXEC)
+        });
     }
 }
