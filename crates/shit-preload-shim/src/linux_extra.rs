@@ -81,7 +81,7 @@ fn path_open(path: *const c_char, flags: c_int, call: impl Fn(c_int) -> c_int) -
     policy::write_open(
         "open",
         flags,
-        || policy::OpenTarget::Path(cstr_to_string(path)),
+        || policy::OpenTarget::Path(super::entry_note::wire_path(path)),
         call,
     )
 }
@@ -96,7 +96,7 @@ fn at_open(
     policy::write_open(
         "openat",
         flags,
-        || policy::OpenTarget::At(dirfd, cstr_to_string(path)),
+        || policy::OpenTarget::At(dirfd, super::entry_note::wire_path(path)),
         call,
     )
 }
@@ -239,18 +239,15 @@ creat_open!(creat64);
 /// libc `mkdir` contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
-    let raw = cstr_to_string(path);
-    let target = (!policy::idle(&raw)).then(|| policy::canonicalize_or_raw(&raw, "path"));
-    let rc = match real!("mkdir", MkdirFn) {
-        Some(f) => unsafe { f(path, mode) },
-        None => sys::mkdirat(libc::AT_FDCWD, path, mode),
-    };
-    if rc == 0
-        && let Some((resolved, failure)) = target
-    {
-        policy::notify_create_resolved("mkdir", &resolved, failure);
-    }
-    rc
+    policy::mkdir_create(
+        "mkdir",
+        libc::AT_FDCWD,
+        &super::entry_note::wire_path(path),
+        || match real!("mkdir", MkdirFn) {
+            Some(f) => unsafe { f(path, mode) },
+            None => sys::mkdirat(libc::AT_FDCWD, path, mode),
+        },
+    )
 }
 
 /// `mkdirat(2)`: resolve against the dirfd first, notify after success.
@@ -259,30 +256,15 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
 /// libc `mkdirat` contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
-    let raw = cstr_to_string(path);
-    let target = if policy::idle(&raw) {
-        policy::AtResolution::Nothing
-    } else {
-        policy::resolve_at_for_notify(dirfd, &raw, "path")
-    };
-    let rc = match real!("mkdirat", MkdirAtFn) {
-        Some(f) => unsafe { f(dirfd, path, mode) },
-        None => sys::mkdirat(dirfd, path, mode),
-    };
-    if rc == 0 {
-        match target {
-            policy::AtResolution::Resolved(abs) => {
-                policy::notify_create_resolved("mkdirat", &abs, None)
-            }
-            policy::AtResolution::Failed(raw, failure) => {
-                policy::notify_create_resolved("mkdirat", &raw, Some(failure))
-            }
-            // The parent was missing before the call; it cannot have
-            // succeeded, but there is nothing to key either way.
-            policy::AtResolution::Nothing => {}
-        }
-    }
-    rc
+    policy::mkdir_create(
+        "mkdirat",
+        dirfd,
+        &super::entry_note::wire_path(path),
+        || match real!("mkdirat", MkdirAtFn) {
+            Some(f) => unsafe { f(dirfd, path, mode) },
+            None => sys::mkdirat(dirfd, path, mode),
+        },
+    )
 }
 
 /// `rmdir(2)`: resolve and stat the target first, notify only after the
@@ -327,6 +309,46 @@ mod tests {
         assert_eq!(notes[0].syscall, "open_create");
         assert_eq!(notes[0].arg, p.to_str().unwrap());
         assert!(notes[0].pre_image.is_none());
+    }
+
+    #[test]
+    fn exclusive_open_binds_the_raw_name_and_descriptor() {
+        use shit_proto::entry_evidence::{Id, Operation, Phase, State};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"raw-\xff");
+        let path = dir.join(name);
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let notes = test_capture::capture(|| {
+            let fd = unsafe { open64(c_path.as_ptr(), O_WRONLY | O_CREAT | libc::O_EXCL, 0o644) };
+            assert!(fd >= 0);
+            unsafe { libc::close(fd) };
+        });
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        let obs = notes[0].obs.as_ref().expect("create evidence");
+        let to = obs.to.as_ref().unwrap();
+        let stat = std::fs::symlink_metadata(&path).unwrap();
+        let parent = std::fs::symlink_metadata(dir).unwrap();
+        assert_eq!((obs.op, obs.phase), (Operation::Create, Phase::Success));
+        assert!(obs.begin_ns <= obs.end_ns);
+        assert_eq!(to.before, State::Absent);
+        assert_eq!(shit_proto::wire_path::decode(&to.path), path);
+        assert_eq!(
+            to.parent,
+            Some(Id {
+                dev: parent.dev(),
+                inode: parent.ino()
+            })
+        );
+        assert_eq!(
+            to.after.id(),
+            Some(Id {
+                dev: stat.dev(),
+                inode: stat.ino()
+            })
+        );
     }
 
     #[test]
@@ -375,6 +397,9 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:#?}");
         assert_eq!(notes[0].syscall, "mkdir");
         assert_eq!(notes[0].arg, dir.join("d").to_str().unwrap());
+        let obs = notes[0].obs.as_ref().expect("mkdir evidence");
+        assert_eq!(obs.op, shit_proto::entry_evidence::Operation::Mkdir);
+        assert!(obs.to.as_ref().unwrap().after.id().is_some());
     }
 
     #[test]

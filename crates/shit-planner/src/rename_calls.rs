@@ -167,6 +167,12 @@ pub(crate) fn adjust(events: &[&CaptureEvent]) -> Adjustment {
                     .filter(|id| !refusals.contains(id)),
             );
         }
+        if errno == 0
+            && source.inode != 0
+            && let Some(shim) = &call.rename
+        {
+            out.inode_for.insert(shim.id, source);
+        }
         let (Some(shim), Some(start)) = (&call.rename, call.start) else {
             continue;
         };

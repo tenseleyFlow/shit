@@ -2845,6 +2845,7 @@ mod tests_dispatch {
                 call_id: 0,
                 outcome: None,
                 command_key: None,
+                obs: None,
             };
             crate::shim_listener::ingest_notification(
                 &gap,

@@ -200,6 +200,7 @@ pub struct ShimNotification {
     /// the sender's pid ancestry. Added in shim wire version 5.
     #[serde(default)]
     pub command_key: Option<ShimCommandKey>,
+    pub obs: Option<Box<crate::entry_evidence::Observation<String>>>,
 }
 
 /// R8 (#210): the shell session and command sequence number a shim
@@ -213,51 +214,9 @@ pub struct ShimCommandKey {
     pub seq: u64,
 }
 
-/// The version-4 shape of [`ShimNotification`], before `command_key`.
-/// A daemon still reads these (from shells started before an upgrade)
-/// and attributes them by pid ancestry.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct ShimNotificationV4 {
-    pid: u32,
-    syscall: String,
-    arg: String,
-    ts_unix_nanos: u64,
-    pre_image: Option<ShimPreImage>,
-    extra_pre_images: Vec<ShimPreImage>,
-    failure: Option<ShimFailure>,
-    pre_stat: Option<ShimStat>,
-    call_id: u64,
-    outcome: Option<ShimRenameOutcome>,
-}
-
-impl From<ShimNotificationV4> for ShimNotification {
-    fn from(n: ShimNotificationV4) -> Self {
-        ShimNotification {
-            pid: n.pid,
-            syscall: n.syscall,
-            arg: n.arg,
-            ts_unix_nanos: n.ts_unix_nanos,
-            pre_image: n.pre_image,
-            extra_pre_images: n.extra_pre_images,
-            failure: n.failure,
-            pre_stat: n.pre_stat,
-            call_id: n.call_id,
-            outcome: n.outcome,
-            command_key: None,
-        }
-    }
-}
-
-/// Decode a shim notification frame of the current
-/// [`crate::SHIM_WIRE_VERSION`] or of version 4 (no `command_key`).
-/// Any other version is [`crate::DecodeError::UnsupportedVersion`].
+/// Decode a notification for this release's shim wire.
 pub fn decode_shim_notification(buf: &[u8]) -> Result<ShimNotification, crate::DecodeError> {
-    match crate::frame::decode_shim_frame::<ShimNotification>(buf) {
-        Err(crate::DecodeError::UnsupportedVersion(4)) => {
-            crate::frame::decode_versioned_large::<ShimNotificationV4>(buf, 4).map(Into::into)
-        }
-        other => other,
-    }
+    crate::frame::decode_shim_frame(buf)
 }
 
 /// L5 (PR B): what a rename-family call did, as the shim saw it.
@@ -347,6 +306,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = crate::frame::encode_shim_frame(&n).expect("encode");
         let decoded: ShimNotification = crate::frame::decode_shim_frame(&frame).expect("decode");
@@ -379,6 +339,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = crate::frame::encode_shim_frame(&n).expect("encode");
         let decoded: ShimNotification = crate::frame::decode_shim_frame(&frame).expect("decode");
@@ -407,6 +368,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = crate::frame::encode_shim_frame(&n).expect("encode");
         let decoded: ShimNotification = crate::frame::decode_shim_frame(&frame).expect("decode");
@@ -439,6 +401,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = encode_frame(&n).expect("encode");
         let decoded: ShimNotification = decode_frame(&frame).expect("decode");
@@ -478,6 +441,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = crate::frame::encode_shim_frame(&n).expect("encode");
         let decoded: ShimNotification = crate::frame::decode_shim_frame(&frame).expect("decode");
@@ -516,6 +480,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = crate::frame::encode_shim_frame(&n).expect("encode");
         let decoded: ShimNotification = crate::frame::decode_shim_frame(&frame).expect("decode");
@@ -567,6 +532,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = crate::frame::encode_shim_frame(&n).expect("encode");
         let decoded: ShimNotification = crate::frame::decode_shim_frame(&frame).expect("decode");
@@ -604,6 +570,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let frame = encode_shim_frame(&n).unwrap();
         assert_eq!(frame[4], SHIM_WIRE_VERSION);
@@ -615,7 +582,7 @@ mod tests {
         ));
         // Version-2, -3 and -4 frames (#223's, #232's and #224's shims)
         // are refused by name too by the strict decoder.
-        for v in [2u8, 3, 4] {
+        for v in [2u8, 3, 4, 5] {
             let mut old = frame.clone();
             old[4] = v;
             assert!(matches!(
@@ -623,47 +590,6 @@ mod tests {
                 Err(DecodeError::UnsupportedVersion(got)) if got == v
             ));
         }
-        assert_eq!(SHIM_WIRE_VERSION, 5);
-    }
-
-    /// R8 (#210): the key round-trips, and a version-4 frame (a shell
-    /// started before the upgrade) still decodes, with no key, through
-    /// `decode_shim_notification`. Versions 1-3 stay refused.
-    #[test]
-    fn version_4_frames_decode_without_a_key() {
-        use crate::frame::{DecodeError, encode_shim_frame, encode_versioned_for_test};
-        let v4 = ShimNotificationV4 {
-            pid: 7,
-            syscall: "mkfifo".into(),
-            arg: "/w/fifo".into(),
-            ts_unix_nanos: 9,
-            pre_image: None,
-            extra_pre_images: Vec::new(),
-            failure: None,
-            pre_stat: None,
-            call_id: 3,
-            outcome: None,
-        };
-        let frame = encode_versioned_for_test(&v4, 4);
-        let got = decode_shim_notification(&frame).unwrap();
-        assert_eq!(got, ShimNotification::from(v4.clone()));
-        assert_eq!(got.command_key, None);
-        assert_eq!(got.call_id, 3);
-
-        let mut keyed = got.clone();
-        keyed.command_key = Some(ShimCommandKey {
-            session: uuid::Uuid::from_u128(0xabc),
-            seq: 12,
-        });
-        let frame = encode_shim_frame(&keyed).unwrap();
-        assert_eq!(decode_shim_notification(&frame).unwrap(), keyed);
-
-        for v in [1u8, 2, 3] {
-            let old = encode_versioned_for_test(&v4, v);
-            assert!(matches!(
-                decode_shim_notification(&old),
-                Err(DecodeError::UnsupportedVersion(got)) if got == v
-            ));
-        }
+        assert_eq!(SHIM_WIRE_VERSION, 6);
     }
 }

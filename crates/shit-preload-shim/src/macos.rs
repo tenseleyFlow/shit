@@ -109,6 +109,9 @@ unsafe fn call_path_create<Create>(
 where
     Create: FnOnce() -> c_int,
 {
+    if matches!(syscall, "mkdir" | "mkdirat") {
+        return policy::mkdir_create(syscall, dirfd, &super::entry_note::wire_path(path), create);
+    }
     unsafe { call_path_create_with(syscall, dirfd, path, create, policy::notify_create_resolved) }
 }
 
@@ -180,8 +183,8 @@ unsafe extern "C" fn my_rmdir(pathname: *const c_char) -> c_int {
 unsafe extern "C" fn my_rename(from: *const c_char, to: *const c_char) -> c_int {
     let pending = policy::notify_rename_with_dst_preimage(
         "rename",
-        &cstr_to_string(from),
-        &cstr_to_string(to),
+        &super::entry_note::wire_path(from),
+        &super::entry_note::wire_path(to),
     );
     let rc = unsafe { libc::rename(from, to) };
     policy::rename_end(pending, rc);
@@ -205,9 +208,9 @@ unsafe extern "C" fn my_renameat(
     let pending = policy::notify_rename_at(
         "renameat",
         fromfd,
-        &cstr_to_string(from),
+        &super::entry_note::wire_path(from),
         tofd,
-        &cstr_to_string(to),
+        &super::entry_note::wire_path(to),
     );
     let rc = unsafe { libc::renameat(fromfd, from, tofd, to) };
     policy::rename_end(pending, rc);
@@ -267,7 +270,7 @@ unsafe extern "C" fn rust_shim_open(path: *const c_char, flags: c_int, mode: c_u
     policy::write_open(
         "open",
         flags,
-        || policy::OpenTarget::Path(cstr_to_string(path)),
+        || policy::OpenTarget::Path(super::entry_note::wire_path(path)),
         |f| unsafe { libc::open(path, f, mode as c_int) },
     )
 }
@@ -288,7 +291,7 @@ unsafe extern "C" fn rust_shim_openat(
     policy::write_open(
         "openat",
         flags,
-        || policy::OpenTarget::At(dirfd, cstr_to_string(path)),
+        || policy::OpenTarget::At(dirfd, super::entry_note::wire_path(path)),
         |f| unsafe { libc::openat(dirfd, path, f, mode as c_int) },
     )
 }
