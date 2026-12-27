@@ -141,7 +141,22 @@ from `tools/audit/smoke-driver.sh bucket macos-es`, reusing the source
 tree and release target in `~/shit`. Avoid syncing or running manual
 builds in that tree while a job is active.
 
+The workflow triggers govern `macos-es.yml`. Access from other workflows
+depends on the repository's Actions settings and the runner group's access
+policy. The current repository runner is registered in the Default group.
+
 ### Installing the runner
+
+Before enabling the workflow, the maintainer must set the runner's access
+policy on GitHub.
+
+1. In repository Actions settings, require approval for fork pull request
+   workflows from all outside contributors. [Repository Actions settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#controlling-changes-from-forks-to-workflows-in-public-repositories)
+2. Require maintainer review of workflow changes and dispatch only trusted
+   refs.
+3. Where the GitHub plan supports workflow restrictions, use a dedicated
+   runner group. Restrict it to this repository and allow only
+   `macos-es.yml` on trusted refs. [Runner group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
 On the Tart host, start the VM with `tools/macos-tart-vm/boot.sh` and
 connect with `tools/macos-tart-vm/ssh.sh`. Run the following commands in
@@ -169,6 +184,10 @@ unset runner_token
 Once the runner shows Idle under Settings, Actions, Runners, set the
 repo variable `MACOS_ES_ENABLED` to `true`
 (`gh variable set MACOS_ES_ENABLED --body true --repo tenseleyFlow/shit`).
+
+The runner executes the EndpointSecurity smokes as root and the FSEvents
+fallback smoke as the guest user. `es-chflags-undo-macos` stays excluded
+while #269 is open.
 
 ### Starting, stopping and removing the runner
 

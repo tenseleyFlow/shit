@@ -177,7 +177,9 @@ Some items below are limits of pinned classes; the ones marked unpinned have no 
 
 Two capture paths exist. EndpointSecurity needs a signed, entitled helper. The default path is the DYLD interposer, with FSEvents for readiness and diagnostics. `shit doctor` reports the active tier.
 
-The EndpointSecurity smokes run in `macos-es.yml` on a self-hosted runner labelled `macos-es`. The runner drives a SIP-disabled Tart guest, and each smoke runs there as root against an ad-hoc signed helper. The workflow runs on `workflow_dispatch` and on trunk pushes, never on pull requests, so fork code never reaches the host. `es-rename-undo-macos` (#279) and `mkdir-out-of-watch-undo-macos` stay excluded. Everything else in the macOS table runs on hosted `macos-15` without ES.
+The `macos-es.yml` workflow runs on manual dispatch and pushes to `trunk`. The self-hosted runner labelled `macos-es` runs inside the SIP-disabled Tart guest. EndpointSecurity smokes use root and an ad-hoc signed helper. The FSEvents fallback smoke runs as the guest user. Repository and runner-group settings control which other workflows may use the runner. See the [maintainer setup steps](tools/macos-tart-vm/README.md#installing-the-runner).
+
+`es-chflags-undo-macos` (#269), `es-rename-undo-macos` (#279), and `mkdir-out-of-watch-undo-macos` stay excluded. The remaining macOS smokes outside the guest bucket run on hosted `macos-15` without ES.
 
 ## Refuse-list: what we explicitly won't undo
 
