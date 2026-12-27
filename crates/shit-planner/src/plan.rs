@@ -264,11 +264,7 @@ fn plan_inner(
     }
     for transfer in &shim_births.transfers {
         let mut guards = vec![
-            EntryGuard {
-                path: transfer.from.clone(),
-                parent: transfer.from_parent,
-                expected: EntryBinding::Absent,
-            },
+            transfer.source_guard.clone(),
             EntryGuard {
                 path: transfer.to.clone(),
                 parent: transfer.to_parent,

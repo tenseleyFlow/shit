@@ -118,7 +118,24 @@ pub fn run_undo_request<E: InverseOpExecutor, P: StateProbe>(
 ) -> Vec<ExecutionReport> {
     let mut state = ProjectedState::new(probe).with_blobs(Some(blobs));
     let mut prepared = Vec::new();
-    for (command, events) in commands {
+    let mut commands = commands.into_iter().peekable();
+    while let Some((command, mut events)) = commands.next() {
+        // A command consisting of the rmdir can close the preceding
+        // transfer's temporary parent lifetime. Keep that receipt with
+        // the transfer during planning so neither plan recreates it.
+        if !options.allow_partial
+            && options.paths_filter.is_none()
+            && command.ended_at.is_some()
+            && let [removal] = events.as_slice()
+            && let Some((earlier, prior)) = commands.peek_mut()
+            && earlier.ended_at.is_some()
+            && earlier.command.session == command.command.session
+            && earlier.command.seq.checked_add(1) == Some(command.command.seq)
+            && crate::birth::proves_removed_transfer_parent(prior, removal, &state)
+            && let Some(removal) = events.pop()
+        {
+            prior.push(removal);
+        }
         let executor = executor_for(&command);
         let plan = crate::plan::plan_for_paths(
             command,

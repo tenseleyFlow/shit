@@ -658,6 +658,74 @@ fn identical_birth_facts_fold_into_one_inverse() {
 }
 
 #[test]
+fn cargo_transfer_uses_the_removed_source_parent_binding() {
+    for (proof, reuse, split) in [
+        ("complete", false, false),
+        ("missing-rmdir", false, false),
+        ("wrong-rmdir", false, false),
+        ("missing-mkdir", false, false),
+        ("complete", true, false),
+        ("complete", false, true),
+    ] {
+        let mut sim = Sim::new();
+        sim.seed_file("dest", b"original binary", 0o751);
+        let before = sim.snapshot();
+        sim.recorded_mkdir("tmp");
+        sim.recorded_write("tmp/x", b"replacement binary");
+        sim.recorded_move("tmp/x", "dest", RenameImage::Shim);
+        let cut = sim.events.len();
+        let source_parent = Sim::inode_of(&sim.p("tmp"));
+        sim.rm_rf("tmp");
+        match proof {
+            "missing-rmdir" => {
+                sim.events.pop();
+            }
+            "wrong-rmdir" => {
+                let CaptureEventKind::TreeOp(TreeOp::Unlink { inode, .. }) =
+                    &mut sim.events.last_mut().unwrap().kind
+                else {
+                    unreachable!()
+                };
+                *inode = InodeRef::new(inode.dev, inode.inode + 1);
+            }
+            "missing-mkdir" => sim.events.retain(|row| {
+                !matches!(&row.kind, CaptureEventKind::EntryEvidence(Fact::Birth { obs })
+                    if obs.op == Operation::Mkdir)
+            }),
+            _ => {}
+        }
+        if reuse {
+            let first = sim.events.len();
+            sim.recorded_mkdir("other");
+            let recycled = Sim::inode_of(&sim.p("other"));
+            for row in &mut sim.events[..first] {
+                match &mut row.kind {
+                    CaptureEventKind::TreeOp(
+                        TreeOp::Create { inode, .. } | TreeOp::Unlink { inode, .. },
+                    ) if *inode == source_parent => *inode = recycled,
+                    CaptureEventKind::EntryEvidence(
+                        Fact::Birth { obs } | Fact::Transfer { obs },
+                    ) => {
+                        for ep in [&mut obs.from, &mut obs.to].into_iter().flatten() {
+                            if ep.parent == Some(id(source_parent)) {
+                                ep.parent = Some(id(recycled));
+                            }
+                            if let State::Present(identity) = &mut ep.after
+                                && identity.id == Some(id(source_parent))
+                            {
+                                identity.id = Some(id(recycled));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        check_birth_request(&sim, split.then_some(cut), &before, proof == "complete");
+    }
+}
+
+#[test]
 fn conflicting_births_refuse_before_unlinking() {
     for conflict in ["object", "parent", "invalid", "unmatched"] {
         let mut sim = Sim::new();

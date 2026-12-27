@@ -3,6 +3,7 @@
 //! Resolve the entries for which capture has recorded a successful birth.
 
 use crate::events::{CaptureEvent, CaptureEventKind, EventId, EvidencePath, TreeOp};
+use crate::inverse::{EntryBinding, EntryGuard};
 use crate::{BlobHash, FileKind, InodeRef};
 use shit_proto::FileKindWire;
 use shit_proto::entry_evidence::{
@@ -28,6 +29,40 @@ pub(crate) fn fold_identical_births(events: &mut Vec<&CaptureEvent>) {
         reports.push(obs);
         true
     });
+}
+
+pub(crate) fn proves_removed_transfer_parent(
+    earlier: &[CaptureEvent],
+    removal: &CaptureEvent,
+    probe: &dyn crate::StateProbe,
+) -> bool {
+    let CaptureEventKind::TreeOp(TreeOp::Unlink {
+        path,
+        kind: FileKind::Directory,
+        ..
+    }) = &removal.kind
+    else {
+        return false;
+    };
+    if removal.partial
+        || !matches!(probe.checked_stat(path), Ok(None))
+        || !earlier.iter().any(|row| {
+            matches!(&row.kind, CaptureEventKind::TreeOp(TreeOp::Rename { from, .. })
+                if from.parent() == Some(path))
+        })
+    {
+        return false;
+    }
+    let mut combined = earlier.to_vec();
+    combined.push(removal.clone());
+    let adjusted = crate::rename_calls::live_events(&combined);
+    let mut events: Vec<_> = adjusted.iter().collect();
+    fold_identical_births(&mut events);
+    events.sort_by_key(|row| std::cmp::Reverse((row.ts, row.id)));
+    LiveBirths::resolve(&events, probe)
+        .transfers
+        .iter()
+        .any(|transfer| transfer.source_guard.path == *path)
 }
 
 pub(crate) struct DisplacedRestore {
@@ -398,9 +433,8 @@ type MoveIndex<'a> =
     HashMap<(&'a Path, &'a Path, InodeRef), Vec<(&'a Obs, &'a Endpoint, &'a Endpoint)>>;
 
 pub(crate) struct LiveTransfer {
-    pub from: PathBuf,
+    pub source_guard: EntryGuard,
     pub to: PathBuf,
-    pub from_parent: InodeRef,
     pub to_parent: InodeRef,
     pub object: InodeRef,
     pub restore: Option<EventId>,
@@ -705,7 +739,7 @@ impl LiveBirths {
                 }
 
                 let mut restore = None;
-                let from_parent = inode(src.parent?);
+                let source_guard = transfer_source_guard(src, birth, event, &births, &rows)?;
                 let to_parent = inode(dst.parent?);
                 let parent_born = births.get(&to_parent).is_some_and(|entries| {
                     unique(entries.iter().filter(|(mkdir, ep)| {
@@ -819,9 +853,8 @@ impl LiveBirths {
                 }
                 Some((
                     LiveTransfer {
-                        from: from.clone(),
+                        source_guard,
                         to: to.clone(),
-                        from_parent,
                         to_parent,
                         object: *object,
                         restore,
@@ -887,6 +920,59 @@ impl LiveBirths {
         }
         out
     }
+}
+
+fn transfer_source_guard(
+    source: &Endpoint,
+    file_birth: &Obs,
+    rename: &CaptureEvent,
+    births: &BirthIndex<'_>,
+    rows: &Rows<'_>,
+) -> Option<EntryGuard> {
+    let path = source.path.0.as_path();
+    let dir = path.parent()?;
+    let dir_inode = inode(source.parent?);
+    let entries = rows.get(dir).map(Vec::as_slice).unwrap_or_default();
+    let removals = entries.iter().filter(|row| {
+        matches!(
+            &row.kind,
+            CaptureEventKind::TreeOp(TreeOp::Unlink {
+                kind: FileKind::Directory,
+                ..
+            })
+        ) && (rename.ts, rename.id) < (row.ts, row.id)
+    });
+    if !matches!(file_birth.tier, Tier::Preload | Tier::Dyld) || removals.clone().next().is_none() {
+        return Some(EntryGuard {
+            path: path.to_owned(),
+            parent: dir_inode,
+            expected: EntryBinding::Absent,
+        });
+    }
+    let (mkdir, directory) = unique(births.get(&dir_inode)?.iter().copied().filter(
+        |(mkdir, directory)| {
+            directory.path.0 == dir
+                && mkdir.op == Operation::Mkdir
+                && ordered_before(mkdir, file_birth)
+        },
+    ))?;
+    let create = creation_rows(rows, dir, dir_inode, Operation::Mkdir, mkdir.tier)?;
+    let removal = unique(removals)?;
+    if !matches!(removal.kind, CaptureEventKind::TreeOp(TreeOp::Unlink { inode, mode, .. })
+        if inode == dir_inode && FileKind::from_mode(mode) == Some(FileKind::Directory))
+        || entries
+            .iter()
+            .any(|row| row.id != removal.id && !create.contains(&row.id))
+    {
+        return None;
+    }
+    // The rename inverse never writes through the vanished source path.
+    // Guard the directory's empty slot in its captured grandparent.
+    Some(EntryGuard {
+        path: dir.to_owned(),
+        parent: inode(directory.parent?),
+        expected: EntryBinding::Absent,
+    })
 }
 
 fn departure_between<'a>(
@@ -1215,9 +1301,12 @@ fn dyld_replacements(
     }
     Some((
         LiveTransfer {
-            from: last.2.path.0.clone(),
+            source_guard: EntryGuard {
+                path: last.2.path.0.clone(),
+                parent: inode(last.2.parent?),
+                expected: EntryBinding::Absent,
+            },
             to: path.to_owned(),
-            from_parent: inode(last.2.parent?),
             to_parent: inode(parent),
             object: last.4,
             restore: Some(original_image?),
