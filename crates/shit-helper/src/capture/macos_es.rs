@@ -248,7 +248,9 @@ extern "C" fn producer_invoke(
     let pump = match PUMP.get() {
         Some(p) => p,
         None => {
-            if event_type == sys::es_event_type_t::AUTH_UNLINK {
+            if event_type == sys::es_event_type_t::AUTH_UNLINK
+                || event_type == sys::es_event_type_t::AUTH_SETFLAGS
+            {
                 respond_allow(client, message);
             }
             return;
@@ -291,27 +293,34 @@ extern "C" fn producer_invoke(
 }
 
 fn respond_allow(client: *mut sys::es_client_t, message: *const c_void) {
+    respond_auth(client, message, sys::es_auth_result_t::ALLOW);
+}
+
+fn respond_deny(client: *mut sys::es_client_t, message: *const c_void) {
+    respond_auth(client, message, sys::es_auth_result_t::DENY);
+}
+
+fn respond_auth(
+    client: *mut sys::es_client_t,
+    message: *const c_void,
+    result: sys::es_auth_result_t,
+) {
     // SAFETY: kernel callback contract — message + client valid here.
     unsafe {
+        let event_type = EsMessage::from_raw(message).event_type();
         let _ = sys::es_respond_auth_result(
             client,
             message as *const sys::es_message_t,
-            sys::es_auth_result_t::ALLOW,
-            true,
+            result,
+            cache_auth_result(event_type),
         );
     }
 }
 
-fn respond_deny(client: *mut sys::es_client_t, message: *const c_void) {
-    // SAFETY: same contract as respond_allow.
-    unsafe {
-        let _ = sys::es_respond_auth_result(
-            client,
-            message as *const sys::es_message_t,
-            sys::es_auth_result_t::DENY,
-            true,
-        );
-    }
+fn cache_auth_result(event_type: sys::es_event_type_t) -> bool {
+    // The SETFLAGS cache key is the executable and target file, so a
+    // cached decision could hide a later command's flag change.
+    event_type != sys::es_event_type_t::AUTH_SETFLAGS
 }
 
 /// AUTH_OPEN uses a different responder than the other AUTH events:
@@ -1821,6 +1830,16 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn setflags_auth_responses_are_never_cached() {
+        for event_type in PRODUCER_EVENTS {
+            assert_eq!(
+                cache_auth_result(event_type),
+                event_type != sys::es_event_type_t::AUTH_SETFLAGS
+            );
+        }
     }
 
     #[test]

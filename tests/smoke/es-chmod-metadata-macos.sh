@@ -17,6 +17,8 @@
 # We test chmod specifically because it's the canonical metadata
 # event; AUTH_SETOWNER/AUTH_UTIMES share the same handler path so
 # this smoke is representative of all three.
+# On the same helper, check that an unchanged chflags request preserves
+# unrelated xattrs and consecutive chflags commands both reach ES.
 
 # shellcheck disable=SC2154
 SHIT_REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -124,6 +126,40 @@ if [ "$(/usr/bin/xattr -p com.example.shit-test "${FLAGS_FILE}")" != 'preserve m
     smoke_fail "undo after an unchanged chflags request lost the unrelated xattr"
 fi
 smoke_log "unchanged chflags undo preserved the unrelated xattr"
+
+assert_flag_change() {
+    local seq="$1" flags="$2" before after
+    before="$(stat -f %f "${FLAGS_FILE}")"
+    run_tracked_metadata "${seq}" /usr/bin/chflags "${flags}" "${FLAGS_FILE}"
+    after="$(stat -f %f "${FLAGS_FILE}")"
+    [ "${before}" != "${after}" ] || smoke_fail "chflags ${flags} did not change st_flags"
+    smoke_wait_for_event "seq = ${seq} AND discriminant = 'MetadataChange'" 1 10
+    "${SHIT_BIN}" show "${SESSION}:${seq}" --json >"${SHIT_SMOKE_TMP}/flags-event.json"
+    /usr/bin/python3 - "${SHIT_SMOKE_TMP}/flags-event.json" "${FLAGS_FILE}" "${before}" "${after}" <<'PY' \
+        || smoke_fail "command ${seq} did not journal the expected flag change"
+import json
+import sys
+
+report, path, before, after = sys.argv[1:]
+with open(report) as journal:
+    events = json.load(journal)["data"]["events"]
+changes = [
+    json.loads(event["kind_json"])
+    for event in events if event["kind_label"] == "MetadataChange"
+]
+actual = [
+    (change["before"]["flags"], change["after"]["flags"])
+    for change in changes if change["path"] == path
+]
+expected = [(int(before), int(after))]
+if actual != expected:
+    sys.exit(f"expected flag transition {expected}, got {actual}")
+PY
+    smoke_log "command ${seq} journaled st_flags ${before} -> ${after}"
+}
+
+assert_flag_change 3 hidden
+assert_flag_change 4 nohidden
 
 "${SHIT_BIN}" hook-send session-close --session "${SESSION}" --sock "${SHIT_HOOK_SOCK}"
 smoke_log "PASS: es-chmod-metadata-macos (M03.1.I.D — chmod capture acceptance)"
