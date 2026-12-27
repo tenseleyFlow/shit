@@ -8,30 +8,32 @@
     compare.py --run --tier TIER --output DIR BASE HEAD
         two directories of binaries; runs both, alternating, then compares
 
-The head fails when
-  - a case that was exact (or differed only by directory mtimes) in every base
-    run is not so in every head run,
-  - at any distance from the original tree, more head runs than base runs are
-    at least that far away. Runs that exit 0 are also counted on their own,
-  - more runs fail without having changed the tree.
-Distance counts missing entries first, then wrong entries, then wrong fields.
+A new kind of result fails at once:
+  - a wrong result whose fingerprint no base run shows,
+  - any other result of a case that was exact (or differed only by directory
+    mtimes) in every base run. --allow can accept a clean refusal here.
 
-The only tolerance is for undos that exit non-zero after changing the tree, in
-cases that known-failures.json lists as varying between runs of one build and
-that had a wrong base run. It is --tolerance times the runs, rounded down. What
-all cases use of it together may not exceed the same share of the partly
-applied base runs.
+Some cases go wrong in a share of the runs of any build. When the head has more
+silent, more partly applied or more unchanged runs of a kind the base also
+shows, the case is flagged and decided by repeats: 30 runs of each build, and
+100 more if the head's count is still higher with p < 0.05 in Fisher's one-sided
+exact test. It fails if that holds for the 100 runs too. Every stage stands on
+its own runs. Only --run can repeat cases; --first continues from two finished
+result directories.
+
+Status: 0 not worse, 1 worse, 2 --gate or --first refuses the results,
+3 not decided, as flagged cases need repeats.
 
 --gate is for a decision about a change. It also requires two different builds
 of the commits named, complete result sets of one tier, and open issues in the
-allow file. It exits with status 2 when one of these does not hold.
+allow file.
 """
 
 import argparse
 from collections import Counter
 from dataclasses import dataclass, field
 import json
-import math
+from math import comb
 import os
 from pathlib import Path
 import re
@@ -39,14 +41,16 @@ import subprocess
 import sys
 
 from scoreboard import (
-    CASE_IDS, HERE, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, VaryingResult, build_identity,
-    load_known, one_line, wrong_kind,
+    CASE_IDS, HERE, OUTCOMES, SUITES, TIERS, WRONG_KINDS, Batch, build_identity, load_known, one_line,
+    wrong_kind,
 )
 
 
 RIGHT = ("exact", "dir-mtime")
 SPECIAL = ("error", "unsupported")
-REPEATS = 10
+STAGES = (10, 30, 100)
+LEVEL = 0.05
+WORSE, REFUSED, UNDECIDED = 1, 2, 3
 COUNTS = ("exact", "dir-mtime", "refused", "partial", "silent")
 
 
@@ -146,13 +150,12 @@ def distances(rows, *kinds):
     return Counter(row_distance(row) for row in rows if outcome_class(row) in kinds)
 
 
-def at_least(counts, limit):
-    return sum(count for found, count in counts.items() if found >= limit)
-
-
-def excess(base, head):
-    """The most head runs beyond the base's at or past any one distance."""
-    return max((at_least(head, limit) - at_least(base, limit) for limit in {*base, *head}), default=0)
+def reaches_further(rows, others):
+    """Whether more of these runs end at or past some distance."""
+    counts, other = (distances(side, "silent", "partial") for side in (rows, others))
+    def at_least(found, limit):
+        return sum(count for value, count in found.items() if value >= limit)
+    return any(at_least(counts, limit) > at_least(other, limit) for limit in counts)
 
 
 def show_distances(counts):
@@ -168,8 +171,7 @@ class WrongDifference:
 
     @property
     def further(self):
-        base, head = (distances(rows, "silent", "partial") for rows in (self.base, self.head))
-        worse, better = excess(base, head) > 0, excess(head, base) > 0
+        worse, better = reaches_further(self.head, self.base), reaches_further(self.base, self.head)
         return "both" if worse and better else "head" if worse else "base" if better else "neither"
 
     def describe(self):
@@ -189,107 +191,166 @@ def compare_wrong(base, head):
     return WrongDifference(base, head) if all(signatures) and signatures[0] != signatures[1] else None
 
 
+def fisher(base, head, runs):
+    """One-sided p: the chance that at least this many of the bad runs fall on
+    the head if both builds are equally likely to have them."""
+    bad = base + head
+    return sum(comb(runs, k) * comb(runs, bad - k) for k in range(head, min(runs, bad) + 1)) / comb(2 * runs, bad)
+
+
 @dataclass
-class CaseResult:
-    case: str
+class Rate:
+    """A result that both builds show, more often on the head."""
+    name: str
+    base: int
+    head: int
+    runs: int
+
+    @property
+    def p(self):
+        return fisher(self.base, self.head, self.runs)
+
+    def __str__(self):
+        return f"{self.name} {self.base} and {self.head} of {self.runs}, p {self.p:.2g}"
+
+
+@dataclass
+class Stage:
+    """What one stage says about one case."""
     base: Counter
     head: Counter
     problems: list = field(default_factory=list)
     accepted: str = ""
+    tally: dict = field(default_factory=dict)
     wrong: WrongDifference | None = None
-    tolerated: int = 0
-    varies: bool = False
+    kinds: frozenset = frozenset()
+
+    @property
+    def higher(self):
+        return [rate for rate in self.tally.values() if rate.head > rate.base]
+
+
+@dataclass
+class CaseResult:
+    case: str
+    stages: list
+
+    @property
+    def problems(self):
+        """Why the case fails, in the words of the stage that decided it."""
+        last = self.stages[-1]
+        if last.problems or len(self.stages) < len(STAGES):
+            return last.problems
+        return [f"more often on the head: {rate}" for rate in self.significant]
+
+    @property
+    def significant(self):
+        return [rate for rate in self.stages[-1].higher if rate.p < LEVEL]
+
+    @property
+    def undecided(self):
+        """The first stage flags any higher count, a later one needs p."""
+        if self.stages[-1].problems or len(self.stages) == len(STAGES):
+            return False
+        return bool(self.stages[-1].higher if len(self.stages) == 1 else self.significant)
+
+    @property
+    def decided(self):
+        return "open" if self.undecided else f"stage {len(self.stages)}"
+
+    def flagged_rates(self):
+        """Every count that was higher on the head in some stage, in all stages."""
+        names = dict.fromkeys(rate.name for stage in self.stages for rate in stage.higher)
+        for name in names:
+            cells = []
+            for stage in self.stages:
+                rate = stage.tally.get(name)
+                cells.append(f"{rate.base} and {rate.head} of {rate.runs}, p {rate.p:.2g}" if rate else "not seen")
+            yield [name, *cells, *["not run"] * (len(STAGES) - len(cells))]
 
     @property
     def verdict(self):
         if self.problems:
             return "WORSE: " + "; ".join(self.problems)
-        notes = ["accepted: " + self.accepted] if self.accepted else []
-        if self.tolerated:
-            notes.append(f"tolerated: {self.tolerated} more partly applied or further run(s)")
-        return "; ".join(notes)
+        if self.undecided:
+            return f"flagged: needs {STAGES[len(self.stages)]} runs of each build"
+        if self.stages[0].accepted:
+            return "accepted: " + self.stages[0].accepted
+        return "not worse in repeats" if len(self.stages) > 1 else ""
 
 
-def share(tolerance, runs):
-    return math.floor(tolerance * runs + 1e-9)
+def fingerprint_counts(rows):
+    return Counter((outcome_class(row), row["signature"]) for row in rows if row["outcome"] == "wrong")
 
 
-def wrong_runs(counts):
-    return sum(counts[kind] for kind in WRONG_KINDS)
+def tally(base, head, runs):
+    """Counts by fingerprint, and by class over all fingerprints, as a loss can
+    be spread over many of them."""
+    pairs = {}
+    for side, counts in enumerate((base, head)):
+        for (kind, signature), count in counts.items():
+            for name in (f"{kind} {signature[:12]}", f"{kind}, all"):
+                pairs.setdefault(name, [0, 0])[side] += count
+    return {name: Rate(name, *pair, runs) for name, pair in sorted(pairs.items())}
 
 
-def compare_case(case, base_rows, head_rows, known, allowed, tolerance):
+def judge_stage(case, base_rows, head_rows, allowed, earlier=()):
     base, head = (Counter(map(outcome_class, rows)) for rows in (base_rows, head_rows))
-    result = CaseResult(case, base, head, varies=isinstance(known.get(case), VaryingResult))
+    stage = Stage(base, head)
     if len(base_rows) != len(head_rows):
-        result.problems.append(f"{len(base_rows)} base and {len(head_rows)} head runs")
-        return result
+        stage.problems.append(f"{len(base_rows)} base and {len(head_rows)} head runs")
+        return stage
     if base["error"] or head["error"] or base["unsupported"] != head["unsupported"]:
-        result.problems += [
+        stage.problems += [
             f"{special} in {base[special]} base and {head[special]} head runs"
             for special in SPECIAL if base[special] or head[special]
         ]
-        return result
+        return stage
     base_rows, head_rows = (
         [row for row in rows if row["outcome"] != "unsupported"] for rows in (base_rows, head_rows)
     )
     runs = len(base_rows)
+    before, after = map(fingerprint_counts, (base_rows, head_rows))
+    stage.kinds = frozenset(after)
 
+    # A flagged case had a wrong base run, so later stages cannot find that the
+    # base always restores it.
     lost = runs - sum(head[name] for name in RIGHT)
-    if runs and sum(base[name] for name in RIGHT) == runs and lost:
+    if not earlier and runs and sum(base[name] for name in RIGHT) == runs and lost:
         message = f"exact in every base run, not in {lost} head run(s)"
-        if wrong_runs(head):
-            result.problems.append(message)
+        if after:
+            stage.problems.append(message)
         elif case in allowed:
-            result.accepted = f"{message}, refused, #{allowed[case]}"
+            stage.accepted = f"{message}, refused, #{allowed[case]}"
         else:
-            result.problems.append(message + ", refused")
-
-    silent = [distances(rows, "silent") for rows in (base_rows, head_rows)]
-    changed = [distances(rows, "silent", "partial") for rows in (base_rows, head_rows)]
-    if head["silent"] > base["silent"]:
-        result.problems.append(f"exit 0 with a wrong tree in {base['silent']} base and {head['silent']} head runs")
-    elif excess(*silent) > 0:
-        result.problems.append(f"exit 0 further from the original tree in {excess(*silent)} more head run(s)")
-    margin = share(tolerance, runs) if result.varies and wrong_runs(base) else 0
-    beyond = excess(*changed)
-    counts = [side["silent"] + side["partial"] for side in (base, head)]
-    if beyond > margin:
-        message = (
-            f"wrong tree in {counts[0]} base and {counts[1]} head runs" if counts[1] - counts[0] == beyond
-            else f"further from the original tree in {beyond} more head run(s)"
-        )
-        result.problems.append(message + (f" (tolerance {margin})" if margin else ""))
-    elif beyond > 0:
-        result.tolerated = beyond
-    if wrong_runs(head) - wrong_runs(base) > max(counts[1] - counts[0], 0):
-        result.problems.append(
-            f"failed without changing the tree in {base['unchanged']} base and {head['unchanged']} head runs"
-        )
-
-    result.wrong = compare_wrong(*(
+            stage.problems.append(message + ", refused")
+    seen = frozenset(before).union(*(result.kinds for result in earlier))
+    stage.problems += [
+        f"{kind} result {signature[:12]} in {after[kind, signature]} head run(s) and no base run"
+        for kind, signature in sorted(stage.kinds - seen)
+    ]
+    stage.tally = tally(before, after, runs)
+    stage.wrong = compare_wrong(*(
         [row for row in rows if row["outcome"] == "wrong"] for rows in (base_rows, head_rows)
     ))
-    return result
+    return stage
 
 
-def compare_total(results, tolerance):
-    """Many cases that each stay inside their tolerance can still add up."""
-    spent = sum(result.tolerated for result in results)
-    partial = sum(result.base["partial"] for result in results if result.varies)
-    budget = share(tolerance, partial)
-    if spent <= budget:
-        return []
-    return [f"{spent} tolerated run(s) over all cases, {budget} allowed for {partial} partly applied base runs"]
-
-
-def compare(base, head, known, allowed, tolerance):
+def compare(base, head, allowed):
     if not base and not head:
         raise ValueError("no results to compare")
     return [
-        compare_case(case, base.get(case, []), head.get(case, []), known, allowed, tolerance)
+        CaseResult(case, [judge_stage(case, base.get(case, []), head.get(case, []), allowed)])
         for case in dict.fromkeys([*base, *head])
     ]
+
+
+def add_stage(results, base, head):
+    """Judges the repeats of the cases that were not decided."""
+    for result in results:
+        if result.undecided:
+            rows = [side.get(result.case, []) for side in (base, head)]
+            result.stages.append(judge_stage(result.case, *rows, {}, result.stages))
 
 
 def show_counts(counts):
@@ -298,37 +359,47 @@ def show_counts(counts):
     return " + ".join([shown, *other])
 
 
-def report(results, allowed, tolerance):
-    total = compare_total(results, tolerance)
-    changed = [r for r in results if r.base != r.head or r.verdict]
-    base_total, head_total = (sum((getattr(r, side) for r in results), Counter()) for side in ("base", "head"))
+def report(results, allowed):
+    first = [r.stages[0] for r in results]
+    changed = [r for r in results if r.stages[0].base != r.stages[0].head or r.verdict]
+    base_total, head_total = (sum((getattr(stage, side) for stage in first), Counter()) for side in ("base", "head"))
     lines = [
-        f"Counts are {' / '.join(COUNTS)}. Partial: non-zero exit after changing the tree. "
-        "Silent: exit 0 with a wrong tree.", "",
-        "| Case | Base | Head | Verdict |", "| --- | ---: | ---: | --- |",
-        *(f"| `{r.case}` | {show_counts(r.base)} | {show_counts(r.head)} | {r.verdict} |" for r in changed),
-        f"| All {len(results)} cases | {show_counts(base_total)} | {show_counts(head_total)} | |",
+        f"Counts are {' / '.join(COUNTS)}, of the stage that decided. Partial: non-zero exit after changing "
+        "the tree. Silent: exit 0 with a wrong tree.", "",
+        "| Case | Base | Head | Decided | Verdict |", "| --- | ---: | ---: | --- | --- |",
+        *(f"| `{r.case}` | {show_counts(r.stages[-1].base)} | {show_counts(r.stages[-1].head)} "
+          f"| {r.decided} | {r.verdict} |" for r in changed),
+        f"| All {len(results)} cases, stage 1 | {show_counts(base_total)} | {show_counts(head_total)} | | |",
     ]
-    inside = [r for r in results if r.wrong]
+    rates = [(r.case, row) for r in results for row in r.flagged_rates()]
+    if rates:
+        sizes = " | ".join(f"Stage {number}" for number in range(1, len(STAGES) + 1))
+        lines += [
+            "", f"Results with a higher count on the head, base and head, with Fisher's one-sided p. Stage 1 flags "
+            f"any higher count. A case goes on from stage 2, and fails in stage {len(STAGES)}, with p < {LEVEL}.", "",
+            f"| Case | Result | {sizes} |", "| --- |" + " --- |" * (len(STAGES) + 1),
+            *(f"| `{case}` | {' | '.join(row)} |" for case, row in rates),
+        ]
+    inside = [r for r in results if r.stages[0].wrong]
     if inside:
         lines += [
-            "", "Wrong on both builds, with other damage or in other numbers. "
+            "", "Wrong on both builds, with other damage or in other numbers, in stage 1. "
             "The entries are those of the worst run of each build. "
             "A distance is missing entries / wrong entries / wrong fields.", "",
             "| Case | Further from the original | Wrong only in head | Wrong only in base "
             "| Base runs by distance | Head runs by distance |",
             "| --- | --- | --- | --- | --- | --- |",
-            *(f"| `{r.case}` | {' | '.join(r.wrong.describe())} |" for r in inside),
+            *(f"| `{r.case}` | {' | '.join(r.stages[0].wrong.describe())} |" for r in inside),
         ]
-    unused = sorted(r.case for r in results if r.case in allowed and not r.accepted)
+    unused = sorted(r.case for r in results if r.case in allowed and not r.stages[0].accepted)
     if unused:
         lines += ["", "Allowed but not seen in this run: " + ", ".join(f"`{case}`" for case in unused)]
+    undecided = [r.case for r in results if r.undecided]
+    if undecided:
+        lines += ["", "Flagged, needs repeats: " + ", ".join(f"`{case}`" for case in undecided)]
     worse = sum(bool(r.problems) for r in results)
-    accepted = sum(bool(r.accepted) for r in results)
-    lines += ["", *(f"WORSE over all cases: {problem}." for problem in total)]
-    lines += [f"{worse} case(s) worse, {accepted} accepted. Tolerance for partly applied undos in cases "
-              f"known to vary: {tolerance:.0%} of the runs, rounded down."]
-    return lines
+    accepted = sum(bool(r.stages[0].accepted) for r in results)
+    return [*lines, "", f"{worse} case(s) worse, {len(undecided)} not decided, {accepted} accepted."]
 
 
 class GateError(Exception):
@@ -384,10 +455,10 @@ def check_issues(allowed):
             raise GateError(f"#{issue} in the allow file is not an open issue")
 
 
-def describe_builds(base, head):
-    infos = [(name, load_batch(directory)) for name, directory in (("Base", base), ("Head", head))]
+def describe_builds(stage, directories):
+    infos = [(name, load_batch(directory)) for name, directory in zip(("base", "head"), directories)]
     lines = [
-        f"{name}: {commit(info['build'])}, {info['tier']}, Linux {info['kernel']}, {info['runs']} runs in "
+        f"Stage {stage}, {name}: {commit(info['build'])}, {info['tier']}, Linux {info['kernel']}, {info['runs']} runs in "
         f"{info['seconds']:.0f} s, load average {info['load'][0]} to {info['load'][-1]}."
         for name, info in infos if info
     ]
@@ -397,27 +468,25 @@ def describe_builds(base, head):
 
 
 def describe_repeats(results):
-    runs = [sum(result.base.values()) for result in results]
-    few = sum(count < REPEATS for count in runs)
+    runs = [sum(result.stages[0].base.values()) for result in results]
+    few = sum(count < STAGES[0] for count in runs)
     if not few:
         return []
-    return [f"Warning: {few} case(s) ran fewer than {REPEATS} times, the least {min(runs)}. "
-            "Cases that vary can change verdict by chance.", ""]
+    return [f"Warning: {few} case(s) ran fewer than {STAGES[0]} times, the least {min(runs)}. "
+            "A result that is rare on both builds can look new.", ""]
 
 
-def run_both(args, known):
-    args.output.mkdir()
+def run_stage(args, known, stage, cases, repeat):
+    """Alternates the two builds, and goes round all cases in every repeat."""
+    output = args.output / f"stage-{stage}"
+    output.mkdir(parents=True)
     batches = [
-        Batch(args.output / name, args.tier, known, bin_dir, args.tools or args.base)
+        Batch(output / name, args.tier, known, bin_dir, args.tools or args.base)
         for name, bin_dir in (("base", args.base), ("head", args.head))
     ]
     try:
-        for run in range(1, args.repeat + 1):
-            for case in SUITES[args.suite](args.tier):
-                if args.config and case.config not in args.config:
-                    continue
-                if args.profile and case.profile not in args.profile:
-                    continue
+        for run in range(1, repeat + 1):
+            for case in cases:
                 for batch in batches:
                     batch.run(case, run)
     finally:
@@ -426,13 +495,20 @@ def run_both(args, known):
     return [batch.output for batch in batches]
 
 
+def check_first(directories, tier, bin_dirs):
+    """Stages of other builds must not be mixed."""
+    for directory, bin_dir in zip(directories, bin_dirs):
+        info = load_batch(directory)
+        if info is None or info["tier"] != tier or info["build"]["sha256"] != build_identity(bin_dir)["sha256"]:
+            raise GateError(f"{directory} does not hold results of {bin_dir} on {tier}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("base", type=Path)
     parser.add_argument("head", type=Path)
     parser.add_argument("--allow", type=Path, help="accepted changes, keyed by issue number")
     parser.add_argument("--known-failures", type=Path, default=HERE / "known-failures.json")
-    parser.add_argument("--tolerance", type=float, default=0.2, help="share of the runs, default 0.2")
     parser.add_argument("--gate", action="store_true", help="also check builds, result sets and issues")
     parser.add_argument("--base-commit", default="", help="commit the base must be, for --gate")
     parser.add_argument("--head-commit", default="", help="commit the head must be, for --gate")
@@ -443,33 +519,65 @@ def main():
     running.add_argument("--suite", choices=SUITES, default="sequences")
     running.add_argument("--profile", action="append")
     running.add_argument("--config", action="append", choices=("hook", "preload", "static"))
-    running.add_argument("--repeat", type=int, default=REPEATS)
+    running.add_argument("--repeat", type=int, default=STAGES[0], help="runs of the first stage, default 10")
+    running.add_argument("--first", type=Path, nargs=2, metavar=("BASE_RESULTS", "HEAD_RESULTS"),
+                         help="use these results as the first stage")
     running.add_argument("--tools", type=Path, help="mutator and shit-tree for both builds, default BASE")
     args = parser.parse_args()
     if bool(args.base_commit or args.head_commit) != args.gate:
         parser.error("--gate needs --base-commit and --head-commit, and they need --gate")
     if args.run != bool(args.tier and args.output):
         parser.error("--run needs --tier and --output, and they need --run")
-    if not 0 <= args.tolerance < 1 or args.repeat < 1:
-        parser.error("--tolerance must be in [0, 1) and --repeat at least 1")
+    if args.repeat < 1:
+        parser.error("--repeat must be at least 1")
+    if args.first and not args.run:
+        parser.error("--first needs --run")
     known = load_known(args.known_failures)
     allowed = load_allowed(args.allow) if args.allow else {}
     expected = args.base_commit, args.head_commit
+    builds = args.base, args.head
     if args.gate:
         check_issues(allowed)
         if args.run:
-            check_builds([build_identity(path) for path in (args.base, args.head)], expected)
-    directories = run_both(args, known) if args.run else (args.base, args.head)
-    rows = [load_results(directory) for directory in directories]
-    if args.gate:
-        check_batches(directories, rows, expected)
+            check_builds([build_identity(path) for path in builds], expected)
 
-    results = compare(*rows, known, allowed, args.tolerance)
-    lines = describe_builds(*directories) + describe_repeats(results) + report(results, allowed, args.tolerance)
-    print("\n".join(lines))
+    def load(directories):
+        rows = [load_results(directory) for directory in directories]
+        if args.gate:
+            check_batches(directories, rows, expected)
+        return rows
+
+    if args.first:
+        check_first(args.first, args.tier, builds)
+        directories = args.first
+    elif args.run:
+        cases = [
+            case for case in SUITES[args.suite](args.tier)
+            if (not args.config or case.config in args.config)
+            and (not args.profile or case.profile in args.profile)
+        ]
+        directories = run_stage(args, known, 1, cases, args.repeat)
+    else:
+        directories = builds
+    results = compare(*load(directories), allowed)
+    header = describe_builds(1, directories)
     if args.run:
-        (args.output / "compare.md").write_text("\n".join(lines) + "\n")
-    return 1 if any(result.problems for result in results) or compare_total(results, args.tolerance) else 0
+        by_id = {case.id: case for case in SUITES["all"](args.tier)}
+        for stage, repeat in enumerate(STAGES[1:], 2):
+            undecided = [by_id[result.case] for result in results if result.undecided]
+            if undecided:
+                directories = run_stage(args, known, stage, undecided, repeat)
+                add_stage(results, *load(directories))
+                header += describe_builds(stage, directories)
+
+    text = "\n".join([*header, *describe_repeats(results), *report(results, allowed)])
+    print(text)
+    if args.run:
+        args.output.mkdir(exist_ok=True)
+        (args.output / "compare.md").write_text(text + "\n")
+    if any(result.problems for result in results):
+        return WORSE
+    return UNDECIDED if any(result.undecided for result in results) else 0
 
 
 if __name__ == "__main__":
@@ -477,4 +585,4 @@ if __name__ == "__main__":
         sys.exit(main())
     except GateError as error:
         print(f"Gate: {error}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(REFUSED)
