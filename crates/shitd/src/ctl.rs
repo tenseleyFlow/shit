@@ -1628,7 +1628,7 @@ fn handle_undo(
 
     let commands = commands.into_iter().map(|cmd| {
         use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
-        let events = index
+        let mut events = index
             .checked_events_for_command(cmd.command)
             .unwrap_or_else(|err| {
                 vec![CaptureEvent {
@@ -1643,6 +1643,22 @@ fn handle_undo(
                     },
                 }]
             });
+        if cmd.ended_at.is_none() && !events.iter().any(|event| matches!(
+            &event.kind,
+            CaptureEventKind::CaptureRefused { class, .. } if class == shit_planner::COMMAND_CAPTURE_GAP
+        )) {
+            events.push(CaptureEvent {
+                id: EventId(0),
+                command: cmd.command,
+                ts: crate::server::next_ts(),
+                partial: false,
+                kind: CaptureEventKind::CaptureRefused {
+                    class: shit_planner::COMMAND_CAPTURE_GAP.to_string(),
+                    path: cmd.cwd.clone(),
+                    detail: "checkpoint-journal: no durable folder checkpoint evidence at close".into(),
+                },
+            });
+        }
         if let Some(scope) = folder_checkpoint_scope(&events) {
             detail_lines.push(scope);
         }

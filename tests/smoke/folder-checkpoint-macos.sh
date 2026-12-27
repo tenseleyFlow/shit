@@ -352,8 +352,28 @@ def readonly_directory():
     path.chmod(0o555)
 
 
-refused("readonly-file", "checkpoint-entry-kind", readonly_fork, ["/bin/rm", "-f", "b"])
-refused("readonly-dir", "checkpoint-entry-kind", readonly_directory, ["/bin/rmdir", "dir"])
+refused("readonly-file", "checkpoint-readonly-xattr", readonly_fork, ["/bin/rm", "-f", "b"])
+refused("readonly-dir", "checkpoint-readonly-xattr", readonly_directory, ["/bin/rmdir", "dir"])
+
+for kind in ("directory", "file", "resource-fork"):
+    reset(watched)
+    target = watched / "target"
+    if kind == "directory":
+        target.mkdir(mode=0o555)
+    else:
+        target.write_bytes(b"old")
+        target.chmod(0o444)
+    (watched / "b").write_bytes(b"old")
+    with daemon(f"readonly-added-{kind}") as instance, contextlib.chdir(watched):
+        pre_hook(instance)
+        run("/bin/chmod", "u+w", target)
+        if kind == "resource-fork":
+            (target / "..namedfork/rsrc").write_bytes(b"added")
+        else:
+            run("/usr/bin/xattr", "-w", "org.shit.checkpoint.added", "new", target)
+        run("/bin/rm", "b")
+        post_hook(instance)
+        assert_gap("checkpoint-readonly-xattr")
 
 refused("added-acl", "checkpoint-acl", lambda: file(watched, "a", b"earlier"),
         ["/bin/sh", "-c", '/bin/chmod +a "everyone deny delete" a && /bin/rm b'])
@@ -428,6 +448,65 @@ for closure in ("post-exec", "session-close"):
                 hook_send("session-close", "--session", interrupted[0])
                 wait_for(lambda: ended(interrupted, 2), "interrupted session was not closed")
             assert_gap("checkpoint-interrupted")
+
+def assert_refused_session_close(instance):
+    hook_send("session-close", "--session", instance[0])
+    wait_for(lambda: ended(instance, 2), "refused command did not close with its session")
+    assert_gap("checkpoint-subdirectory")
+    assert_gap("checkpoint-subdirectory", steps=2)
+
+
+for restart in (False, True):
+    reset(watched)
+    (watched / "a").write_bytes(b"old")
+    (watched / "b").write_bytes(b"old")
+    with daemon(f"refused-session-{restart}") as instance, contextlib.chdir(watched):
+        bracket(instance, 1, watched, ["/bin/rm", "a"])
+        run("/bin/mkdir", "dir")
+        Path("dir/child").write_bytes(b"old")
+        assert "checkpoint-subdirectory" in pre_hook(instance, 2).stderr
+        run("/bin/rm", "b")
+        if not restart:
+            assert_refused_session_close(instance)
+    if restart:
+        with daemon("refused-session-reopened", state=instance[1], opt_in=False):
+            assert_refused_session_close(instance)
+
+for fail_refusal in (False, True):
+    reset(watched)
+    (watched / "a").write_bytes(b"old")
+    (watched / "b").write_bytes(b"old")
+    with daemon(f"marker-insert-failed-{fail_refusal}") as instance, contextlib.chdir(watched):
+        bracket(instance, 1, watched, ["/bin/rm", "a"])
+        with sqlite3.connect(instance[1] / "index.sqlite") as db:
+            rejects = "'FolderCheckpointPending', 'FolderCheckpointRefused'" if fail_refusal else "'FolderCheckpointPending'"
+            db.execute(f"""CREATE TRIGGER reject_checkpoint BEFORE INSERT ON events
+                        WHEN new.discriminant IN ({rejects})
+                        BEGIN SELECT RAISE(ABORT, 'scratch checkpoint write failure'); END""")
+            assert "could not record pending checkpoint" in pre_hook(instance, 2).stderr
+            run("/bin/rm", "b")
+            if fail_refusal:
+                hook_send("post-exec", "--session", instance[0], "--seq", "2", "--exit-code", "0")
+                hook_send("session-close", "--session", instance[0])
+                wait_for(lambda: db.execute(
+                    "SELECT closed_logical FROM sessions WHERE id = ?",
+                    (uuid.UUID(instance[0]).bytes,),
+                ).fetchone()[0] is not None, "session did not close")
+                assert not ended(instance, 2)
+                assert_gap("checkpoint-journal: no durable folder checkpoint evidence at close")
+                assert_gap("checkpoint-journal: no durable folder checkpoint evidence at close", steps=2)
+            else:
+                db.execute("DROP TRIGGER reject_checkpoint")
+                post_hook(instance, 2)
+                assert_gap("checkpoint-journal: could not record pending checkpoint")
+    if fail_refusal:
+        with daemon("marker-insert-failed-reopened", state=instance[1], opt_in=False):
+            assert not ended(instance, 2)
+            assert_gap("checkpoint-journal: no durable folder checkpoint evidence at close")
+            with sqlite3.connect(instance[1] / "index.sqlite") as db:
+                db.execute("DROP TRIGGER reject_checkpoint")
+            post_hook(instance, 2)
+            assert_gap("checkpoint-journal: no durable folder checkpoint evidence at close")
 
 reset(watched)
 (watched / "a").write_bytes(b"old")

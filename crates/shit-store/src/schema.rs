@@ -27,9 +27,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
         6,
         include_str!("../migrations/0006-checkpoint-continuity.sql"),
     ),
+    (
+        7,
+        include_str!("../migrations/0007-checkpoint-required.sql"),
+    ),
 ];
 
-const TARGET_VERSION: u32 = 6;
+const TARGET_VERSION: u32 = 7;
 
 pub fn apply(conn: &Connection) -> Result<(), SchemaError> {
     // Pragmas first: durable but not paranoid.

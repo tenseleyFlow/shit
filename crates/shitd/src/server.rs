@@ -503,20 +503,25 @@ fn handle(
                 exit_code: None,
                 event_ids: vec![],
             };
-            if let Err(e) = index.put_command(&cmd) {
-                warn!(err = %e, "put_command failed");
-            }
             #[cfg(target_os = "macos")]
-            if let (Some((checkpoints, _)), Some(ready)) =
-                (&close_ctx.checkpoint, &close_ctx.watch_ready)
-            {
-                match checkpoints.start(
-                    command,
-                    &cmd.cwd,
+            let checkpoint = close_ctx.checkpoint.as_ref().and_then(|(checkpoints, _)| {
+                checkpoints.start(
+                    &cmd,
                     shit_planner::InodeRef::new(*cwd_dev, *cwd_inode),
                     *_sent,
                     index,
-                ) {
+                )
+            });
+            #[cfg(target_os = "macos")]
+            let journaled_by_checkpoint = checkpoint.is_some();
+            #[cfg(not(target_os = "macos"))]
+            let journaled_by_checkpoint = false;
+            if !journaled_by_checkpoint && let Err(e) = index.put_command(&cmd) {
+                warn!(err = %e, "put_command failed");
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(ready) = &close_ctx.watch_ready {
+                match checkpoint {
                     Some(Err(reason)) => ready.mark_failed(command, reason),
                     Some(Ok(deadline)) => {
                         ready.expect_checkpoint_confirmation(command, deadline);
@@ -587,7 +592,11 @@ fn handle(
                         .as_ref()
                         .is_some_and(|map| map.checkpoint_was_confirmed(command));
                     let cwd = _cwd.map(|id| shit_planner::InodeRef::new(id.dev, id.inode));
-                    checkpoints.finish(command, cwd, ready, index, blobs);
+                    if !checkpoints.finish(&existing, cwd, ready, index, blobs) {
+                        warn!(%command, "leaving command open without durable folder checkpoint evidence");
+                        close_ctx.closing.finish(command);
+                        return;
+                    }
                 }
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
                 // can't observe xattr changes under cap_enter

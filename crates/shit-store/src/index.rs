@@ -118,6 +118,14 @@ impl Index {
     }
 
     pub fn put_command(&self, cmd: &CommandRecord) -> Result<(), IndexError> {
+        self.put_command_with_checkpoint(cmd, false)
+    }
+
+    pub fn put_command_with_checkpoint(
+        &self,
+        cmd: &CommandRecord,
+        checkpoint_required: bool,
+    ) -> Result<(), IndexError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             // AU26: COALESCE(excluded.cmd_string, cmd_string) means
@@ -131,13 +139,16 @@ impl Index {
             // ships a real None — which it never does).
             "INSERT INTO commands (session, seq, cmd_string, cwd, pid, shell_kind,
                                    started_logical, started_wall_nanos,
-                                   ended_logical, ended_wall_nanos, exit_code)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                   ended_logical, ended_wall_nanos, exit_code,
+                                   folder_checkpoint_required)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(session, seq) DO UPDATE SET
                 cmd_string = COALESCE(excluded.cmd_string, cmd_string),
                 ended_logical = excluded.ended_logical,
                 ended_wall_nanos = excluded.ended_wall_nanos,
-                exit_code = excluded.exit_code",
+                exit_code = excluded.exit_code,
+                folder_checkpoint_required = MAX(folder_checkpoint_required,
+                                                 excluded.folder_checkpoint_required)",
             params![
                 cmd.command.session.as_bytes().as_slice(),
                 cmd.command.seq as i64,
@@ -150,6 +161,7 @@ impl Index {
                 cmd.ended_at.map(|t| t.logical as i64),
                 cmd.ended_at.map(|t| t.wallclock_unix_nanos as i64),
                 cmd.exit_code,
+                checkpoint_required,
             ],
         )?;
         Ok(())
@@ -513,8 +525,8 @@ impl Index {
     /// List the N most recently completed commands, latest first. S24.C
     /// uses this for `shit undo` (bare-`shit`) — no session UUID needed,
     /// the daemon picks the user's last command across all sessions.
-    /// Skips commands that haven't closed yet (`ended_wall_nanos IS NULL`)
-    /// to avoid clobbering an in-flight command.
+    /// Live commands are omitted, except for commands whose checkpoint
+    /// was refused or has no durable evidence. They block older undo.
     pub fn list_recent_commands(&self, limit: u32) -> Result<Vec<CommandRecord>, IndexError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -522,8 +534,14 @@ impl Index {
                     started_logical, started_wall_nanos,
                     ended_logical, ended_wall_nanos, exit_code
              FROM commands
-             WHERE ended_wall_nanos IS NOT NULL
-             ORDER BY ended_wall_nanos DESC, seq DESC
+             WHERE ended_wall_nanos IS NOT NULL OR (
+                 folder_checkpoint_required = 1 AND NOT EXISTS (
+                     SELECT 1 FROM events
+                     WHERE events.session = commands.session AND events.seq = commands.seq
+                     AND discriminant IN ('FolderCheckpointPending', 'FolderCheckpoint')
+                 )
+             )
+             ORDER BY COALESCE(ended_wall_nanos, started_wall_nanos) DESC, seq DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
@@ -887,6 +905,10 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
                 && detail == shit_planner::events::FOLDER_CHECKPOINT_PENDING
             {
                 "FolderCheckpointPending"
+            } else if class == shit_planner::COMMAND_CAPTURE_GAP
+                && detail.starts_with("checkpoint-")
+            {
+                "FolderCheckpointRefused"
             } else {
                 "CaptureRefused"
             },
@@ -977,6 +999,42 @@ fn decode_event_row(row: &Row<'_>) -> rusqlite::Result<CaptureEvent> {
 }
 
 impl Index {
+    pub fn checkpoint_state(&self, command: CommandId) -> Result<(bool, bool), IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let result = conn
+            .query_row(
+                "SELECT folder_checkpoint_required, EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.session = commands.session AND events.seq = commands.seq
+                 AND discriminant IN ('FolderCheckpointRefused', 'FolderCheckpoint')
+             )
+             FROM commands WHERE session = ?1 AND seq = ?2",
+                params![command.session.as_bytes().as_slice(), command.seq as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(result.unwrap_or_default())
+    }
+
+    pub fn open_checkpoint_commands(&self, session: Uuid) -> Result<Vec<CommandId>, IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT seq FROM commands WHERE session = ?1 AND ended_wall_nanos IS NULL
+             AND (folder_checkpoint_required = 1 OR EXISTS (
+                 SELECT 1 FROM events
+                 WHERE events.session = commands.session AND events.seq = commands.seq
+                 AND discriminant = 'FolderCheckpointPending'
+             ))",
+        )?;
+        let rows = stmt.query_map([session.as_bytes().as_slice()], |row| {
+            Ok(CommandId {
+                session,
+                seq: row.get::<_, i64>(0)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn pending_checkpoints(
         &self,
         session: Uuid,

@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shit_planner::events::{
-    COMMAND_CAPTURE_GAP, CaptureEvent, CaptureEventKind as Kind, CommandId, EventId, EvidencePath,
-    FOLDER_CHECKPOINT_PENDING, TreeOp,
+    COMMAND_CAPTURE_GAP, CaptureEvent, CaptureEventKind as Kind, CommandId, CommandRecord, EventId,
+    EvidencePath, FOLDER_CHECKPOINT_PENDING, TreeOp,
 };
 use shit_planner::{
     BlobHash, FileKind, FileMetadata, FilePreImageSource, InodeRef, PlannerStore, TimePoint,
@@ -92,8 +92,7 @@ impl Checkpoints {
     /// None means the command did not opt in.
     pub fn start(
         &self,
-        command: CommandId,
-        cwd: &Path,
+        record: &CommandRecord,
         expected: InodeRef,
         sent_unix_nanos: u64,
         index: &Index,
@@ -101,6 +100,8 @@ impl Checkpoints {
         if self.roots.is_empty() {
             return None;
         }
+        let command = record.command;
+        let cwd = &record.cwd;
         let received = Instant::now();
         let queued = SystemTime::now()
             .duration_since(UNIX_EPOCH + Duration::from_nanos(sent_unix_nanos))
@@ -112,6 +113,11 @@ impl Checkpoints {
             .iter()
             .filter(|opted| root.starts_with(opted))
             .max_by_key(|opted| opted.components().count())?;
+        if let Err(err) = index.put_command_with_checkpoint(record, true) {
+            let reason = format!("checkpoint-journal: could not record checkpoint command: {err}");
+            self.publish(index, None, &[gap_event(command, root, reason.clone())]);
+            return Some(Err(reason));
+        }
         match index.pending_checkpoints(command.session, Some(command.seq)) {
             Ok(rows) if !rows.is_empty() => {
                 return Some(Err("checkpoint-readiness: repeated pre-exec".into()));
@@ -126,7 +132,12 @@ impl Checkpoints {
         let marker =
             match index.put_event(&gap_event(command, root, FOLDER_CHECKPOINT_PENDING.into())) {
                 Ok(marker) => marker,
-                Err(err) => return Some(Err(format!("checkpoint-journal: {err}"))),
+                Err(err) => {
+                    let reason =
+                        format!("checkpoint-journal: could not record pending checkpoint: {err}");
+                    self.publish(index, None, &[gap_event(command, root, reason.clone())]);
+                    return Some(Err(reason));
+                }
             };
         let budget = Duration::from_millis(self.limits.deadline_ms);
         let deadline = received + budget.saturating_sub(queued);
@@ -169,25 +180,23 @@ impl Checkpoints {
 
     pub fn finish(
         &self,
-        command: CommandId,
+        record: &CommandRecord,
         cwd: Option<InodeRef>,
         ready: bool,
         index: &Index,
         blobs: &BlobStore,
-    ) {
-        let marker = match index.pending_checkpoints(command.session, Some(command.seq)) {
-            Ok(rows) => rows.first().map(|(_, id)| *id),
-            Err(err) => {
-                tracing::error!(%command, %err, "could not read pending folder checkpoints");
-                return;
-            }
+    ) -> bool {
+        let command = record.command;
+        let Ok(marker) = pending_marker(index, command) else {
+            return false;
         };
         let Some(checkpoint) = self.pending.lock().unwrap().remove(&command) else {
-            if let Some(marker) = marker {
-                self.interrupted(index, command, marker);
-            }
-            return;
+            return self.refuse_interrupted(index, record, marker);
         };
+        if marker.is_none() {
+            let _ = checkpoint.cleanup();
+            return self.refuse_interrupted(index, record, None);
+        }
         let root = checkpoint.root.clone();
         let result = if !ready {
             Err(Gap::new(
@@ -208,20 +217,23 @@ impl Checkpoints {
                     format!("{}: {}", gap.code, gap.detail),
                 )]
             });
-        self.publish(index, marker, &events);
+        self.publish(index, marker, &events) || marker.is_some()
     }
 
     pub fn close_session(&self, session: uuid::Uuid, index: &Index, ts: TimePoint) {
-        let Ok(markers) = index.pending_checkpoints(session, None) else {
+        let Ok(commands) = index.open_checkpoint_commands(session).inspect_err(|err| {
+            tracing::error!(%session, %err, "could not read open checkpoint commands");
+        }) else {
             return;
         };
-        for (command, marker) in markers {
+        for command in commands {
             if let Some(checkpoint) = self.pending.lock().unwrap().remove(&command) {
                 let _ = checkpoint.cleanup();
             }
-            self.interrupted(index, command, marker);
             if let Some(mut record) = index.command_by_id(command)
                 && record.ended_at.is_none()
+                && let Ok(marker) = pending_marker(index, command)
+                && self.refuse_interrupted(index, &record, marker)
             {
                 record.ended_at = Some(ts);
                 if let Err(err) = index.put_command(&record) {
@@ -231,27 +243,53 @@ impl Checkpoints {
         }
     }
 
-    fn interrupted(&self, index: &Index, command: CommandId, marker: EventId) {
-        let path = index
-            .command_by_id(command)
-            .map(|row| row.cwd)
-            .unwrap_or_default();
+    fn refuse_interrupted(
+        &self,
+        index: &Index,
+        record: &CommandRecord,
+        marker: Option<EventId>,
+    ) -> bool {
+        let command = record.command;
+        let Ok((required, outcome)) = index.checkpoint_state(command).inspect_err(|err| {
+            tracing::error!(%command, %err, "could not read folder checkpoint outcome");
+        }) else {
+            return false;
+        };
+        if outcome || (!required && marker.is_none()) {
+            return true;
+        }
+        let reason = if marker.is_some() {
+            "checkpoint-interrupted: no live checkpoint survived to close"
+        } else {
+            "checkpoint-journal: no durable folder checkpoint evidence at close"
+        };
         self.publish(
             index,
-            Some(marker),
-            &[gap_event(
-                command,
-                &path,
-                "checkpoint-interrupted: no live checkpoint survived to close".into(),
-            )],
-        );
+            marker,
+            &[gap_event(command, &record.cwd, reason.into())],
+        ) || marker.is_some()
     }
 
-    fn publish(&self, index: &Index, pending: Option<EventId>, events: &[CaptureEvent]) {
-        if let Err(err) = index.replace_pending_checkpoint(pending, events) {
-            tracing::error!(%err, "could not publish folder checkpoint outcome");
-        }
+    fn publish(&self, index: &Index, pending: Option<EventId>, events: &[CaptureEvent]) -> bool {
+        index
+            .replace_pending_checkpoint(pending, events)
+            .inspect_err(|err| {
+                tracing::error!(%err, "could not publish folder checkpoint outcome");
+            })
+            .is_ok()
     }
+}
+
+fn pending_marker(
+    index: &Index,
+    command: CommandId,
+) -> std::result::Result<Option<EventId>, shit_store::IndexError> {
+    index
+        .pending_checkpoints(command.session, Some(command.seq))
+        .inspect_err(
+            |err| tracing::error!(%command, %err, "could not read pending folder checkpoint"),
+        )
+        .map(|rows| rows.first().map(|(_, id)| *id))
 }
 
 fn gap_event(command: CommandId, path: &Path, detail: String) -> CaptureEvent {
@@ -968,20 +1006,29 @@ fn differences<'a>(
                 ));
             }
         }
-        if let Some(old) = old
-            && (!can_restore_owner(&old.meta, parent_gid)
-                || (old.meta.mode & 0o200 == 0
-                    && old
+        if let Some(old) = old {
+            if !can_restore_owner(&old.meta, parent_gid) {
+                return Err(Gap::new(
+                    "checkpoint-entry-kind",
+                    &root.join(name),
+                    "entry has ownership the executor cannot restore",
+                ));
+            }
+            if old.meta.mode & 0o200 == 0
+                && [Some(old), new].into_iter().flatten().any(|entry| {
+                    entry
                         .meta
                         .xattrs
                         .keys()
-                        .any(|name| shit_planner::executors::xattr::is_restorable_xattr(name))))
-        {
-            return Err(Gap::new(
-                "checkpoint-entry-kind",
-                &root.join(name),
-                "entry has metadata the executor cannot restore",
-            ));
+                        .any(|name| shit_planner::executors::xattr::is_restorable_xattr(name))
+                })
+            {
+                return Err(Gap::new(
+                    "checkpoint-readonly-xattr",
+                    &root.join(name),
+                    "an entry that started read-only needs extended attributes or a resource fork restored or removed",
+                ));
+            }
         }
         if let (Some(old), Some(new)) = (old, new)
             && old.kind != new.kind
