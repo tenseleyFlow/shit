@@ -1,0 +1,2 @@
+rm pairs=200 delta_us=78.0/1402.0 removed_paths=200 old=0 drops=0
+A->B->C pairs=2 modified_callbacks=2 read_B=0
