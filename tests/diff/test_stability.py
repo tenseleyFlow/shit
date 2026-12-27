@@ -83,7 +83,7 @@ class CiSetTest(unittest.TestCase):
             return {case.id for tier in TIERS for case in SUITES[suite](tier)}
         self.assertTrue(UNSTABLE)
         self.assertEqual(UNSTABLE & ids("ci"), set())
-        for suite in ("all", "sequences"):
+        for suite in ("all", "compare"):
             self.assertLessEqual(UNSTABLE, ids(suite))
         self.assertEqual(len(SUITES["ci"]("ebpf-lsm")), 377 - len(UNSTABLE))
         self.assertEqual(len(SUITES["ci"]("fanotify-perm")), 377)

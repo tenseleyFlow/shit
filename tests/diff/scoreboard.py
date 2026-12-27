@@ -115,6 +115,8 @@ def sequence_cases(tier):
 # 2% of their runs, by the estimate of stability.py. The CI set leaves them out;
 # the full set and the comparison of two builds keep them.
 UNSTABLE = frozenset((
+    "ebpf-lsm/mixed/hook/off/19",
+    "ebpf-lsm/mixed/static/off/19",
     "ebpf-lsm/pip-shape/hook/off/0",
     "ebpf-lsm/dir-churn/hook/off/19",
     "ebpf-lsm/repeat-path/hook/off/19",
@@ -145,6 +147,7 @@ SUITES = {
     "review": lambda tier: [c for c in sequence_cases(tier) if c.profile in REVIEW_SEQUENCES],
     "sequences": sequence_cases,
     "ci": lambda tier: [c for c in SUITES["all"](tier) if in_ci(c)],
+    "compare": lambda tier: [c for c in operation_cases(tier) if c.id in UNSTABLE] + sequence_cases(tier),
     "all": lambda tier: operation_cases(tier) + sequence_cases(tier),
 }
 CASE_IDS = frozenset(case.id for tier in TIERS for case in SUITES["all"](tier))

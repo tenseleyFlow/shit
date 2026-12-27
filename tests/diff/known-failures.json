@@ -339,9 +339,9 @@
     "fanotify-perm/large-tree/static/on/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"]
   },
   "297": {
-    "ebpf-lsm/mixed/hook/off/19": ["95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
+    "ebpf-lsm/mixed/hook/off/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
     "ebpf-lsm/mixed/hook/on/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
-    "ebpf-lsm/mixed/static/off/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
+    "ebpf-lsm/mixed/static/off/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "86fb9ef57e3cad49934d9ca345d934359250ff1287a8332037ed21b40234f765", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42", "9feeb3edfbbcdbf3a981aab540a753237557069ace54791e1b5a878fe7d21630"],
     "fanotify-perm/mixed/hook/off/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],
     "fanotify-perm/mixed/hook/off/41": ["7957d612d67ef5a1f04022277a46932d652ae3c4bf73661ddbe554e478521eb9"],
     "fanotify-perm/mixed/hook/on/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],

@@ -516,7 +516,7 @@ def main():
     running.add_argument("--run", action="store_true")
     running.add_argument("--tier", choices=TIERS)
     running.add_argument("--output", type=Path)
-    running.add_argument("--suite", choices=SUITES, default="sequences")
+    running.add_argument("--suite", choices=SUITES, default="compare")
     running.add_argument("--profile", action="append")
     running.add_argument("--config", action="append", choices=("hook", "preload", "static"))
     running.add_argument("--repeat", type=int, default=STAGES[0], help="runs of the first stage, default 10")

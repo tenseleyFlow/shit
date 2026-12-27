@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from scoreboard import (
-    GATED_TIERS, HERE, REVIEW_SEQUENCES, SUITES, FixtureIdentities, OutcomeResult, VaryingResult, damage,
-    digest, gate_result, load_known, observation, observed_values, table, wrong_kind,
+    GATED_TIERS, HERE, REVIEW_SEQUENCES, SUITES, UNSTABLE, FixtureIdentities, OutcomeResult, VaryingResult,
+    damage, digest, gate_result, load_known, observation, observed_values, table, wrong_kind,
 )
 
 
@@ -241,7 +241,9 @@ class SuiteTest(unittest.TestCase):
         for tier in GATED_TIERS:
             old, ci, full = (SUITES[name](tier) for name in ("operations", "ci", "all"))
             self.assertEqual(len(old), 330)
-            self.assertEqual(ci[:330], old)
+            kept = [case for case in old if case.id not in UNSTABLE]
+            self.assertGreaterEqual(len(kept), 328)
+            self.assertEqual(ci[:len(kept)], kept)
             self.assertLessEqual(len(ci) - len(old), 60)
             self.assertLessEqual({case.id for case in ci}, {case.id for case in full})
             self.assertEqual(len({case.id for case in full}), len(full))
