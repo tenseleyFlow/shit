@@ -488,14 +488,17 @@ impl LinuxCaptureRuntime {
                 ws.acct.disable_dentry_rule();
             }
             let may_prove_birth = drained
+                && self.fmode_created_trusted
                 && ws.entry_decode_losses == Some(crate::ebpf::ringbuf_reader::decode_loss_count())
                 && mounts_stable
                 && ws.acct.dentry_rule_enabled()
-                && ws.acct.listing_complete()
-                && ws.pending_creates.is_empty();
+                && ws.acct.listing_complete();
             let observations = ws.acct.close(ws.silent_send_failures, kernel_losses_now);
             if may_prove_birth && observations.is_empty() {
-                for fact in ws.entry_evidence.close() {
+                for fact in ws
+                    .entry_evidence
+                    .close(ws.pending_creates.is_empty(), &ws.pre_opens)
+                {
                     let response = HelperResponse::EntryEvidence {
                         session: command.session,
                         seq: command.seq,

@@ -11,6 +11,7 @@ use shit_proto::wire_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{Metadata, symlink_metadata};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -148,89 +149,141 @@ impl WatchEvidence {
         }
     }
 
-    pub(super) fn close(&self) -> Vec<Fact<String>> {
+    pub(super) fn close(
+        &self,
+        all_creates_resolved: bool,
+        held: &BTreeMap<(u64, u64), OwnedFd>,
+    ) -> Vec<Fact<String>> {
         if self.overflow || self.ready_ns.is_none() {
             return Vec::new();
         }
         let instance = u64::from(std::process::id());
         let mut serial = 0;
-        self.records
+        let mut facts: Vec<_> = self
+            .records
             .iter()
             .filter_map(|(stamp, record)| {
                 let Record::Rename { id, from, to } = record else {
                     return None;
                 };
-                if let Some(facts) =
-                    self.removed_birth(*stamp, *id, from, to, instance, &mut serial)
-                {
-                    Some(Vec::from(facts))
-                } else {
+                self.birth_in_existing_parent(
+                    (*stamp, *id, from, to),
+                    instance,
+                    &mut serial,
+                    all_creates_resolved,
+                    held,
+                )
+                .or_else(|| {
+                    if !all_creates_resolved {
+                        return None;
+                    }
                     self.replacement_in_new_directory(*stamp, *id, from, to, instance, &mut serial)
-                }
+                })
             })
             .flatten()
-            .collect()
+            .collect();
+        for (stamp, record) in &self.records {
+            if let Record::Unlink {
+                id,
+                slot,
+                directory: true,
+            } = record
+                && let Some(birth) =
+                    self.removed_directory_birth(*stamp, *id, slot, instance, &mut serial)
+            {
+                facts.push(birth);
+            }
+        }
+        facts
     }
 
-    fn removed_birth(
+    fn birth_in_existing_parent(
         &self,
-        renamed: Stamp,
-        id: Id,
-        from: &Slot,
-        to: &Slot,
+        (renamed, id, from, to): (Stamp, Id, &Slot, &Slot),
         instance: u64,
         serial: &mut u64,
-    ) -> Option<[Fact<String>; 7]> {
+        all_creates_resolved: bool,
+        held: &BTreeMap<(u64, u64), OwnedFd>,
+    ) -> Option<Vec<Fact<String>>> {
         let ready = self.ready_ns?;
         if id.inode == 0 || self.baseline_ids.contains(&id) || from == to {
             return None;
         }
         let src = from.path(&self.parents)?;
         let dst = to.path(&self.parents)?;
+        let surviving = symlink_metadata(&dst)
+            .is_ok_and(|meta| meta.is_file() && stat_id(&meta) == id && meta.nlink() == 1);
         if self.start.contains_key(&src) {
             return None;
         }
-        let old = *self.start.get(&dst)?;
-        let old_id = old.id?;
-        let hash = *self.hashes.get(&old_id)?;
-        if old.kind != Some(FileKindWire::Regular) || old.links != Some(1) {
+        let (displaced, old_id, hash) = match self.start.get(&dst) {
+            Some(old) if old.kind == Some(FileKindWire::Regular) && old.links == Some(1) => {
+                let old_id = old.id?;
+                (
+                    State::Present(*old),
+                    Some(old_id),
+                    Some(*self.hashes.get(&old_id)?),
+                )
+            }
+            Some(_) => return None,
+            None => (State::Absent, None, None),
+        };
+
+        let mut creates = self
+            .records
+            .iter()
+            .filter_map(|(stamp, record)| match record {
+                Record::Intent {
+                    slot,
+                    kind: Operation::Create,
+                    mode,
+                } if slot == from && mode & libc::S_IFMT == libc::S_IFREG => Some(*stamp),
+                _ => None,
+            });
+        let create = creates.next()?;
+        if creates.next().is_some() {
             return None;
         }
-
-        let mut create = None;
         let mut open = None;
         let mut unlink = None;
         for &(stamp, ref record) in &self.records {
             match record {
-                Record::Intent { kind, .. } if *kind == Operation::Link => {
-                    // This ring lacks the link's source identity.
+                // With a surviving single-link source, unrelated link intents
+                // are harmless only if the displaced file also has no aliases.
+                Record::Intent {
+                    kind: Operation::Link,
+                    ..
+                } if !surviving
+                    || old_id.is_some_and(|old| {
+                        !held
+                            .get(&(old.dev, old.inode))
+                            .is_some_and(|fd| unlinked(fd, old))
+                    }) =>
+                {
                     return None;
                 }
                 Record::Intent { slot, kind, mode } if slot == from || slot == to => {
                     if slot != from
                         || *kind != Operation::Create
                         || mode & libc::S_IFMT != libc::S_IFREG
-                        || create.replace(stamp).is_some()
+                        || stamp != create
                     {
                         return None;
                     }
                 }
+                // A new creating open starts a new lifetime, even if the
+                // filesystem reused an inode previously seen at another name.
                 Record::Open {
                     id: object,
                     parent,
                     links,
                     mode,
                     flags,
-                } if *object == id
-                    || (*parent == Some(from.parent) && mode & FMODE_CREATED != 0)
-                    || *object == old_id =>
-                {
-                    if *object != id
-                        || *parent != Some(from.parent)
-                        || *links != 1
-                        || mode & FMODE_CREATED == 0
-                        || open.replace((stamp, *flags)).is_some()
-                    {
+                } if *object == id && (!surviving || stamp.ts >= create.ts) => {
+                    if *links != 1 || (mode & FMODE_CREATED != 0 && *parent != Some(from.parent)) {
+                        return None;
+                    }
+                    if mode & FMODE_CREATED != 0 && open.replace((stamp, *flags)).is_some() {
                         return None;
                     }
                 }
@@ -238,8 +291,8 @@ impl WatchEvidence {
                     id: object,
                     from: other_src,
                     to: other_dst,
-                } if *object == id
-                    || *object == old_id
+                } if (*object == id && (!surviving || stamp.ts >= create.ts))
+                    || Some(*object) == old_id
                     || [other_src, other_dst].iter().any(|slot| {
                         *slot == from || *slot == to || self.touches_parent(slot, &src, &dst)
                     }) =>
@@ -252,8 +305,8 @@ impl WatchEvidence {
                     id: object,
                     slot,
                     directory,
-                } if *object == id
-                    || *object == old_id
+                } if (*object == id && (!surviving || stamp.ts >= create.ts))
+                    || Some(*object) == old_id
                     || slot == from
                     || slot == to
                     || self.touches_parent(slot, &src, &dst) =>
@@ -269,22 +322,36 @@ impl WatchEvidence {
                 _ => {}
             }
         }
-        let create = create?;
         let (opened, flags) = open?;
-        let unlink = unlink?;
-        if [ready, create.ts, opened.ts, renamed.ts, unlink.ts]
+        if [ready, create.ts, opened.ts, renamed.ts]
             .windows(2)
             .any(|times| times[0] >= times[1])
-            || [create, opened, unlink]
+            || [create, opened]
                 .iter()
-                .any(|s| s.pid == 0 || s.tid == 0 || s.pid != renamed.pid || s.tid != renamed.tid)
+                .any(|s| s.pid == 0 || s.tid == 0 || s.pid != create.pid || s.tid != create.tid)
+            || self.records.iter().any(|(stamp, record)| {
+                (create.ts..=opened.ts).contains(&stamp.ts)
+                    && match record {
+                        Record::Intent { slot, .. } => slot.parent == from.parent && slot != from,
+                        Record::Open {
+                            id: object,
+                            parent,
+                            mode,
+                            ..
+                        } => {
+                            *object != id
+                                && *parent == Some(from.parent)
+                                && mode & FMODE_CREATED != 0
+                        }
+                        _ => false,
+                    }
+            })
         {
             return None;
         }
         if !self.stable_parent(&src, from.parent)
             || !self.stable_parent(&dst, to.parent)
             || !absent(&src)
-            || !absent(&dst)
         {
             return None;
         }
@@ -339,8 +406,26 @@ impl WatchEvidence {
             complete: true,
             hash,
         };
-        let displaced = State::Present(old);
-        Some([
+        let final_state = if let Some(unlink) = unlink {
+            if !all_creates_resolved || old_id.is_none() || unlink.ts <= renamed.ts || unlink.pid != renamed.pid
+                || unlink.tid != renamed.tid || opened.pid != renamed.pid
+                || opened.tid != renamed.tid || !absent(&dst)
+                || self.records.iter().any(|(_, record)| {
+                    matches!(record, Record::Open { id: object, parent, mode, .. }
+                        if Some(*object) == old_id
+                            || (*object == id && mode & FMODE_CREATED == 0)
+                            || (*object != id && *parent == Some(from.parent) && mode & FMODE_CREATED != 0))
+                })
+            {
+                return None;
+            }
+            State::Absent
+        } else if surviving {
+            incoming
+        } else {
+            return None;
+        };
+        let mut facts = vec![
             Fact::Birth {
                 obs: Box::new(observe(
                     create,
@@ -361,16 +446,6 @@ impl WatchEvidence {
                     Some(to_ep(displaced, incoming)),
                 )),
             },
-            Fact::Removal {
-                obs: Box::new(observe(
-                    unlink,
-                    unlink,
-                    Operation::Unlink,
-                    0,
-                    Some(to_ep(incoming, State::Absent)),
-                    None,
-                )),
-            },
             boundary(
                 from_ep(State::Unknown, State::Unknown),
                 BoundaryPhase::Start,
@@ -387,15 +462,121 @@ impl WatchEvidence {
                 to_ep(State::Unknown, State::Unknown),
                 BoundaryPhase::Start,
                 displaced,
-                Some(hash),
+                hash,
             ),
             boundary(
                 to_ep(State::Unknown, State::Unknown),
                 BoundaryPhase::End,
-                State::Absent,
+                final_state,
                 None,
             ),
-        ])
+        ];
+        if let Some(unlink) = unlink {
+            facts.push(Fact::Removal {
+                obs: Box::new(observe(
+                    unlink,
+                    unlink,
+                    Operation::Unlink,
+                    0,
+                    Some(to_ep(incoming, State::Absent)),
+                    None,
+                )),
+            });
+        }
+        Some(facts)
+    }
+
+    fn removed_directory_birth(
+        &self,
+        removed: Stamp,
+        directory: Id,
+        slot: &Slot,
+        instance: u64,
+        serial: &mut u64,
+    ) -> Option<Fact<String>> {
+        let path = slot.path(&self.parents)?;
+        if directory.inode == 0
+            || self.baseline_ids.contains(&directory)
+            || self.start.contains_key(&path)
+            || !self.stable_parent(&path, slot.parent)
+            || !absent(&path)
+        {
+            return None;
+        }
+        let mut mkdir = None;
+        let mut child_move = None;
+        for (stamp, record) in &self.records {
+            match record {
+                Record::Intent {
+                    slot: name, kind, ..
+                } if self.touches_parent(name, &path, &path) => {
+                    if name != slot || *kind != Operation::Mkdir || mkdir.replace(*stamp).is_some()
+                    {
+                        return None;
+                    }
+                }
+                Record::Rename { id, from, to }
+                    if *id == directory
+                        || self.touches_parent(from, &path, &path)
+                        || self.touches_parent(to, &path, &path) =>
+                {
+                    return None;
+                }
+                Record::Rename { from, to, .. }
+                    if to.parent == directory && from.parent != directory =>
+                {
+                    child_move =
+                        Some(child_move.map_or(stamp.ts, |first: u64| first.min(stamp.ts)));
+                }
+                Record::Unlink {
+                    id,
+                    slot: name,
+                    directory: is_dir,
+                } if *id == directory || self.touches_parent(name, &path, &path) => {
+                    if *stamp != removed || *id != directory || name != slot || !is_dir {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mkdir = mkdir?;
+        let child_move = child_move?;
+        if mkdir.ts <= self.ready_ns? || mkdir.ts >= child_move || child_move >= removed.ts {
+            return None;
+        }
+        *serial += 1;
+        Some(Fact::Birth {
+            obs: Box::new(Observation {
+                tier: Tier::Lsm,
+                instance,
+                stream: 0,
+                serial: *serial,
+                pid: Some(mkdir.pid),
+                tid: Some(u64::from(mkdir.tid)),
+                call_id: None,
+                clock: Clock::KernelMonotonic,
+                begin_ns: Some(mkdir.ts),
+                end_ns: Some(child_move),
+                native_id: None,
+                op: Operation::Mkdir,
+                phase: Phase::Success,
+                errno: None,
+                flags: 0,
+                from: None,
+                to: Some(Endpoint {
+                    path: wire_path::encode(&path),
+                    parent: Some(slot.parent),
+                    before: State::Absent,
+                    after: State::Present(Identity {
+                        id: Some(directory),
+                        kind: Some(FileKindWire::Directory),
+                        links: None,
+                    }),
+                }),
+                fields: 0,
+            }),
+        })
     }
 
     fn replacement_in_new_directory(
@@ -695,4 +876,15 @@ fn stat_id(meta: &Metadata) -> Id {
 
 fn absent(path: &Path) -> bool {
     symlink_metadata(path).is_err_and(|err| err.raw_os_error() == Some(libc::ENOENT))
+}
+
+fn unlinked(fd: &OwnedFd, id: Id) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the descriptor is owned and the writable buffer has the correct layout.
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: fstat initialized the structure on success.
+    let stat = unsafe { stat.assume_init() };
+    stat.st_dev == id.dev && stat.st_ino == id.inode && stat.st_nlink == 0
 }

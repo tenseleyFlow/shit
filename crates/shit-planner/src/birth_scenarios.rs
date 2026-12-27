@@ -508,6 +508,63 @@ fn check_birth_request(
 }
 
 #[test]
+fn surviving_kernel_birth_preserves_a_preexisting_destination() {
+    for (existing, hash_matches) in [(false, true), (true, true), (true, false)] {
+        let mut sim = Sim::new();
+        sim.seed_dir("d", 0o755);
+        if existing {
+            sim.seed_file("d/destination", b"original", 0o640);
+        }
+        let before = sim.snapshot();
+        sim.recorded_write("d/source", b"incoming");
+        sim.recorded_move("d/source", "d/destination", RenameImage::Helper);
+        let mut bounds = Vec::new();
+        for event in &mut sim.events {
+            match &mut event.kind {
+                CaptureEventKind::EntryEvidence(Fact::Birth { obs }) => obs.tier = Tier::Lsm,
+                CaptureEventKind::EntryEvidence(Fact::Transfer { obs }) => {
+                    obs.tier = Tier::Lsm;
+                    let src = obs.from.as_ref().unwrap();
+                    let dst = obs.to.as_ref().unwrap();
+                    let hash = if existing {
+                        Some(
+                            *blake3::hash(if hash_matches {
+                                b"original"
+                            } else {
+                                b"bad hash"
+                            })
+                            .as_bytes(),
+                        )
+                    } else {
+                        None
+                    };
+                    for (ep, start, hash) in [(src, State::Absent, None), (dst, dst.before, hash)] {
+                        for (phase, state, hash) in [
+                            (BoundaryPhase::Start, start, hash),
+                            (BoundaryPhase::End, ep.after, None),
+                        ] {
+                            bounds.push(Fact::Boundary {
+                                path: ep.path.clone(),
+                                parent: ep.parent,
+                                phase,
+                                state,
+                                complete: true,
+                                hash,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for fact in bounds {
+            sim.emit(CaptureEventKind::EntryEvidence(fact));
+        }
+        check_birth_request(&sim, None, &before, hash_matches);
+    }
+}
+
+#[test]
 fn r2_diff_child_and_aliases_refuse_without_a_birth() {
     for spelling in ["parent", "alias", "PARENT"] {
         for split in [false, true] {

@@ -484,7 +484,7 @@ impl LiveBirths {
                     return None;
                 }
                 let (birth, born) = birth_at_slot(births.get(object)?, src)?;
-                if !earlier(birth, obs)
+                if !ordered_before(birth, obs)
                     || src.before != born.after
                     || present(src.before)?.1 != FileKindWire::Regular
                 {
@@ -498,32 +498,43 @@ impl LiveBirths {
                     obs.tier == Tier::Lsm,
                 )?;
                 let mut consumed = vec![event.id, source_create];
-                if rows
-                    .get(from.as_path())?
-                    .iter()
-                    .any(|row| !consumed.contains(&row.id))
-                {
-                    return None;
+                for &row in rows.get(from.as_path())? {
+                    if consumed.contains(&row.id) {
+                        continue;
+                    }
+                    if matches!(&row.kind, CaptureEventKind::MetadataChange { inode, .. }
+                        if inode == object)
+                    {
+                        consumed.push(row.id);
+                    } else {
+                        return None;
+                    }
                 }
 
                 let mut restore = None;
                 let from_parent = inode(src.parent?);
                 let to_parent = inode(dst.parent?);
-                if obs.tier == Tier::Lsm
-                    && !(closed_slot(&boundaries, src, State::Absent)
-                        && closed_slot(&boundaries, dst, dst.after)
-                        && births.get(&to_parent).is_some_and(|directory| {
-                            unique(directory.iter().filter(|(mkdir, ep)| {
-                                mkdir.op == Operation::Mkdir
-                                    && earlier(mkdir, birth)
-                                    && Some(ep.path.0.as_path()) == to.parent()
-                                    && closed_slot(&boundaries, ep, ep.after)
-                            }))
-                            .is_some()
-                        }))
-                {
-                    return None;
-                }
+                let parent_born = births.get(&to_parent).is_some_and(|entries| {
+                    unique(entries.iter().filter(|(mkdir, ep)| {
+                        mkdir.op == Operation::Mkdir
+                            && earlier(mkdir, birth)
+                            && Some(ep.path.0.as_path()) == to.parent()
+                            && (obs.tier != Tier::Lsm
+                                || closed_slot(&boundaries, ep, State::Absent, ep.after).is_some())
+                    }))
+                    .is_some()
+                });
+                let start_hash = if obs.tier == Tier::Lsm {
+                    closed_slot(&boundaries, src, State::Absent, State::Absent)?;
+                    let start_state = if parent_born {
+                        State::Absent
+                    } else {
+                        dst.before
+                    };
+                    closed_slot(&boundaries, dst, start_state, dst.after)?
+                } else {
+                    None
+                };
 
                 let mut victim = None;
                 // A live file may have been modified after the transfer.
@@ -540,17 +551,6 @@ impl LiveBirths {
                         .and_then(|matches| birth_at_slot(matches, dst))
                         .filter(|(previous, _)| earlier(previous, obs));
                     let earlier_victim = prior_birth.is_some();
-                    let parent_born = births.get(&to_parent).is_some_and(|matches| {
-                        matches
-                            .iter()
-                            .filter(|(mkdir, ep)| {
-                                mkdir.op == Operation::Mkdir
-                                    && earlier(mkdir, birth)
-                                    && ep.path.0 == to.parent().unwrap_or_else(|| Path::new(""))
-                            })
-                            .count()
-                            == 1
-                    });
                     if let Some((_, victim_birth)) = prior_birth.filter(|_| parent_born) {
                         consumed.push(creation_row(
                             &rows,
@@ -563,9 +563,10 @@ impl LiveBirths {
                         return None;
                     } else {
                         let image = unique(rows.get(to.as_path())?.iter().filter(|row| {
-                            matches!(&row.kind, CaptureEventKind::FilePreImage { source, inode, .. }
+                            matches!(&row.kind, CaptureEventKind::FilePreImage { source, inode, blob, .. }
                                 if source.has_content() && *source != crate::FilePreImageSource::ShimRenameSubtree
-                                    && *inode == old)
+                                    && *inode == old && (obs.tier != Tier::Lsm
+                                        || start_hash.is_some_and(|hash| *blob == BlobHash::from_bytes(hash))))
                         }))?;
                         restore = Some(image.id);
                         consumed.push(image.id);
@@ -652,21 +653,27 @@ impl LiveBirths {
 fn closed_slot(
     boundaries: &HashMap<&Path, Vec<&EntryFact>>,
     endpoint: &Endpoint,
+    start: State,
     end: State,
-) -> bool {
-    let Some(rows) = boundaries.get(endpoint.path.0.as_path()) else {
-        return false;
-    };
+) -> Option<Option<[u8; 32]>> {
+    let rows = boundaries.get(endpoint.path.0.as_path())?;
     let at = |phase, expected| {
-        unique(rows.iter().filter(
+        let fact = unique(rows.iter().filter(
             |fact| matches!(fact, Fact::Boundary { phase: observed, .. } if *observed == phase),
-        ))
-        .is_some_and(|fact| {
-            matches!(fact, Fact::Boundary { parent, state, complete: true, .. }
-            if *parent == endpoint.parent && *state == expected)
-        })
+        ))?;
+        match fact {
+            Fact::Boundary {
+                parent,
+                state,
+                complete: true,
+                hash,
+                ..
+            } if *parent == endpoint.parent && *state == expected => Some(*hash),
+            _ => None,
+        }
     };
-    at(BoundaryPhase::Start, State::Absent) && at(BoundaryPhase::End, end)
+    at(BoundaryPhase::End, end)?;
+    at(BoundaryPhase::Start, start)
 }
 
 fn birth_at_slot<'a>(
@@ -699,14 +706,16 @@ fn valid_observation(obs: &Obs) -> bool {
 }
 
 fn earlier(before: &Obs, after: &Obs) -> bool {
+    ordered_before(before, after)
+        && (before.tier != Tier::Lsm || (before.pid == after.pid && before.tid == after.tid))
+}
+
+fn ordered_before(before: &Obs, after: &Obs) -> bool {
     before.tier == after.tier
         && before.clock == after.clock
         && before.clock != Clock::Unknown
         && (before.instance == after.instance || before.clock == Clock::KernelMonotonic)
-        && (before.tier != Tier::Lsm
-            || (before.instance == after.instance
-                && before.pid == after.pid
-                && before.tid == after.tid))
+        && (before.tier != Tier::Lsm || before.instance == after.instance)
         && before.end_ns < after.begin_ns
 }
 
