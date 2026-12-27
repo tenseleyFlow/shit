@@ -580,9 +580,30 @@ fn bracket_born_dirs(
     let events: Vec<&CaptureEvent> = live.iter().rev().copied().collect();
     let mut removed: Vec<(PathBuf, u32)> = Vec::new();
     let mut born: Vec<PathBuf> = Vec::new();
+    let mut unproved_creates = HashSet::new();
+    let mut unproved_removed = std::collections::BTreeSet::new();
     let mut created_mode: std::collections::BTreeMap<PathBuf, u32> =
         std::collections::BTreeMap::new();
     for (i, e) in events.iter().enumerate() {
+        match &e.kind {
+            CaptureEventKind::TreeOp(TreeOp::Create {
+                path,
+                inode,
+                kind: FileKind::Directory,
+                ..
+            }) if !proved_creates.contains_key(&e.id) && inode.inode != 0 => {
+                unproved_creates.insert((path, *inode));
+            }
+            CaptureEventKind::TreeOp(TreeOp::Unlink {
+                path,
+                inode,
+                kind: FileKind::Directory,
+                ..
+            }) if unproved_creates.contains(&(path, *inode)) => {
+                unproved_removed.insert(path);
+            }
+            _ => {}
+        }
         let (path, mode, is_create) = match &e.kind {
             CaptureEventKind::TreeOp(TreeOp::Unlink {
                 path,
@@ -721,6 +742,30 @@ fn bracket_born_dirs(
                 conflict: None,
             },
         );
+    }
+    for dir in unproved_removed {
+        if probe.exists(dir) || born.contains(dir) {
+            continue;
+        }
+        let retained = nodes.iter().enumerate().any(|(index, node)| {
+            matches!(&node.op, InverseOp::RestoreContent {path: child, .. }
+                if child.starts_with(dir) && !nodes[index + 1..].iter().any(|later| match &later.op {
+                    InverseOp::Rename { from, .. } => child.starts_with(from),
+                    InverseOp::Unlink { path } | InverseOp::RemoveBornDir { path } => child.starts_with(path),
+                    _ => false,
+                }))
+        });
+        if retained {
+            nodes.push(PlanNode {
+                op: InverseOp::Refuse {
+                    class: "unproved-retained-directory".into(),
+                    reason: format!("Restoring the saved children of {} leaves a directory whose creation was not proved.", dir.display()),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        }
     }
 }
 
@@ -917,6 +962,7 @@ struct EventClassification {
     /// Unlinks of moved data that undo cannot prove it can restore;
     /// each becomes a Refuse node with this reason.
     refused_unlinks: std::collections::HashMap<crate::events::EventId, String>,
+    uncaptured_first_unlinks: HashSet<crate::EventId>,
 }
 
 fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> EventClassification {
@@ -1325,6 +1371,21 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
     dropped_events.extend(disproved);
     dropped_events.extend(duplicate_device_unlinks);
     dropped_events.extend(symlink_removal_markers(&chrono));
+    let mut seen_paths = HashSet::new();
+    let mut uncaptured_first_unlinks = HashSet::new();
+    for event in chrono {
+        if let CaptureEventKind::TreeOp(TreeOp::Rename { from, to, .. }) = &event.kind {
+            seen_paths.extend([from.as_path(), to.as_path()]);
+        } else if let Some(path) = event_path(event)
+            && seen_paths.insert(path)
+            && matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Unlink {
+                inode, kind: FileKind::Regular, mode, ..
+            }) if inode.inode != 0 && FileKind::from_mode(mode) == Some(FileKind::Regular))
+            && !pre_images.contains(path)
+        {
+            uncaptured_first_unlinks.insert(event.id);
+        }
+    }
     EventClassification {
         atomic_replace_paths: atomic,
         transient_paths: transient,
@@ -1337,6 +1398,7 @@ fn classify_replace_paths(events: &[&CaptureEvent], probe: &dyn StateProbe) -> E
         paired_flags_shims: HashSet::new(),
         dropped_events,
         refused_unlinks: provenance.refused_unlinks,
+        uncaptured_first_unlinks,
     }
 }
 
@@ -2769,6 +2831,21 @@ fn emit_for_tree_op(
                     },
                     cohort: 0,
                     conflict,
+                });
+                return;
+            }
+            if class.uncaptured_first_unlinks.contains(&id) {
+                nodes.push(PlanNode {
+                    op: InverseOp::Refuse {
+                        class: "file-content-uncaptured".into(),
+                        reason: format!(
+                            "{} was removed before its bytes were captured.",
+                            path.display()
+                        ),
+                        remediation: None,
+                    },
+                    cohort: 0,
+                    conflict: None,
                 });
                 return;
             }
@@ -4283,10 +4360,7 @@ mod tests {
     }
 
     #[test]
-    fn regular_file_unlink_emits_recreate_with_captured_mode() {
-        // G02 — same shape as the dir test but for a regular file.
-        // Verifies the captured mode survives through the planner
-        // (was hard-coded 0o100644 pre-G02).
+    fn regular_file_unlink_with_only_mode_captured_refuses() {
         let probe = InMemoryProbe::new();
         let store = InMemoryStore::new();
         let inode = InodeRef::new(1, 43);
@@ -4307,26 +4381,9 @@ mod tests {
             }),
         };
         let p = plan(dummy_command(), &[unlink_exec], &probe, &store);
-        let node = p
-            .nodes
-            .iter()
-            .find(|n| matches!(&n.op, InverseOp::RecreatePath { path: pp, .. } if pp == &path))
-            .expect("expected RecreatePath for the unlinked file");
-        match &node.op {
-            InverseOp::RecreatePath {
-                kind: emitted_kind,
-                mode: emitted_mode,
-                ..
-            } => {
-                assert_eq!(*emitted_kind, crate::metadata::FileKind::Regular);
-                assert_eq!(
-                    *emitted_mode & 0o7777,
-                    0o0755,
-                    "RecreatePath mode should preserve executable bit"
-                );
-            }
-            other => panic!("expected RecreatePath, got {other:?}"),
-        }
+        assert!(matches!(&p.nodes[..], [PlanNode {
+            op: InverseOp::Refuse { class, reason, .. }, ..
+        }] if class == "file-content-uncaptured" && reason.contains(path.to_str().unwrap())));
     }
 
     #[test]

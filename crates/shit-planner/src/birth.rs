@@ -493,8 +493,18 @@ impl LiveBirths {
 
         let mut out = Self::default();
         let mut ambiguous = HashSet::new();
+        let mut repeated_directories = HashSet::new();
         for at_slot in birth_paths.values_mut().chain(birth_slots.values_mut()) {
             at_slot.sort_unstable_by_key(|(obs, _)| obs.begin_ns);
+            if at_slot.windows(2).any(|pair| {
+                pair[0].0.op == Operation::Mkdir
+                    && pair[1].0.op == Operation::Mkdir
+                    && slot(pair[0].1) == slot(pair[1].1)
+                    && pair[0].1.after != pair[1].1.after
+            }) {
+                repeated_directories
+                    .extend(at_slot.iter().map(|(_, entry)| entry.path.0.as_path()));
+            }
             if at_slot
                 .iter()
                 .any(|(obs, to)| valid_birth(obs, to).is_none())
@@ -514,6 +524,7 @@ impl LiveBirths {
                 ambiguous.extend(at_slot.iter().map(|(_, entry)| entry.path.0.as_path()));
             }
         }
+        ambiguous.extend(repeated_directories.iter().copied());
         for (&object, evidence) in &births {
             for &(obs, to) in evidence {
                 if birth_at_slot(evidence, to).is_none()
@@ -826,10 +837,15 @@ impl LiveBirths {
             for event in rows.get(path).into_iter().flatten() {
                 if matches!(event.kind, CaptureEventKind::TreeOp(TreeOp::Create { .. })) {
                     out.consumed.remove(&event.id);
-                    out.refused.insert(event.id, format!(
-                        "Cannot undo creation of {}. Its creation records are duplicated or disagree with the recorded entry.",
-                        path.display(),
-                    ));
+                    let problem = if repeated_directories.contains(path) {
+                        "Capture records multiple directory lifetimes at this name."
+                    } else {
+                        "Its creation records are duplicated or disagree with the recorded entry."
+                    };
+                    out.refused.insert(
+                        event.id,
+                        format!("Cannot undo creation of {}. {problem}", path.display()),
+                    );
                 }
             }
         }

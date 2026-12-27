@@ -1043,3 +1043,22 @@ fn unobserved_departure_from_a_reused_directory_refuses() {
     std::fs::rename(sim.p("d/f"), sim.p("out")).unwrap();
     check_birth_request(&sim, None, &before, false);
 }
+
+#[test]
+fn two_proved_directory_lifetimes_at_one_name_refuse() {
+    let mut sim = Sim::new();
+    let before = sim.snapshot();
+    let path = sim.p("d");
+    sim.recorded_mkdir("d");
+    let _first = std::fs::File::open(&path).unwrap();
+    let original = recorded_state(&path);
+    let mut removal = shim_observation(&sim, Operation::Rmdir);
+    sim.rm_rf("d");
+    removal.from = Some(endpoint_at(&path, original, State::Absent));
+    sim.emit(CaptureEventKind::EntryEvidence(Fact::Removal {
+        obs: Box::new(removal),
+    }));
+    sim.recorded_mkdir("d");
+    sim.recorded_write("d/f", b"new");
+    check_birth_request(&sim, None, &before, false);
+}

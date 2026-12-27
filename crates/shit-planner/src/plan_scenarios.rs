@@ -2353,6 +2353,35 @@ fn parallel_reverse_rename_of_parent_precedes_child_rename() {
 }
 
 #[test]
+fn first_regular_unlink_without_saved_bytes_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("old", b"lost", 0o600);
+    s.rm_uncaptured("old");
+    s.write("new", b"unrelated");
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_commands(&s, &[], dry_run), "file-content-uncaptured");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn retained_child_without_mkdir_evidence_is_reported() {
+    let mut s = Sim::new();
+    s.mkdir("d");
+    s.write_unseen("d/f", b"captured bytes");
+    s.rm_rf("d");
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        assert_request_refused(
+            &undo_commands(&s, &[], dry_run),
+            "unproved-retained-directory",
+        );
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
 fn retained_scratch_directory_is_reported_as_skipped() {
     let mut s = Sim::new();
     s.recorded_mkdir("d");
