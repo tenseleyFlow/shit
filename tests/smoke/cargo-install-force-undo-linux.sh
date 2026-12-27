@@ -195,6 +195,12 @@ POST_SHA="$(sha256sum "${INSTALLED_BIN}" | awk '{print $1}')"
 
 "${SHIT_BIN}" hook-send session-close --session "${SESSION}" --sock "${SHIT_HOOK_SOCK}"
 
+if [ "${SHIT_REQUIRE_OUTCOME_A:-}" = "1" ] &&
+    { [ "${UNDO_RC}" -ne 0 ] ||
+        ! grep -Eq '^[[:space:]]*undo report: .* refused=0 failed=0 conflicts=0([[:space:]]|$)' "${SHIT_SMOKE_TMP}/undo.log"; }; then
+    smoke_fail "SHIT_REQUIRE_OUTCOME_A=1: cargo install --force undo must exit 0 with no refusals, failures or conflicts"
+fi
+
 # Outcome A — full undo (v1 restored byte-identical).
 if [ "${POST_SHA}" = "${V1_SHA}" ] && [ "${POST_OUTPUT}" = "hello shit v1" ]; then
     smoke_log "OUTCOME A — full undo (binary restored to v1 byte-identical, output='${POST_OUTPUT}', shim hits=${SHIM_HITS})"
