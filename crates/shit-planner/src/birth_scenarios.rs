@@ -812,7 +812,13 @@ fn already_absent_birth_does_not_recreate_its_directory() {
             let mut sim = Sim::new();
             sim.seed_file("dest", b"original binary", 0o751);
             if preexisting {
-                sim.seed_dir("tmp", 0o2700);
+                sim.seed_dir("tmp", 0o700);
+                let path = sim.p("tmp");
+                // SAFETY: getegid takes no arguments and has no memory preconditions.
+                let group = unsafe { libc::getegid() };
+                std::os::unix::fs::chown(&path, None, Some(group)).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2700)).unwrap();
+                assert_ne!(std::fs::symlink_metadata(&path).unwrap().mode() & 0o2000, 0);
             }
             if need_source {
                 sim.seed_file("outside", b"still owed", 0o600);
@@ -1013,6 +1019,108 @@ fn cargo_relinks_a_build_output_before_the_staged_install() {
         assert_eq!(Sim::inode_of(&survivor), old);
         assert_eq!(std::fs::read(survivor).unwrap(), b"built v1");
     }
+}
+
+#[test]
+fn partial_capture_gap_leaves_an_unbound_removed_alias_alone() {
+    for later_directory in [false, true] {
+        let mut sim = Sim::new();
+        sim.seed_dir("tmp", 0o755);
+        sim.seed_file("dest", b"linked data", 0o640);
+        let path = sim.p("tmp/alias");
+        std::fs::hard_link(sim.p("dest"), &path).unwrap();
+        sim.recorded_image(&path, Clock::KernelMonotonic);
+        let CaptureEventKind::FilePreImageObservation { observed, .. } =
+            &mut sim.events.last_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        observed.links = 2;
+        sim.rm_uncaptured("tmp/alias");
+        std::fs::remove_dir(sim.p("tmp")).unwrap();
+        if later_directory {
+            sim.seed_dir("tmp", 0o711);
+        }
+        sim.emit(CaptureEventKind::CaptureRefused {
+            class: crate::COMMAND_CAPTURE_GAP.into(),
+            path: sim.root.path().to_owned(),
+            detail: "rmdir arrived after command close".into(),
+        });
+        let before = sim.snapshot();
+        check_birth_requests_with_options(
+            &sim,
+            &[],
+            &before,
+            false,
+            UndoOptions {
+                allow_partial: true,
+                ..UndoOptions::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn refused_staged_sibling_does_not_unlink_alias_of_unrestored_destination() {
+    for remake_directory in [false, true] {
+        let mut sim = Sim::new();
+        sim.seed_dir("g", 0o755);
+        sim.seed_file("first", b"original 1", 0o640);
+        sim.seed_file("second", b"original 2", 0o641);
+        sim.recorded_mkdir("g/tmp");
+        sim.recorded_mkdir("g/tmp/a");
+        sim.recorded_write("g/tmp/a/x", b"first transfer");
+        std::fs::hard_link(sim.p("g/tmp/a/x"), sim.p("g/alias")).unwrap();
+        journal_diff(&mut sim, "g/alias", FileKind::Regular);
+        sim.recorded_move("g/tmp/a/x", "first", RenameImage::Shim);
+        sim.recorded_write("g/tmp/y", b"second transfer");
+        sim.events.pop(); // The second transfer lacks a file birth receipt.
+        sim.recorded_move("g/tmp/y", "second", RenameImage::Shim);
+        sim.rm_rf("g/tmp");
+        if remake_directory {
+            sim.recorded_mkdir("g/tmp");
+        } else {
+            sim.recorded_write("g/tmp", b"later entry");
+        }
+        let reports = run_undo_request(
+            [(command_record(), sim.events.clone())],
+            &sim.store,
+            &sim.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&sim.blobs),
+            &UndoOptions {
+                allow_partial: true,
+                ..UndoOptions::default()
+            },
+        );
+        assert!(reports.iter().any(|report| !report.fully_applied()));
+        assert_eq!(std::fs::read(sim.p("second")).unwrap(), b"second transfer");
+        if sim.p("g/alias").exists() {
+            assert_eq!(
+                Sim::inode_of(&sim.p("g/alias")),
+                Sim::inode_of(&sim.p("first"))
+            );
+        } else {
+            assert_eq!(std::fs::read(sim.p("first")).unwrap(), b"original 1");
+        }
+    }
+}
+
+#[test]
+fn staged_directory_replaced_by_a_proved_file_restores_the_whole_selection() {
+    let mut sim = Sim::new();
+    sim.seed_dir("g", 0o755);
+    sim.seed_file("dest", b"original", 0o640);
+    let before = sim.snapshot();
+    sim.recorded_mkdir("g/tmp");
+    sim.recorded_mkdir("g/tmp/a");
+    sim.recorded_write("g/tmp/a/x", b"first transfer");
+    std::fs::hard_link(sim.p("g/tmp/a/x"), sim.p("g/alias")).unwrap();
+    journal_diff(&mut sim, "g/alias", FileKind::Regular);
+    sim.recorded_move("g/tmp/a/x", "dest", RenameImage::Shim);
+    sim.rm_rf("g/tmp");
+    sim.recorded_write("g/tmp", b"later entry");
+    check_birth_request(&sim, None, &before, true);
 }
 
 #[test]

@@ -612,6 +612,13 @@ fn dependent_inverses<'a>(
         let before = (paths.len(), inodes.len());
         for (index, node) in nodes.iter().enumerate() {
             let op = &node.op;
+            let guarded_paths = || {
+                guards
+                    .get(&index)
+                    .into_iter()
+                    .flatten()
+                    .map(|guard| guard.path.as_path())
+            };
             let has_second_path = matches!(
                 op,
                 InverseOp::Rename { .. } | InverseOp::CreateHardlink { .. }
@@ -621,13 +628,7 @@ fn dependent_inverses<'a>(
                 .is_some_and(|inode| inodes.contains(&inode));
             if by_inode
                 || inverse_paths(op)
-                    .chain(
-                        guards
-                            .get(&index)
-                            .into_iter()
-                            .flatten()
-                            .map(|guard| guard.path.as_path()),
-                    )
+                    .chain(guarded_paths())
                     .any(|path| paths.iter().any(|entry| paths_overlap(path, entry)))
             {
                 blocked.insert(index);
@@ -653,6 +654,10 @@ fn dependent_inverses<'a>(
                     )
                 {
                     paths.extend(inverse_paths(op));
+                }
+                // A guarded transfer and its alias unlinks share a binding.
+                if guards.get(&index).is_some_and(|guards| guards.len() > 1) {
+                    paths.extend(inverse_paths(op).chain(guarded_paths()));
                 }
             }
         }
@@ -3191,6 +3196,70 @@ mod tests {
                 &BTreeMap::new(),
             ),
             [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn refused_transfer_keeps_alias_when_its_destination_restore_is_blocked() {
+        let event = CaptureEvent {
+            id: EventId(1),
+            command: dummy_command().command,
+            ts: TimePoint::min(),
+            partial: false,
+            kind: CaptureEventKind::TreeOp(TreeOp::Rename {
+                from: "/g/tmp/file-1".into(),
+                to: "/out/dest-1".into(),
+                inode: InodeRef::new(5, 7),
+            }),
+        };
+        let nodes = [
+            InverseOp::RestoreContent {
+                path: "/out/dest-0".into(),
+                inode: InodeRef::new(5, 8),
+                blob: BlobHash::from_bytes([0; 32]),
+            },
+            InverseOp::Unlink {
+                path: "/g/alias".into(),
+            },
+            InverseOp::Unlink {
+                path: "/out/unrelated".into(),
+            },
+        ]
+        .map(|op| PlanNode {
+            op,
+            cohort: 0,
+            conflict: None,
+        });
+        let alias = EntryGuard {
+            path: "/g/alias".into(),
+            parent: InodeRef::new(5, 1),
+            expected: EntryBinding::Present {
+                inode: InodeRef::new(5, 9),
+                kind: FileKind::Regular,
+            },
+        };
+        let guards = BTreeMap::from([
+            (
+                0,
+                vec![
+                    EntryGuard {
+                        path: "/g/tmp".into(),
+                        parent: alias.parent,
+                        expected: EntryBinding::Absent,
+                    },
+                    alias.clone(),
+                ],
+            ),
+            (1, vec![alias]),
+        ]);
+        assert_eq!(
+            blocked_transfer_inverses(
+                &[&event],
+                &[(event.id, String::new())].into(),
+                &nodes,
+                &guards
+            ),
+            [0, 1]
         );
     }
 

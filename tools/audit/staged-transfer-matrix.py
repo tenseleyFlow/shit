@@ -113,7 +113,9 @@ def seed(case):
         for directory in dirs:
             directory.mkdir()
         for directory in dirs:
+            os.chown(directory, -1, os.getegid())
             directory.chmod(0o2700)
+            assert directory.stat().st_mode & stat.S_ISGID
             os.setxattr(directory, "user.r11a_fixture", b"preexisting staging directory")
             os.utime(directory, ns=(1_619_999_000_000_012_345,) * 2)
     for index in range(case.files):

@@ -631,6 +631,7 @@ impl LiveBirths {
                     !ordered_before(first, next)
                         || !(recreated.contains_key(old.path.0.as_path()) && old.path == new.path
                             || departure.is_some_and(|obs| obs.op == Operation::Rename)
+                            || directory_replaced_by_file(pair[0], pair[1], &rows)
                             || recycled_parent(pair[0], pair[1], &rows, probe))
                 })
             {
@@ -1224,6 +1225,38 @@ fn departure_between<'a>(
                 .then_some(obs)
             }),
     )
+}
+
+fn directory_replaced_by_file(
+    (mkdir, directory): EntryObservation<'_>,
+    (create, file): EntryObservation<'_>,
+    rows: &Rows<'_>,
+) -> bool {
+    if mkdir.tier != Tier::Preload
+        || mkdir.op != Operation::Mkdir
+        || create.op != Operation::Create
+        || directory.path != file.path
+        || slot(directory) != slot(file)
+    {
+        return false;
+    }
+    let Some((old, FileKindWire::Directory)) = present(directory.after) else {
+        return false;
+    };
+    let Some((new, FileKindWire::Regular)) = present(file.after) else {
+        return false;
+    };
+    let path = directory.path.0.as_path();
+    let Some(dir_create) = creation_rows(rows, path, old, Operation::Mkdir, mkdir.tier) else {
+        return false;
+    };
+    let Some(file_create) = creation_rows(rows, path, new, Operation::Create, create.tier) else {
+        return false;
+    };
+    unique(rows[path].iter().filter(|row| {
+        dir_create[0] < row.id && row.id < file_create[0] && is_directory_removal(row)
+            && matches!(row.kind, CaptureEventKind::TreeOp(TreeOp::Unlink { inode, .. }) if inode == old)
+    })).is_some()
 }
 
 // A removed directory's inode number can immediately be assigned to a

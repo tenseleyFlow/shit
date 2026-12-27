@@ -839,6 +839,18 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         policy: ConflictPolicy,
         events: &[CaptureEvent],
     ) -> Preflight {
+        if plan.nodes.iter().any(|node| {
+            matches!(&node.op, InverseOp::Refuse { class, .. } if class == crate::COMMAND_CAPTURE_GAP)
+        }) {
+            // A command-wide gap leaves no basis to decide which of its
+            // recorded effects are independent of the missing operations.
+            let suppressed = plan.nodes.iter().enumerate()
+                .filter(|(_, node)| !matches!(node.op, InverseOp::Refuse { .. }))
+                .map(|(index, node)| (
+                    index, skipped_record(index, &node.op, "capture for this command is incomplete"),
+                )).collect();
+            return self.prepare(plan, state, policy, Dispatch::Serial, events, &suppressed);
+        }
         let checkpoint = state.clone();
         let mut suppressed = BTreeMap::new();
         loop {
