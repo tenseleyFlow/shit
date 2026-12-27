@@ -47,7 +47,9 @@ pub const HELPER_PATH_HINT_MAX: usize = 4000;
 ///
 /// **Version 7 (L6, #227):** `ApplyChown` carries `OwnerEvidence`; the
 /// Linux helper refuses a chown without a token it issued for that file.
-pub const HELPER_PROTOCOL_VERSION: u16 = 7;
+///
+/// **Version 8 (R11a):** publish command-local entry evidence after the LSM drain.
+pub const HELPER_PROTOCOL_VERSION: u16 = 8;
 
 /// Capabilities the daemon expects the helper to expose. Helper replies
 /// with the subset it can actually provide given the current platform
@@ -615,6 +617,11 @@ pub enum HelperResponse {
         session: Uuid,
         command_seq: u64,
     },
+    EntryEvidence {
+        session: Uuid,
+        seq: u64,
+        fact: crate::entry_evidence::Fact<String>,
+    },
 }
 
 /// DR-15 helper-applied result for a privileged-op request.
@@ -1013,7 +1020,7 @@ mod tests {
         //   Version 6 (L4/L4b) added device rdev, capture tokens and
         //     the Conflict/Refused privileged-op outcomes.
         //   Version 7 (L6) added owner evidence to `ApplyChown`.
-        assert_eq!(HELPER_PROTOCOL_VERSION, 7);
+        assert_eq!(HELPER_PROTOCOL_VERSION, 8);
     }
 
     #[test]

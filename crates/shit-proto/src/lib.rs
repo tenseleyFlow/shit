@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 pub mod crash;
 pub mod ctl;
+pub mod entry_evidence;
 pub mod fault_inject;
 pub mod frame;
 pub mod helper;

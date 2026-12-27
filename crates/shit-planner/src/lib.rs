@@ -10,6 +10,7 @@
 //! See `.docs/sprints/S03-undo-planner-spec.md` for the design and
 //! `.docs/audits/planner-spec.md` for the longer rationale.
 
+mod birth;
 pub mod cohort;
 pub mod coverage_catalog;
 pub mod db;

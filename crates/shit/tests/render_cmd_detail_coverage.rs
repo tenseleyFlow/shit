@@ -74,6 +74,7 @@ const JSON_ONLY_CAPTURE_EVENT_KINDS: &[&str] = &[
     // their own. The JSON shows them in full for debugging.
     "RenameCall",
     "RenameOutcome",
+    "EntryEvidence",
 ];
 
 /// Subvariants of `TreeOp` that intentionally render via the JSON

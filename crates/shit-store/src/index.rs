@@ -878,6 +878,18 @@ fn denormalize(kind: &CaptureEventKind) -> Denormalized<'_> {
             blob_hash: None,
             post_content_hash: None,
         },
+        K::EntryEvidence(fact) => {
+            let (path, id) = fact.principal().unzip();
+            let id = id.flatten();
+            Denormalized {
+                discriminant: "EntryEvidence",
+                dev: id.map(|id| id.dev as i64),
+                inode: id.map(|id| id.inode as i64),
+                path: path.map(|path| shit_proto::wire_path::encode(&path.0)),
+                blob_hash: None,
+                post_content_hash: None,
+            }
+        }
     }
 }
 
@@ -913,6 +925,25 @@ fn decode_event_row(row: &Row<'_>) -> rusqlite::Result<CaptureEvent> {
 }
 
 impl Index {
+    /// Read a command for undo. A corrupt or missing row cannot be treated
+    /// as silence when the planner uses complete capture evidence.
+    pub fn checked_events_for_command(
+        &self,
+        command: CommandId,
+    ) -> Result<Vec<CaptureEvent>, IndexError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, payload FROM events
+             WHERE session = ?1 AND seq = ?2
+             ORDER BY ts_logical, id",
+        )?;
+        let events = stmt.query_map(
+            params![command.session.as_bytes().as_slice(), command.seq as i64],
+            decode_event_row,
+        )?;
+        Ok(events.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// L4b - one command's events journaled at `path`, in journal order.
     /// Lets the daemon check the latest removal at a path without
     /// decoding the whole command.

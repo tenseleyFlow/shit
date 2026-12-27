@@ -1635,6 +1635,7 @@ fn spawn_lsm_readers(
         Arc::clone(&sink),
         idle,
         loader.take_loss_maps("create"),
+        shit_proto::entry_evidence::Operation::Create,
     );
     let open_reader = ebpf::LsmReader::spawn_open(
         open_rb,
@@ -1655,12 +1656,14 @@ fn spawn_lsm_readers(
         Arc::clone(&sink),
         idle,
         loader.take_loss_maps("symlink"),
+        shit_proto::entry_evidence::Operation::Symlink,
     );
     let link_reader = ebpf::LsmReader::spawn_create(
         link_rb,
         Arc::clone(&sink),
         idle,
         loader.take_loss_maps("link"),
+        shit_proto::entry_evidence::Operation::Link,
     );
     // G03: rmdir uses the same wire shape as unlink but routes via
     // on_rmdir → handle_lsm_unlink with is_directory=true.
@@ -2834,6 +2837,7 @@ fn linux_watch_tree(
             if let Ok(cwd) = &cwd {
                 g.pre_open_tree(command, &cwd.path);
                 g.check_mounts(command, root_pid as i32);
+                g.mark_lsm_entry_ready(command);
             }
         }
         match &cwd {
@@ -3533,7 +3537,8 @@ fn request_loop(
                     // Close barrier: dispatch everything already in the
                     // ring buffers while the pid tree still attributes it
                     // to this command, then stop watching.
-                    if let Err(detail) = ebpf::flush_all_readers(&state.flush, LSM_FLUSH_TIMEOUT) {
+                    let drained = ebpf::flush_all_readers(&state.flush, LSM_FLUSH_TIMEOUT);
+                    if let Err(detail) = &drained {
                         tracing::warn!(%session, command_seq, %detail, "eBPF reader flush incomplete");
                         capture::accounting::send_capture_observation(
                             &conn,
@@ -3554,7 +3559,7 @@ fn request_loop(
                     if let Some(rt) = &state.runtime
                         && let Ok(mut g) = rt.lock()
                     {
-                        g.on_unwatch_tree_counting(cmd, Some(loss_now));
+                        g.finish_lsm_watch(cmd, loss_now, drained.is_ok());
                     }
                     ebpf::forget_ringbuf_losses(cmd);
                     tracing::info!(%session, command_seq, tier = "ebpf-lsm", "unwatch_tree");

@@ -743,11 +743,29 @@ pub enum PlanWarning {
     Informational { tier: InverseTier, message: String },
 }
 
+/// Binding an evidence-based inverse requires immediately before it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryGuard {
+    #[serde(with = "crate::path_bytes")]
+    pub path: PathBuf,
+    pub parent: InodeRef,
+    pub expected: EntryBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryBinding {
+    Absent,
+    Present { inode: InodeRef, kind: FileKind },
+    Restored { blob: BlobHash },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoPlan {
     pub command: CommandRecord,
     pub nodes: Vec<PlanNode>,
     pub warnings: Vec<PlanWarning>,
+    #[serde(default)]
+    pub entry_guards: BTreeMap<usize, Vec<EntryGuard>>,
 }
 
 impl UndoPlan {

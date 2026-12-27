@@ -1404,6 +1404,7 @@ fn capture_event_kind_label(kind: &shit_planner::events::CaptureEventKind) -> &'
         K::CaptureRefused { .. } => "CaptureRefused",
         K::RenameCall { .. } => "RenameCall",
         K::RenameOutcome { .. } => "RenameOutcome",
+        K::EntryEvidence(_) => "EntryEvidence",
     }
 }
 
@@ -1560,9 +1561,23 @@ fn handle_undo(
         }
     };
 
-    use shit_planner::PlannerStore;
     let commands = commands.into_iter().map(|cmd| {
-        let events = index.events_for_command(cmd.command);
+        use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
+        let events = index
+            .checked_events_for_command(cmd.command)
+            .unwrap_or_else(|err| {
+                vec![CaptureEvent {
+                    id: EventId(0),
+                    command: cmd.command,
+                    ts: crate::server::next_ts(),
+                    partial: false,
+                    kind: CaptureEventKind::CaptureRefused {
+                        class: shit_planner::COMMAND_CAPTURE_GAP.to_string(),
+                        path: cmd.cwd.clone(),
+                        detail: format!("cannot read command events: {err}"),
+                    },
+                }]
+            });
         (cmd, events)
     });
     let reports = run_undo_request(

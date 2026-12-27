@@ -296,6 +296,37 @@ fn strict_close_refusal(
     None
 }
 
+fn journal_closed_entry_evidence(
+    ctx: &CloseCtx,
+    command: CommandId,
+    facts: crate::helper_link::EntryFacts,
+) {
+    if facts.is_empty()
+        || !ctx
+            .watch_ready
+            .as_ref()
+            .is_some_and(|map| map.wait_was_observed(command))
+    {
+        return;
+    }
+    use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId, EvidencePath};
+    let events: Vec<_> = facts
+        .into_iter()
+        .map(|fact| CaptureEvent {
+            id: EventId(0),
+            command,
+            ts: next_ts(),
+            partial: false,
+            kind: CaptureEventKind::EntryEvidence(
+                fact.map_paths(|path| EvidencePath(shit_proto::wire_path::decode(&path))),
+            ),
+        })
+        .collect();
+    if let Err(err) = ctx.index.put_event_batch(&events) {
+        warn!(%command, %err, "could not journal command close evidence");
+    }
+}
+
 /// Second half of PostExec: runs once the helper flushed (or the
 /// barrier failed). Writes `ended_at` + exit code and releases readers
 /// waiting in [`ClosingCommands`].
@@ -534,10 +565,10 @@ fn handle(
                     let exit_code = *exit_code;
                     tokio::spawn(async move {
                         let barrier = match pending {
-                            Ok(pending) => {
-                                link.wait_unwatch(command, pending, UNWATCH_FLUSH_TIMEOUT)
-                                    .await
-                            }
+                            Ok(pending) => link
+                                .wait_unwatch(command, pending, UNWATCH_FLUSH_TIMEOUT)
+                                .await
+                                .map(|facts| journal_closed_entry_evidence(&ctx, command, facts)),
                             Err(e) => Err(e),
                         };
                         finalize_post_exec(&ctx, command, exit_code, ts, barrier);

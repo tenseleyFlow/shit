@@ -267,6 +267,7 @@ mod tests {
             },
             nodes: vec![],
             warnings: vec![],
+            entry_guards: Default::default(),
         }
     }
 

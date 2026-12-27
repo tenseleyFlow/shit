@@ -26,7 +26,8 @@ use crate::events::{
 };
 use crate::inode::InodeRef;
 use crate::inverse::{
-    Conflict, ContainerOp, InverseOp, NativeDelegation, PlanNode, PlanWarning, UndoPlan,
+    Conflict, ContainerOp, EntryBinding, EntryGuard, InverseOp, NativeDelegation, PlanNode,
+    PlanWarning, UndoPlan,
 };
 use crate::probe::StateProbe;
 use crate::store::PlannerStore;
@@ -127,6 +128,7 @@ fn plan_inner(
                 conflict: None,
             }],
             warnings: Vec::new(),
+            entry_guards: BTreeMap::new(),
         };
     }
 
@@ -152,6 +154,21 @@ fn plan_inner(
     let mut live: Vec<&CaptureEvent> = adjusted.iter().collect();
     // Reverse-chronological: latest events first.
     live.sort_by_key(|e| std::cmp::Reverse((e.ts, e.id)));
+
+    let kernel_births = crate::birth::KernelBirths::resolve(&live);
+    let displaced: Vec<_> = live
+        .iter()
+        .copied()
+        .filter_map(|ev| {
+            kernel_births
+                .displaced
+                .get(&ev.id)
+                .map(|binding| (ev, binding))
+        })
+        .collect();
+    live.retain(|ev| {
+        !kernel_births.consumed.contains(&ev.id) && !kernel_births.displaced.contains_key(&ev.id)
+    });
 
     // W01.B.fix-rename-coalescing — recognize atomic-rename / replace
     // patterns (git commit, vim :wq, sed -i, etc.) where a single
@@ -214,6 +231,71 @@ fn plan_inner(
         }
     }
     bracket_born_dirs(&live, probe, &mut nodes);
+    for reason in kernel_births.unproved {
+        nodes.push(PlanNode {
+            op: InverseOp::Refuse {
+                class: "unproven-move".into(),
+                reason,
+                remediation: None,
+            },
+            cohort: 0,
+            conflict: None,
+        });
+    }
+    let mut entry_guards = BTreeMap::new();
+    for (event, binding) in displaced {
+        let CaptureEventKind::FilePreImage {
+            inode,
+            path,
+            blob,
+            meta,
+            ..
+        } = &event.kind
+        else {
+            continue;
+        };
+        entry_guards.insert(
+            nodes.len(),
+            vec![
+                EntryGuard {
+                    path: binding.from.clone(),
+                    parent: binding.source_parent,
+                    expected: EntryBinding::Absent,
+                },
+                EntryGuard {
+                    path: binding.to.clone(),
+                    parent: binding.dest_parent,
+                    expected: EntryBinding::Absent,
+                },
+            ],
+        );
+        nodes.push(PlanNode {
+            op: InverseOp::RestoreContent {
+                inode: *inode,
+                path: path.clone(),
+                blob: *blob,
+            },
+            cohort: 0,
+            conflict: None,
+        });
+        entry_guards.insert(
+            nodes.len(),
+            vec![EntryGuard {
+                path: binding.to.clone(),
+                parent: binding.dest_parent,
+                expected: EntryBinding::Restored { blob: *blob },
+            }],
+        );
+        nodes.push(PlanNode {
+            op: InverseOp::RestoreMetadata {
+                inode: *inode,
+                path: path.clone(),
+                target: meta.clone(),
+            },
+            cohort: 0,
+            conflict: None,
+        });
+    }
 
     // DR-14: partition nodes into cohorts so the orchestrator's
     // `run_parallel` only runs commuting ops concurrently. Without
@@ -225,6 +307,7 @@ fn plan_inner(
         command,
         nodes,
         warnings,
+        entry_guards,
     }
 }
 
@@ -2307,7 +2390,9 @@ fn emit_for_event(
             });
         }
         // L5 (PR B): read by `rename_calls`; no inverse of their own.
-        CaptureEventKind::RenameCall { .. } | CaptureEventKind::RenameOutcome { .. } => {}
+        CaptureEventKind::RenameCall { .. }
+        | CaptureEventKind::RenameOutcome { .. }
+        | CaptureEventKind::EntryEvidence(_) => {}
         CaptureEventKind::CaptureRefused {
             class,
             path,

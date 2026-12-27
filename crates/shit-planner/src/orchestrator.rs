@@ -25,7 +25,9 @@ use crate::executor::{
     ConflictPolicy, ExecutionOutcome, ExecutionRecord, ExecutionReport, InverseOpExecutor,
     OutcomeKind, PlanSummary,
 };
-use crate::inverse::{Conflict, InverseOp, InverseTier, PlanNode, UndoPlan};
+use crate::inverse::{
+    Conflict, EntryBinding, EntryGuard, InverseOp, InverseTier, PlanNode, UndoPlan,
+};
 use crate::probe::StateProbe;
 use crate::projected::{ProjectedState, is_dir};
 use crate::store::PlannerStore;
@@ -369,6 +371,21 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 });
                 continue;
             }
+            if let Some(reason) = plan
+                .entry_guards
+                .get(&op_index)
+                .into_iter()
+                .flatten()
+                .find_map(|guard| verify_entry_guard(state, guard).err())
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "entry-binding-mismatch",
+                    reason,
+                    None,
+                ));
+                continue;
+            }
             if let Err(reason) = self.executor.verify_sources(op) {
                 preflight.records[op_index] = Some(refusal_record(
                     op_index,
@@ -564,7 +581,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                             drop(g);
                             std::thread::yield_now();
                         }
-                        let record = self.execute_one(op_index, node, preflight, dry_run, policy);
+                        let record = self.execute_one(
+                            op_index,
+                            node,
+                            plan.entry_guards.get(&op_index).map_or(&[], Vec::as_slice),
+                            preflight,
+                            dry_run,
+                            policy,
+                        );
                         // Track whether this record triggers abort.
                         if matches!(policy, ConflictPolicy::Abort)
                             && matches!(
@@ -619,6 +643,7 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
         &self,
         op_index: usize,
         node: &PlanNode,
+        entry_guards: &[EntryGuard],
         preflight: &Preflight,
         dry_run: bool,
         policy: ConflictPolicy,
@@ -639,6 +664,19 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "<no-path>".into())
                 )),
+            };
+        }
+        if !dry_run
+            && let Some(reason) = entry_guards
+                .iter()
+                .find_map(|guard| verify_entry_guard(self.probe, guard).err())
+        {
+            return ExecutionRecord {
+                op_index,
+                op: op.clone(),
+                tier: op.tier(),
+                outcome_kind: OutcomeKind::Failed,
+                detail: Some(reason),
             };
         }
         let conflict = if dry_run {
@@ -702,7 +740,14 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             // was already applied; the recovery path re-runs the
             // plan starting after the last recorded record.
             shit_proto::fault_inject::maybe_inject("orchestrator.run.before_op");
-            let record = self.execute_one(op_index, node, preflight, dry_run, policy);
+            let record = self.execute_one(
+                op_index,
+                node,
+                plan.entry_guards.get(&op_index).map_or(&[], Vec::as_slice),
+                preflight,
+                dry_run,
+                policy,
+            );
             shit_proto::fault_inject::maybe_inject("orchestrator.run.after_op");
             let outcome_kind = record.outcome_kind;
             records.push(record);
@@ -734,6 +779,46 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
             dry_run,
             policy,
         }
+    }
+}
+
+fn verify_entry_guard(probe: &dyn StateProbe, guard: &EntryGuard) -> Result<(), String> {
+    let path = &guard.path;
+    let check = || -> std::io::Result<bool> {
+        let Some(parent) = path.parent() else {
+            return Ok(false);
+        };
+        if !probe
+            .checked_stat(parent)?
+            .is_some_and(|stat| stat.inode == guard.parent && is_dir(&stat))
+        {
+            return Ok(false);
+        }
+        let entry = probe.checked_stat(path)?;
+        Ok(match guard.expected {
+            EntryBinding::Absent => entry.is_none(),
+            EntryBinding::Present { inode, kind } => entry.is_some_and(|stat| {
+                stat.inode == inode && crate::FileKind::from_mode(stat.meta.mode) == Some(kind)
+            }),
+            EntryBinding::Restored { blob } => {
+                entry.is_some_and(|stat| {
+                    crate::FileKind::from_mode(stat.meta.mode) == Some(crate::FileKind::Regular)
+                }) && probe.checked_content_hash(path)? == Some(blob)
+            }
+        })
+    };
+    match check() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "{}: expected entry {:?} in parent {}",
+            path.display(),
+            guard.expected,
+            guard.parent
+        )),
+        Err(err) => Err(format!(
+            "{}: cannot verify expected entry: {err}",
+            path.display()
+        )),
     }
 }
 
@@ -912,6 +997,7 @@ mod tests {
             },
             nodes: vec![],
             warnings: vec![],
+            entry_guards: Default::default(),
         }
     }
 
@@ -1473,6 +1559,7 @@ mod tests {
                 },
             ],
             warnings: vec![],
+            entry_guards: Default::default(),
         };
         let r = orc.run(&plan, false, ConflictPolicy::Skip);
         assert_eq!(r.records.len(), 2);

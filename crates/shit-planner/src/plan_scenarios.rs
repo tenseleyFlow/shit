@@ -29,6 +29,9 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[path = "birth_scenarios.rs"]
+mod birth_scenarios;
+
 /// Source tag the shim's recursive dir-rename walk journals with.
 const WALK_SOURCE: FilePreImageSource = FilePreImageSource::ShimRenameSubtree;
 
