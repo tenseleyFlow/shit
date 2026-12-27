@@ -49,27 +49,9 @@ impl StateProbe for LiveStateProbe {
         if casefold == Some(false) {
             return Ok(first == second);
         }
-        let temp_root = std::env::temp_dir();
-        if std::fs::metadata(dir)?.dev() != std::fs::metadata(&temp_root)?.dev() {
-            return Err(io::Error::other(
-                "no private temporary directory on the same filesystem",
-            ));
-        }
-        let scratch = tempfile::tempdir_in(temp_root)?;
-        if casefold != linux_casefold(scratch.path())? {
-            return Err(io::Error::other(
-                "temporary directory has different filename lookup rules",
-            ));
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(scratch.path().join(first))?;
-        match std::fs::symlink_metadata(scratch.path().join(second)) {
-            Ok(_) => Ok(true),
-            Err(err) if absent(&err) => Ok(false),
-            Err(err) => Err(err),
-        }
+        compare_names_on_volume(dir, first, second, |scratch| {
+            Ok(casefold == linux_casefold(scratch)?)
+        })
     }
 
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -85,15 +67,23 @@ impl StateProbe for LiveStateProbe {
         match bsd_name_lookup(dir)? {
             BsdNameLookup::Bytewise | BsdNameLookup::DefaultBytewise => Ok(false),
             #[cfg(target_os = "macos")]
-            BsdNameLookup::AppleUnicode { case_sensitive }
-                if first.as_encoded_bytes().is_ascii() && second.as_encoded_bytes().is_ascii() =>
-            {
+            BsdNameLookup::AppleUnicode {
+                case_sensitive: Some(case_sensitive),
+            } if first.as_encoded_bytes().is_ascii() && second.as_encoded_bytes().is_ascii() => {
                 Ok(!case_sensitive
                     && first
                         .as_encoded_bytes()
                         .eq_ignore_ascii_case(second.as_encoded_bytes()))
             }
-            _ => Err(io::Error::other(
+            #[cfg(target_os = "macos")]
+            rules @ BsdNameLookup::AppleUnicode { .. } => {
+                // APFS and HFS+ apply volume-wide normalization rules.
+                // Let that volume look up the name without writing in the target tree.
+                compare_names_on_volume(dir, first, second, |scratch| {
+                    Ok(rules == bsd_name_lookup(scratch)?)
+                })
+            }
+            BsdNameLookup::OtherFolding => Err(io::Error::other(
                 "cannot compare absent names using this directory's filename lookup rules",
             )),
         }
@@ -188,7 +178,38 @@ fn absent(err: &io::Error) -> bool {
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compare_names_on_volume(
+    dir: &Path,
+    first: &OsStr,
+    second: &OsStr,
+    same_rules: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let temp_root = std::env::temp_dir();
+    if std::fs::metadata(dir)?.dev() != std::fs::metadata(&temp_root)?.dev() {
+        return Err(io::Error::other(
+            "cannot compare absent aliases without private temporary storage on this filesystem",
+        ));
+    }
+    let scratch = tempfile::tempdir_in(temp_root)?;
+    if !same_rules(scratch.path())? {
+        return Err(io::Error::other(
+            "temporary directory has different filename lookup rules",
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(scratch.path().join(first))?;
+    match std::fs::symlink_metadata(scratch.path().join(second)) {
+        Ok(_) => Ok(true),
+        Err(err) if absent(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[derive(PartialEq, Eq)]
 enum BsdNameLookup {
     Bytewise,
     /// Use the case-sensitive default for missing names, while allowing
@@ -196,7 +217,7 @@ enum BsdNameLookup {
     DefaultBytewise,
     #[cfg(target_os = "macos")]
     AppleUnicode {
-        case_sensitive: bool,
+        case_sensitive: Option<bool>,
     },
     OtherFolding,
 }
@@ -223,11 +244,11 @@ fn bsd_name_lookup(dir: &Path) -> io::Result<BsdNameLookup> {
         if matches!(kind, b"apfs" | b"hfs") {
             // Both volumes can alias Unicode spellings, even with case
             // sensitivity enabled. pathconf answers only the case question.
-            return Ok(match sensitive {
-                0 | 1 => BsdNameLookup::AppleUnicode {
-                    case_sensitive: sensitive == 1,
+            return Ok(BsdNameLookup::AppleUnicode {
+                case_sensitive: match sensitive {
+                    0 | 1 => Some(sensitive == 1),
+                    _ => None,
                 },
-                _ => BsdNameLookup::OtherFolding,
             });
         }
         if sensitive == 0 {
