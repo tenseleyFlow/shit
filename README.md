@@ -158,6 +158,395 @@ Smokes marked platform "any" branch on the runtime OS inside the script, but eac
 
 <!-- coverage:end -->
 
+### Differential undo harness
+
+The fixed seeds in `tests/diff/` exercise filesystem mutations as one hooked
+command, then compare its tree before the command, after the command and after
+`shit undo`. The `hook` configuration uses normal shell command identifiers
+and install auto-injection. `preload` forces the shim into the dynamic binary,
+and `static` runs the static binary. The scoreboard counts exact restores,
+successful restores with only directory mtime differences, refusals that leave
+the post-command tree intact, and wrong results. Directory mtime differences are tracked in
+[#284](https://github.com/tenseleyFlow/shit/issues/284). Failed or skipped
+mutations are harness errors. The CI gate also fails when a known wrong case
+starts returning another outcome. Most wrong cases require a full fingerprint
+match. Eleven named eBPF cases require a Wrong outcome because repeat runs
+produced different fingerprints. The catalog records the evidence for each case.
+[#299](https://github.com/tenseleyFlow/shit/issues/299) · [#296](https://github.com/tenseleyFlow/shit/issues/296) · [#311](https://github.com/tenseleyFlow/shit/issues/311)
+
+Exact means equality within the oracle's scope. Snapshots compare path bytes,
+entry types, BLAKE3 file content, permission and special mode bits, ownership,
+nanosecond mtime, visible xattrs and POSIX access and default ACLs, symlink
+target bytes, in-tree hard-link groups, and device numbers. Unreadable fields
+prevent equality. The oracle omits atime, ctime, inode identity, links outside the
+tree, filesystem flags, and sparse extent layout. Artifacts encode paths and other
+arbitrary bytes as hex.
+
+On Linux, run `tests/diff/build.sh` with a Rust musl target and linker installed,
+then give the test copy of `shit-helper` the capabilities in
+[Linux setup](tools/linux/README.md). Run
+`tests/diff/scoreboard.sh --tier ebpf-lsm --output diff-results` or choose
+`fanotify-perm`. Use `--profile` to narrow the scoreboard, and use
+`tests/diff/run.sh --bisect TIER CONFIG STRICT SEED PROFILE OPS OUTPUT` to replay
+each operation of a wrong mixed run in isolation. A replay retains the
+original fixture and seed.
+
+<details>
+<summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
+
+| Operation | Config | Strict | Exact | Dir-mtime | Refused | Wrong |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| create | hook | off | 0 | 2 | 0 | 0 |
+| create | hook | on | 0 | 2 | 0 | 0 |
+| create | preload | off | 0 | 2 | 0 | 0 |
+| create | preload | on | 0 | 2 | 0 | 0 |
+| create | static | off | 0 | 2 | 0 | 0 |
+| create | static | on | 0 | 2 | 0 | 0 |
+| write | hook | off | 0 | 2 | 0 | 0 |
+| write | hook | on | 0 | 2 | 0 | 0 |
+| write | preload | off | 0 | 2 | 0 | 0 |
+| write | preload | on | 0 | 2 | 0 | 0 |
+| write | static | off | 0 | 2 | 0 | 0 |
+| write | static | on | 0 | 2 | 0 | 0 |
+| append | hook | off | 0 | 2 | 0 | 0 |
+| append | hook | on | 0 | 2 | 0 | 0 |
+| append | preload | off | 0 | 2 | 0 | 0 |
+| append | preload | on | 0 | 2 | 0 | 0 |
+| append | static | off | 0 | 2 | 0 | 0 |
+| append | static | on | 0 | 2 | 0 | 0 |
+| truncate-fd | hook | off | 0 | 2 | 0 | 0 |
+| truncate-fd | hook | on | 0 | 2 | 0 | 0 |
+| truncate-fd | preload | off | 0 | 2 | 0 | 0 |
+| truncate-fd | preload | on | 0 | 2 | 0 | 0 |
+| truncate-fd | static | off | 0 | 2 | 0 | 0 |
+| truncate-fd | static | on | 0 | 2 | 0 | 0 |
+| truncate-path | hook | off | 0 | 2 | 0 | 0 |
+| truncate-path | hook | on | 0 | 2 | 0 | 0 |
+| truncate-path | preload | off | 0 | 2 | 0 | 0 |
+| truncate-path | preload | on | 0 | 2 | 0 | 0 |
+| truncate-path | static | off | 0 | 2 | 0 | 0 |
+| truncate-path | static | on | 0 | 2 | 0 | 0 |
+| unlink | hook | off | 0 | 2 | 0 | 0 |
+| unlink | hook | on | 0 | 2 | 0 | 0 |
+| unlink | preload | off | 0 | 2 | 0 | 0 |
+| unlink | preload | on | 0 | 2 | 0 | 0 |
+| unlink | static | off | 0 | 2 | 0 | 0 |
+| unlink | static | on | 0 | 2 | 0 | 0 |
+| rename | hook | off | 0 | 2 | 0 | 0 |
+| rename | hook | on | 0 | 2 | 0 | 0 |
+| rename | preload | off | 0 | 2 | 0 | 0 |
+| rename | preload | on | 0 | 2 | 0 | 0 |
+| rename | static | off | 0 | 2 | 0 | 0 |
+| rename | static | on | 0 | 2 | 0 | 0 |
+| rename-over | hook | off | 0 | 0 | 0 | 2 |
+| rename-over | hook | on | 0 | 0 | 0 | 2 |
+| rename-over | preload | off | 0 | 0 | 0 | 2 |
+| rename-over | preload | on | 0 | 0 | 0 | 2 |
+| rename-over | static | off | 0 | 0 | 0 | 2 |
+| rename-over | static | on | 0 | 0 | 0 | 2 |
+| exchange | hook | off | 0 | 0 | 2 | 0 |
+| exchange | hook | on | 0 | 0 | 2 | 0 |
+| exchange | preload | off | 0 | 0 | 2 | 0 |
+| exchange | preload | on | 0 | 0 | 2 | 0 |
+| exchange | static | off | 0 | 0 | 2 | 0 |
+| exchange | static | on | 0 | 0 | 2 | 0 |
+| mkdir | hook | off | 0 | 2 | 0 | 0 |
+| mkdir | hook | on | 0 | 2 | 0 | 0 |
+| mkdir | preload | off | 0 | 2 | 0 | 0 |
+| mkdir | preload | on | 0 | 2 | 0 | 0 |
+| mkdir | static | off | 0 | 2 | 0 | 0 |
+| mkdir | static | on | 0 | 2 | 0 | 0 |
+| rmdir | hook | off | 0 | 2 | 0 | 0 |
+| rmdir | hook | on | 0 | 2 | 0 | 0 |
+| rmdir | preload | off | 0 | 2 | 0 | 0 |
+| rmdir | preload | on | 0 | 2 | 0 | 0 |
+| rmdir | static | off | 0 | 2 | 0 | 0 |
+| rmdir | static | on | 0 | 2 | 0 | 0 |
+| hardlink | hook | off | 0 | 2 | 0 | 0 |
+| hardlink | hook | on | 0 | 2 | 0 | 0 |
+| hardlink | preload | off | 0 | 0 | 0 | 2 |
+| hardlink | preload | on | 0 | 0 | 0 | 2 |
+| hardlink | static | off | 0 | 2 | 0 | 0 |
+| hardlink | static | on | 0 | 2 | 0 | 0 |
+| symlink | hook | off | 0 | 2 | 0 | 0 |
+| symlink | hook | on | 0 | 2 | 0 | 0 |
+| symlink | preload | off | 0 | 2 | 0 | 0 |
+| symlink | preload | on | 0 | 2 | 0 | 0 |
+| symlink | static | off | 0 | 2 | 0 | 0 |
+| symlink | static | on | 0 | 2 | 0 | 0 |
+| symlink-bytes | hook | off | 0 | 2 | 0 | 0 |
+| symlink-bytes | hook | on | 0 | 2 | 0 | 0 |
+| symlink-bytes | preload | off | 0 | 2 | 0 | 0 |
+| symlink-bytes | preload | on | 0 | 2 | 0 | 0 |
+| symlink-bytes | static | off | 0 | 2 | 0 | 0 |
+| symlink-bytes | static | on | 0 | 2 | 0 | 0 |
+| chmod | hook | off | 0 | 2 | 0 | 0 |
+| chmod | hook | on | 0 | 2 | 0 | 0 |
+| chmod | preload | off | 0 | 2 | 0 | 0 |
+| chmod | preload | on | 0 | 2 | 0 | 0 |
+| chmod | static | off | 0 | 2 | 0 | 0 |
+| chmod | static | on | 0 | 2 | 0 | 0 |
+| chown | hook | off | 0 | 2 | 0 | 0 |
+| chown | hook | on | 0 | 2 | 0 | 0 |
+| chown | preload | off | 0 | 2 | 0 | 0 |
+| chown | preload | on | 0 | 2 | 0 | 0 |
+| chown | static | off | 0 | 2 | 0 | 0 |
+| chown | static | on | 0 | 2 | 0 | 0 |
+| utimes | hook | off | 0 | 2 | 0 | 0 |
+| utimes | hook | on | 0 | 2 | 0 | 0 |
+| utimes | preload | off | 0 | 2 | 0 | 0 |
+| utimes | preload | on | 0 | 2 | 0 | 0 |
+| utimes | static | off | 0 | 2 | 0 | 0 |
+| utimes | static | on | 0 | 2 | 0 | 0 |
+| xattr-set | hook | off | 0 | 0 | 0 | 2 |
+| xattr-set | hook | on | 0 | 0 | 0 | 2 |
+| xattr-set | preload | off | 0 | 0 | 0 | 2 |
+| xattr-set | preload | on | 0 | 0 | 0 | 2 |
+| xattr-set | static | off | 0 | 0 | 0 | 2 |
+| xattr-set | static | on | 0 | 0 | 0 | 2 |
+| xattr-remove | hook | off | 0 | 0 | 0 | 2 |
+| xattr-remove | hook | on | 0 | 0 | 0 | 2 |
+| xattr-remove | preload | off | 0 | 0 | 0 | 2 |
+| xattr-remove | preload | on | 0 | 0 | 0 | 2 |
+| xattr-remove | static | off | 0 | 0 | 0 | 2 |
+| xattr-remove | static | on | 0 | 0 | 0 | 2 |
+| acl | hook | off | 0 | 0 | 0 | 2 |
+| acl | hook | on | 0 | 0 | 0 | 2 |
+| acl | preload | off | 0 | 0 | 0 | 2 |
+| acl | preload | on | 0 | 0 | 0 | 2 |
+| acl | static | off | 0 | 0 | 0 | 2 |
+| acl | static | on | 0 | 0 | 0 | 2 |
+| mmap | hook | off | 0 | 2 | 0 | 0 |
+| mmap | hook | on | 0 | 2 | 0 | 0 |
+| mmap | preload | off | 0 | 2 | 0 | 0 |
+| mmap | preload | on | 0 | 2 | 0 | 0 |
+| mmap | static | off | 0 | 2 | 0 | 0 |
+| mmap | static | on | 0 | 2 | 0 | 0 |
+| mkfifo | hook | off | 0 | 2 | 0 | 0 |
+| mkfifo | hook | on | 0 | 2 | 0 | 0 |
+| mkfifo | preload | off | 0 | 0 | 0 | 2 |
+| mkfifo | preload | on | 0 | 0 | 0 | 2 |
+| mkfifo | static | off | 0 | 2 | 0 | 0 |
+| mkfifo | static | on | 0 | 2 | 0 | 0 |
+| tmpfile | hook | off | 0 | 2 | 0 | 0 |
+| tmpfile | hook | on | 0 | 2 | 0 | 0 |
+| tmpfile | preload | off | 0 | 0 | 0 | 2 |
+| tmpfile | preload | on | 0 | 0 | 0 | 2 |
+| tmpfile | static | off | 0 | 2 | 0 | 0 |
+| tmpfile | static | on | 0 | 2 | 0 | 0 |
+| copy-file-range | hook | off | 0 | 2 | 0 | 0 |
+| copy-file-range | hook | on | 0 | 2 | 0 | 0 |
+| copy-file-range | preload | off | 0 | 2 | 0 | 0 |
+| copy-file-range | preload | on | 0 | 2 | 0 | 0 |
+| copy-file-range | static | off | 0 | 2 | 0 | 0 |
+| copy-file-range | static | on | 0 | 2 | 0 | 0 |
+| child-write | hook | off | 0 | 2 | 0 | 0 |
+| child-write | hook | on | 0 | 2 | 0 | 0 |
+| child-write | preload | off | 0 | 2 | 0 | 0 |
+| child-write | preload | on | 0 | 2 | 0 | 0 |
+| child-write | static | off | 0 | 2 | 0 | 0 |
+| child-write | static | on | 0 | 2 | 0 | 0 |
+| removed-cwd | hook | off | 0 | 2 | 0 | 0 |
+| removed-cwd | hook | on | 0 | 2 | 0 | 0 |
+| removed-cwd | preload | off | 0 | 2 | 0 | 0 |
+| removed-cwd | preload | on | 0 | 2 | 0 | 0 |
+| removed-cwd | static | off | 0 | 2 | 0 | 0 |
+| removed-cwd | static | on | 0 | 2 | 0 | 0 |
+| mixed | hook | off | 0 | 0 | 0 | 2 |
+| mixed | hook | on | 0 | 0 | 0 | 2 |
+| mixed | preload | off | 0 | 0 | 0 | 2 |
+| mixed | preload | on | 0 | 0 | 0 | 2 |
+| mixed | static | off | 0 | 0 | 0 | 2 |
+| mixed | static | on | 0 | 0 | 0 | 2 |
+| large-tree | hook | off | 0 | 0 | 0 | 1 |
+| large-tree | hook | on | 0 | 0 | 0 | 1 |
+| large-tree | preload | off | 0 | 0 | 0 | 1 |
+| large-tree | preload | on | 0 | 0 | 0 | 1 |
+| large-tree | static | off | 0 | 0 | 0 | 1 |
+| large-tree | static | on | 0 | 0 | 0 | 1 |
+
+The gate checks only the Wrong outcome class for 11 cases.
+
+</details>
+
+<details>
+<summary>fanotify-perm fixed-seed results on Linux 7.2.4</summary>
+
+| Operation | Config | Strict | Exact | Dir-mtime | Refused | Wrong |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| create | hook | off | 0 | 0 | 0 | 2 |
+| create | hook | on | 0 | 0 | 0 | 2 |
+| create | preload | off | 0 | 0 | 0 | 2 |
+| create | preload | on | 0 | 0 | 0 | 2 |
+| create | static | off | 0 | 0 | 0 | 2 |
+| create | static | on | 0 | 0 | 0 | 2 |
+| write | hook | off | 0 | 2 | 0 | 0 |
+| write | hook | on | 0 | 2 | 0 | 0 |
+| write | preload | off | 0 | 2 | 0 | 0 |
+| write | preload | on | 0 | 2 | 0 | 0 |
+| write | static | off | 0 | 2 | 0 | 0 |
+| write | static | on | 0 | 2 | 0 | 0 |
+| append | hook | off | 0 | 2 | 0 | 0 |
+| append | hook | on | 0 | 2 | 0 | 0 |
+| append | preload | off | 0 | 2 | 0 | 0 |
+| append | preload | on | 0 | 2 | 0 | 0 |
+| append | static | off | 0 | 2 | 0 | 0 |
+| append | static | on | 0 | 2 | 0 | 0 |
+| truncate-fd | hook | off | 0 | 2 | 0 | 0 |
+| truncate-fd | hook | on | 0 | 2 | 0 | 0 |
+| truncate-fd | preload | off | 0 | 2 | 0 | 0 |
+| truncate-fd | preload | on | 0 | 2 | 0 | 0 |
+| truncate-fd | static | off | 0 | 2 | 0 | 0 |
+| truncate-fd | static | on | 0 | 2 | 0 | 0 |
+| truncate-path | hook | off | 0 | 0 | 0 | 2 |
+| truncate-path | hook | on | 0 | 0 | 0 | 2 |
+| truncate-path | preload | off | 0 | 2 | 0 | 0 |
+| truncate-path | preload | on | 0 | 2 | 0 | 0 |
+| truncate-path | static | off | 0 | 0 | 0 | 2 |
+| truncate-path | static | on | 0 | 0 | 0 | 2 |
+| unlink | hook | off | 0 | 0 | 0 | 2 |
+| unlink | hook | on | 0 | 0 | 0 | 2 |
+| unlink | preload | off | 0 | 2 | 0 | 0 |
+| unlink | preload | on | 0 | 2 | 0 | 0 |
+| unlink | static | off | 0 | 0 | 0 | 2 |
+| unlink | static | on | 0 | 0 | 0 | 2 |
+| rename | hook | off | 0 | 0 | 0 | 2 |
+| rename | hook | on | 0 | 0 | 0 | 2 |
+| rename | preload | off | 0 | 2 | 0 | 0 |
+| rename | preload | on | 0 | 2 | 0 | 0 |
+| rename | static | off | 0 | 0 | 0 | 2 |
+| rename | static | on | 0 | 0 | 0 | 2 |
+| rename-over | hook | off | 0 | 0 | 0 | 2 |
+| rename-over | hook | on | 0 | 0 | 0 | 2 |
+| rename-over | preload | off | 0 | 0 | 0 | 2 |
+| rename-over | preload | on | 0 | 0 | 0 | 2 |
+| rename-over | static | off | 0 | 0 | 0 | 2 |
+| rename-over | static | on | 0 | 0 | 0 | 2 |
+| exchange | hook | off | 0 | 0 | 0 | 2 |
+| exchange | hook | on | 0 | 0 | 0 | 2 |
+| exchange | preload | off | 0 | 0 | 0 | 2 |
+| exchange | preload | on | 0 | 0 | 0 | 2 |
+| exchange | static | off | 0 | 0 | 0 | 2 |
+| exchange | static | on | 0 | 0 | 0 | 2 |
+| mkdir | hook | off | 0 | 0 | 0 | 2 |
+| mkdir | hook | on | 0 | 0 | 0 | 2 |
+| mkdir | preload | off | 0 | 0 | 0 | 2 |
+| mkdir | preload | on | 0 | 0 | 0 | 2 |
+| mkdir | static | off | 0 | 0 | 0 | 2 |
+| mkdir | static | on | 0 | 0 | 0 | 2 |
+| rmdir | hook | off | 0 | 0 | 0 | 2 |
+| rmdir | hook | on | 0 | 0 | 2 | 0 |
+| rmdir | preload | off | 0 | 2 | 0 | 0 |
+| rmdir | preload | on | 0 | 2 | 0 | 0 |
+| rmdir | static | off | 0 | 0 | 0 | 2 |
+| rmdir | static | on | 0 | 0 | 2 | 0 |
+| hardlink | hook | off | 0 | 0 | 0 | 2 |
+| hardlink | hook | on | 0 | 0 | 0 | 2 |
+| hardlink | preload | off | 0 | 2 | 0 | 0 |
+| hardlink | preload | on | 0 | 2 | 0 | 0 |
+| hardlink | static | off | 0 | 0 | 0 | 2 |
+| hardlink | static | on | 0 | 0 | 0 | 2 |
+| symlink | hook | off | 0 | 0 | 0 | 2 |
+| symlink | hook | on | 0 | 0 | 0 | 2 |
+| symlink | preload | off | 0 | 0 | 0 | 2 |
+| symlink | preload | on | 0 | 0 | 0 | 2 |
+| symlink | static | off | 0 | 0 | 0 | 2 |
+| symlink | static | on | 0 | 0 | 0 | 2 |
+| symlink-bytes | hook | off | 0 | 0 | 0 | 2 |
+| symlink-bytes | hook | on | 0 | 0 | 0 | 2 |
+| symlink-bytes | preload | off | 0 | 0 | 0 | 2 |
+| symlink-bytes | preload | on | 0 | 0 | 0 | 2 |
+| symlink-bytes | static | off | 0 | 0 | 0 | 2 |
+| symlink-bytes | static | on | 0 | 0 | 0 | 2 |
+| chmod | hook | off | 0 | 0 | 0 | 2 |
+| chmod | hook | on | 0 | 0 | 0 | 2 |
+| chmod | preload | off | 0 | 0 | 0 | 2 |
+| chmod | preload | on | 0 | 0 | 0 | 2 |
+| chmod | static | off | 0 | 0 | 0 | 2 |
+| chmod | static | on | 0 | 0 | 0 | 2 |
+| chown | hook | off | 0 | 0 | 0 | 2 |
+| chown | hook | on | 0 | 0 | 0 | 2 |
+| chown | preload | off | 0 | 0 | 0 | 2 |
+| chown | preload | on | 0 | 0 | 0 | 2 |
+| chown | static | off | 0 | 0 | 0 | 2 |
+| chown | static | on | 0 | 0 | 0 | 2 |
+| utimes | hook | off | 0 | 0 | 0 | 2 |
+| utimes | hook | on | 0 | 0 | 0 | 2 |
+| utimes | preload | off | 0 | 0 | 0 | 2 |
+| utimes | preload | on | 0 | 0 | 0 | 2 |
+| utimes | static | off | 0 | 0 | 0 | 2 |
+| utimes | static | on | 0 | 0 | 0 | 2 |
+| xattr-set | hook | off | 0 | 0 | 0 | 2 |
+| xattr-set | hook | on | 0 | 0 | 0 | 2 |
+| xattr-set | preload | off | 0 | 0 | 0 | 2 |
+| xattr-set | preload | on | 0 | 0 | 0 | 2 |
+| xattr-set | static | off | 0 | 0 | 0 | 2 |
+| xattr-set | static | on | 0 | 0 | 0 | 2 |
+| xattr-remove | hook | off | 0 | 0 | 0 | 2 |
+| xattr-remove | hook | on | 0 | 0 | 0 | 2 |
+| xattr-remove | preload | off | 0 | 0 | 0 | 2 |
+| xattr-remove | preload | on | 0 | 0 | 0 | 2 |
+| xattr-remove | static | off | 0 | 0 | 0 | 2 |
+| xattr-remove | static | on | 0 | 0 | 0 | 2 |
+| acl | hook | off | 0 | 0 | 0 | 2 |
+| acl | hook | on | 0 | 0 | 0 | 2 |
+| acl | preload | off | 0 | 0 | 0 | 2 |
+| acl | preload | on | 0 | 0 | 0 | 2 |
+| acl | static | off | 0 | 0 | 0 | 2 |
+| acl | static | on | 0 | 0 | 0 | 2 |
+| mmap | hook | off | 0 | 2 | 0 | 0 |
+| mmap | hook | on | 0 | 2 | 0 | 0 |
+| mmap | preload | off | 0 | 2 | 0 | 0 |
+| mmap | preload | on | 0 | 2 | 0 | 0 |
+| mmap | static | off | 0 | 2 | 0 | 0 |
+| mmap | static | on | 0 | 2 | 0 | 0 |
+| mkfifo | hook | off | 0 | 0 | 0 | 2 |
+| mkfifo | hook | on | 0 | 0 | 0 | 2 |
+| mkfifo | preload | off | 0 | 2 | 0 | 0 |
+| mkfifo | preload | on | 0 | 2 | 0 | 0 |
+| mkfifo | static | off | 0 | 0 | 0 | 2 |
+| mkfifo | static | on | 0 | 0 | 0 | 2 |
+| tmpfile | hook | off | 0 | 0 | 0 | 2 |
+| tmpfile | hook | on | 0 | 0 | 0 | 2 |
+| tmpfile | preload | off | 0 | 0 | 0 | 2 |
+| tmpfile | preload | on | 0 | 0 | 0 | 2 |
+| tmpfile | static | off | 0 | 0 | 0 | 2 |
+| tmpfile | static | on | 0 | 0 | 0 | 2 |
+| copy-file-range | hook | off | 0 | 2 | 0 | 0 |
+| copy-file-range | hook | on | 0 | 2 | 0 | 0 |
+| copy-file-range | preload | off | 0 | 2 | 0 | 0 |
+| copy-file-range | preload | on | 0 | 2 | 0 | 0 |
+| copy-file-range | static | off | 0 | 2 | 0 | 0 |
+| copy-file-range | static | on | 0 | 2 | 0 | 0 |
+| child-write | hook | off | 0 | 2 | 0 | 0 |
+| child-write | hook | on | 0 | 2 | 0 | 0 |
+| child-write | preload | off | 0 | 2 | 0 | 0 |
+| child-write | preload | on | 0 | 2 | 0 | 0 |
+| child-write | static | off | 0 | 2 | 0 | 0 |
+| child-write | static | on | 0 | 2 | 0 | 0 |
+| removed-cwd | hook | off | 0 | 0 | 0 | 2 |
+| removed-cwd | hook | on | 0 | 0 | 0 | 2 |
+| removed-cwd | preload | off | 0 | 2 | 0 | 0 |
+| removed-cwd | preload | on | 0 | 2 | 0 | 0 |
+| removed-cwd | static | off | 0 | 0 | 0 | 2 |
+| removed-cwd | static | on | 0 | 0 | 0 | 2 |
+| mixed | hook | off | 0 | 0 | 0 | 2 |
+| mixed | hook | on | 0 | 0 | 0 | 2 |
+| mixed | preload | off | 0 | 0 | 0 | 2 |
+| mixed | preload | on | 0 | 0 | 0 | 2 |
+| mixed | static | off | 0 | 0 | 0 | 2 |
+| mixed | static | on | 0 | 0 | 0 | 2 |
+| large-tree | hook | off | 0 | 0 | 0 | 1 |
+| large-tree | hook | on | 0 | 0 | 0 | 1 |
+| large-tree | preload | off | 0 | 0 | 0 | 1 |
+| large-tree | preload | on | 0 | 0 | 0 | 1 |
+| large-tree | static | off | 0 | 0 | 0 | 1 |
+| large-tree | static | on | 0 | 0 | 0 | 1 |
+
+The gate checks only the Wrong outcome class for 0 cases.
+
+</details>
+
 ### Known limits
 
 Some items below are limits of pinned classes; the ones marked unpinned have no smoke at all.

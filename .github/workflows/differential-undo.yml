@@ -1,0 +1,154 @@
+name: Differential undo
+
+on:
+  pull_request:
+    branches: [trunk]
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: differential-undo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runner-preflight:
+    name: self-hosted runner preflight
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tiers: ${{ steps.check.outputs.tiers }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN || secrets.GITHUB_TOKEN }}
+          FALLBACK: ${{ vars.LSM_RUNNER_ONLINE }}
+        run: |
+          if online=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" \
+              --jq '[.runners[] | select(.status == "online") | select(any(.labels[]; .name == "linux-kernel-capture"))] | length > 0'); then
+            echo "Kernel capture runner online: $online"
+          else
+            online=${FALLBACK:-false}
+            echo "::notice::Runner list unavailable. LSM_RUNNER_ONLINE fallback: $online"
+          fi
+          tiers='[{"tier":"fanotify-perm","runner":"[\"ubuntu-24.04\"]","caps":"cap_mknod,cap_sys_admin"}]'
+          if [[ "$online" == true ]]; then
+            tiers=$(jq -c '. + [{"tier":"ebpf-lsm","runner":"[\"self-hosted\",\"linux-kernel-capture\"]","caps":"cap_mknod,cap_sys_admin,cap_bpf,cap_perfmon"}]' <<< "$tiers")
+          else
+            echo '::warning::linux-kernel-capture runner is offline or unavailable; skipping the eBPF scoreboard'
+          fi
+          echo "tiers=$tiers" >> "$GITHUB_OUTPUT"
+
+  scoreboard:
+    name: Scoreboard (${{ matrix.tier }})
+    needs: runner-preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.runner-preflight.outputs.tiers) }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 30
+    env:
+      SHIT_DIFF_BIN_DIR: ${{ github.workspace }}/target/diff-bin
+
+    steps:
+      - name: Check for stale helper capabilities
+        run: |
+          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
+          if [[ -f "$helper" ]]; then
+            caps=$(getcap "$helper")
+            if [[ -n "$caps" ]]; then
+              sudo setcap -r "$helper"
+              caps=$(getcap "$helper")
+              test -z "$caps"
+              echo '::error::Cleared stale capabilities from the previous scoreboard run'
+              exit 1
+            fi
+          fi
+      - uses: actions/checkout@v4
+      - name: Test scoreboard gate
+        run: python3 -m unittest discover -s tests/diff
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Install Rust musl target
+        run: rustup target add x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl and runner tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools libcap2-bin jq binutils
+
+      - name: Check chown fixture prerequisite
+        run: |
+          primary=$(id -g)
+          for group in $(id -G); do
+            [[ "$group" == "$primary" ]] || exit 0
+          done
+          echo '::error::The chown fixture needs a supplementary group distinct from the effective GID'
+          exit 1
+
+      - name: Build both link modes
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: tests/diff/build.sh
+
+      - name: Verify known failures reference open issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -e 'all(keys[]; test("^[1-9][0-9]*$"))' tests/diff/known-failures.json
+          for issue in $(jq -r 'keys[]' tests/diff/known-failures.json); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/issues/$issue" --jq 'select(.pull_request == null) | .state')
+            test "$state" = open || { echo "Known failure issue #$issue is not open"; exit 1; }
+          done
+
+      - name: Run fixed seed set
+        env:
+          SHIT_FORCE_TIER: ${{ matrix.tier }}
+          HELPER_CAPS: ${{ matrix.caps }}
+        run: |
+          set -euo pipefail
+          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
+          clear_caps() {
+            caps=$(getcap "$helper") || return 1
+            if [[ -n "$caps" ]]; then sudo setcap -r "$helper" || return 1; fi
+            caps=$(getcap "$helper") && [[ -z "$caps" ]]
+          }
+          trap 'status=$?; clear_caps || status=1; exit "$status"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          mkdir -p diff-evidence
+          uname -a | tee diff-evidence/kernel.txt
+          sudo setcap "$HELPER_CAPS+ep" "$helper"
+          SHIT_HELPER_BIN="$helper" "$SHIT_DIFF_BIN_DIR/shit" doctor --json | tee diff-evidence/doctor.json
+          tests/diff/scoreboard.sh --tier "$SHIT_FORCE_TIER" --output diff-evidence/scoreboard
+
+      - name: Clear helper capabilities
+        if: always()
+        run: |
+          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
+          if [[ -f "$helper" ]]; then
+            caps=$(getcap "$helper")
+            if [[ -n "$caps" ]]; then sudo setcap -r "$helper"; fi
+            caps=$(getcap "$helper")
+            test -z "$caps"
+          fi
+
+      - name: Publish scoreboard
+        if: always()
+        run: |
+          if test -f diff-evidence/scoreboard/table.md; then
+            cat diff-evidence/scoreboard/table.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diff-${{ matrix.tier }}
+          path: diff-evidence/
