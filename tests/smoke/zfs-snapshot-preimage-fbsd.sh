@@ -28,6 +28,8 @@
 #   5. Contrast: with SHIT_ZFS_SNAPSHOTS=0 the same command leaves the
 #      large file unrestorable. This is the case the snapshot fixes.
 #   6. No snapshot of this daemon survives the smoke.
+#   7. Phase 2 check (opt-in until restore-source preflight lands):
+#      destroying the command's snapshot leaves both files untouched.
 #
 # Runs only with TMPDIR on ZFS. Skips when the user may not snapshot
 # the dataset, unless SHIT_SMOKE_REQUIRE_ZFS_SNAPSHOT=1 (the CI zfs
@@ -40,20 +42,26 @@ export SHIT_REPO_ROOT
 # shellcheck source=lib.sh
 source "${SHIT_REPO_ROOT}/tests/smoke/lib.sh"
 
+snapshot_unavailable() {
+    if [ "${SHIT_SMOKE_REQUIRE_ZFS_SNAPSHOT:-0}" = "1" ]; then
+        smoke_fail "$*"
+    fi
+    smoke_log "SKIP: $*"
+    exit 0
+}
+
 if [ "$(uname -s)" != "FreeBSD" ]; then
     smoke_log "SKIP: zfs-snapshot-preimage-fbsd is FreeBSD-only"
     exit 0
 fi
 if [ ! -x /sbin/zfs ]; then
-    smoke_log "SKIP: zfs(8) not installed"
-    exit 0
+    snapshot_unavailable "zfs(8) not installed"
 fi
 WATCHED="${SHIT_SMOKE_TMP}/watched"
 mkdir -p "${WATCHED}"
 DATASET="$(/sbin/zfs list -H -o name "${WATCHED}" 2>/dev/null || true)"
 if [ -z "${DATASET}" ]; then
-    smoke_log "SKIP: ${WATCHED} is not on ZFS (run with TMPDIR on a ZFS dataset)"
-    exit 0
+    snapshot_unavailable "${WATCHED} is not on ZFS (run with TMPDIR on a ZFS dataset)"
 fi
 
 HELPER_BIN="${SHIT_SMOKE_BIN_DIR}/shit-helper"
@@ -69,11 +77,7 @@ smoke_log "doctor pre_image_source: ${SOURCE}"
 case "${SOURCE}" in
     "zfs-snapshot ${DATASET} "*) ;;
     read-time*)
-        if [ "${SHIT_SMOKE_REQUIRE_ZFS_SNAPSHOT:-0}" = "1" ]; then
-            smoke_fail "doctor reports read-time on ${DATASET}; the zfs leg requires snapshots"
-        fi
-        smoke_log "SKIP: no snapshot permission on ${DATASET} (zfs allow -u $(id -un) snapshot,destroy,mount ${DATASET})"
-        exit 0
+        snapshot_unavailable "doctor reports read-time on ${DATASET}: ${SOURCE}"
         ;;
     *) smoke_fail "unexpected doctor pre_image_source: ${SOURCE}" ;;
 esac
@@ -174,8 +178,10 @@ S2="$(new_session)"
 run_command "${S2}"
 set +e
 "${SHIT_BIN}" undo --yes > "${SHIT_SMOKE_TMP}/undo-readtime.log" 2>&1
+CONTRAST_RC=$?
 set -e
 sed 's/^/    /' "${SHIT_SMOKE_TMP}/undo-readtime.log" >&2
+[ "${CONTRAST_RC}" -eq 0 ] || smoke_fail "read-time contrast undo exited ${CONTRAST_RC}"
 if [ "$(/sbin/sha256 -q "${BIG}")" = "${PRE_BIG}" ]; then
     smoke_fail "read-time capture restored big.img; this smoke no longer shows what the snapshot adds"
 fi
@@ -183,7 +189,34 @@ smoke_log "read-time capture could not restore big.img, as expected"
 "${SHIT_BIN}" hook-send session-close --session "${S2}" --sock "${SHIT_HOOK_SOCK}"
 unset SHIT_ZFS_SNAPSHOTS
 
-# 6. nothing of ours is left once the smoke releases its snapshots.
+# R10 supplies preflight for this check. Keep it opt-in while phase 1
+# still permits a partial application when the snapshot is missing.
+if [ "${SHIT_SMOKE_REQUIRE_ZFS_PREFLIGHT:-0}" = "1" ]; then
+    smoke_stop_shitd || smoke_fail "daemon did not stop"
+    printf 'old-head' | dd of="${BIG}" conv=notrunc status=none
+    printf 'key=old\n' > "${SMALL}"
+    smoke_start_shitd
+    S3="$(new_session)"
+    run_command "${S3}"
+    POST_BIG="$(/sbin/sha256 -q "${BIG}")"
+    POST_SMALL="$(/sbin/sha256 -q "${SMALL}")"
+    [ "${POST_BIG}" != "${PRE_BIG}" ] && [ "${POST_SMALL}" != "${PRE_SMALL}" ] \
+        || smoke_fail "destroyed-snapshot fixture did not change both files"
+    DESTROYED="${DATASET}@shitd-${OWNER}-$(printf '%s' "${S3}" | tr -d -)-1"
+    /sbin/zfs destroy "${DESTROYED}" || smoke_fail "could not destroy fixture snapshot ${DESTROYED}"
+    set +e
+    "${SHIT_BIN}" undo --yes > "${SHIT_SMOKE_TMP}/undo-destroyed.log" 2>&1
+    DESTROYED_RC=$?
+    set -e
+    sed 's/^/    /' "${SHIT_SMOKE_TMP}/undo-destroyed.log" >&2
+    [ "$(/sbin/sha256 -q "${BIG}")" = "${POST_BIG}" ] || smoke_fail "missing snapshot undo changed big.img"
+    [ "$(/sbin/sha256 -q "${SMALL}")" = "${POST_SMALL}" ] || smoke_fail "missing snapshot undo changed small.conf"
+    [ "${DESTROYED_RC}" -ne 0 ] || smoke_fail "missing snapshot undo reported success"
+    grep -qi 'snapshot' "${SHIT_SMOKE_TMP}/undo-destroyed.log" \
+        || smoke_fail "missing snapshot undo gave no snapshot diagnostic"
+fi
+
+# Nothing of ours is left once the smoke releases its snapshots.
 smoke_stop_shitd || true
 smoke_release_zfs_snapshots
 LEFT="$(smoke_zfs_snapshots)"
