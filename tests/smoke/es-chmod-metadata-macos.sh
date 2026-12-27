@@ -3,10 +3,10 @@
 # SMOKE_NAME: es-chmod-metadata-macos
 # SMOKE_PLATFORM: macos
 # SMOKE_TIER_REQUIRED: mocked-es
-# SMOKE_RUNNER_HINT: macos-14
+# SMOKE_RUNNER_HINT: macos-es
 # SMOKE_TIMEOUT_SEC: 300
-# EXCLUDED_BY: M03-vm-runner
-# EXCLUDED_REASON: macOS smokes need a signed binary on a Tart VM; GH-hosted macos-14 runner cannot satisfy the EndpointSecurity entitlement 
+# EXCLUDED_BY:
+# EXCLUDED_REASON:
 #
 # M03.1.I.D end-to-end smoke — macOS ES metadata-mutation capture.
 #
@@ -17,6 +17,8 @@
 # We test chmod specifically because it's the canonical metadata
 # event; AUTH_SETOWNER/AUTH_UTIMES share the same handler path so
 # this smoke is representative of all three.
+# On the same helper, check that an unchanged chflags request preserves
+# unrelated xattrs and consecutive chflags commands both reach ES.
 
 # shellcheck disable=SC2154
 SHIT_REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -83,26 +85,20 @@ cd "${SCRATCH}"
     --tty "$(tty 2>/dev/null || echo /dev/null)" \
     --sock "${SHIT_HOOK_SOCK}"
 
-"${SHIT_BIN}" hook-send pre-exec \
-    --session "${SESSION}" \
-    --seq 1 \
-    --pid "${PID}" \
-    --cwd "${SCRATCH}" \
-    --shell bash \
-    --sock "${SHIT_HOOK_SOCK}"
-
-sleep 0.5
+run_tracked_metadata() {
+    local seq="$1"
+    shift
+    "${SHIT_BIN}" hook-send pre-exec --session "${SESSION}" --seq "${seq}" \
+        --pid "${PID}" --cwd "${SCRATCH}" --shell bash --sock "${SHIT_HOOK_SOCK}"
+    sleep 0.5
+    "$@"
+    sleep 0.5
+    "${SHIT_BIN}" hook-send post-exec --session "${SESSION}" --seq "${seq}" \
+        --exit-code 0 --sock "${SHIT_HOOK_SOCK}"
+}
 
 smoke_log "chmod 755 ${FILE}"
-chmod 755 "${FILE}"
-
-sleep 0.5
-
-"${SHIT_BIN}" hook-send post-exec \
-    --session "${SESSION}" \
-    --seq 1 \
-    --exit-code 0 \
-    --sock "${SHIT_HOOK_SOCK}"
+run_tracked_metadata 1 chmod 755 "${FILE}"
 
 smoke_wait_for_event "discriminant = 'MetadataChange'" 1 10
 smoke_log "MetadataChange journaled ✓"
@@ -114,11 +110,58 @@ if [ "${NEW_MODE}" != "755" ]; then
 fi
 smoke_log "post-chmod mode = ${NEW_MODE} ✓"
 
-# We don't exercise `shit undo` here — the metadata-change invert
-# path in the planner (apply old uid/gid/mode/mtime via chmod/chown/
-# utimes) is a daemon-side concern this slice doesn't touch. The
-# acceptance criterion for I.D is: producer captures + journals
-# the change, ES correctly observes chmod via AUTH_SETMODE.
+# Keep the flags fixture outside the FSEvents watch root. A late create
+# event can turn flags undo into a file deletion (#269).
+FLAGS_FILE="${SCRATCH%/*}/flags.txt"
+printf 'chflags canary\n' >"${FLAGS_FILE}"
+/usr/bin/xattr -w com.example.shit-test 'preserve me' "${FLAGS_FILE}"
+/usr/bin/chflags nodump "${FLAGS_FILE}"
+# The chflags utility skips the syscall if the flags already match.
+run_tracked_metadata 2 /usr/bin/python3 -c \
+    'import os, sys; path = sys.argv[1]; os.chflags(path, os.stat(path).st_flags)' "${FLAGS_FILE}"
+
+"${SHIT_BIN}" undo --yes >"${SHIT_SMOKE_TMP}/undo.log" 2>&1 || {
+    cat "${SHIT_SMOKE_TMP}/undo.log" >&2
+    smoke_fail "undo after an unchanged chflags request failed"
+}
+if [ "$(/usr/bin/xattr -p com.example.shit-test "${FLAGS_FILE}")" != 'preserve me' ]; then
+    smoke_fail "undo after an unchanged chflags request lost the unrelated xattr"
+fi
+smoke_log "unchanged chflags undo preserved the unrelated xattr"
+
+assert_flag_change() {
+    local seq="$1" flags="$2" before after
+    before="$(stat -f %f "${FLAGS_FILE}")"
+    run_tracked_metadata "${seq}" /usr/bin/chflags "${flags}" "${FLAGS_FILE}"
+    after="$(stat -f %f "${FLAGS_FILE}")"
+    [ "${before}" != "${after}" ] || smoke_fail "chflags ${flags} did not change st_flags"
+    smoke_wait_for_event "seq = ${seq} AND discriminant = 'MetadataChange'" 1 10
+    "${SHIT_BIN}" show "${SESSION}:${seq}" --json >"${SHIT_SMOKE_TMP}/flags-event.json"
+    /usr/bin/python3 - "${SHIT_SMOKE_TMP}/flags-event.json" "${FLAGS_FILE}" "${before}" "${after}" <<'PY' \
+        || smoke_fail "command ${seq} did not journal the expected flag change"
+import json
+import sys
+
+report, path, before, after = sys.argv[1:]
+with open(report) as journal:
+    events = json.load(journal)["data"]["events"]
+changes = [
+    json.loads(event["kind_json"])
+    for event in events if event["kind_label"] == "MetadataChange"
+]
+actual = [
+    (change["before"]["flags"], change["after"]["flags"])
+    for change in changes if change["path"] == path
+]
+expected = [(int(before), int(after))]
+if actual != expected:
+    sys.exit(f"expected flag transition {expected}, got {actual}")
+PY
+    smoke_log "command ${seq} journaled st_flags ${before} -> ${after}"
+}
+
+assert_flag_change 3 hidden
+assert_flag_change 4 nohidden
 
 "${SHIT_BIN}" hook-send session-close --session "${SESSION}" --sock "${SHIT_HOOK_SOCK}"
 smoke_log "PASS: es-chmod-metadata-macos (M03.1.I.D — chmod capture acceptance)"

@@ -248,7 +248,9 @@ extern "C" fn producer_invoke(
     let pump = match PUMP.get() {
         Some(p) => p,
         None => {
-            if event_type == sys::es_event_type_t::AUTH_UNLINK {
+            if event_type == sys::es_event_type_t::AUTH_UNLINK
+                || event_type == sys::es_event_type_t::AUTH_SETFLAGS
+            {
                 respond_allow(client, message);
             }
             return;
@@ -279,6 +281,7 @@ extern "C" fn producer_invoke(
     } else if event_type == sys::es_event_type_t::AUTH_OPEN {
         handle_auth_open(pump, client, message, &msg);
     } else if event_type == sys::es_event_type_t::AUTH_SETMODE
+        || event_type == sys::es_event_type_t::AUTH_SETFLAGS
         || event_type == sys::es_event_type_t::AUTH_SETOWNER
         || event_type == sys::es_event_type_t::AUTH_UTIMES
     {
@@ -290,27 +293,34 @@ extern "C" fn producer_invoke(
 }
 
 fn respond_allow(client: *mut sys::es_client_t, message: *const c_void) {
+    respond_auth(client, message, sys::es_auth_result_t::ALLOW);
+}
+
+fn respond_deny(client: *mut sys::es_client_t, message: *const c_void) {
+    respond_auth(client, message, sys::es_auth_result_t::DENY);
+}
+
+fn respond_auth(
+    client: *mut sys::es_client_t,
+    message: *const c_void,
+    result: sys::es_auth_result_t,
+) {
     // SAFETY: kernel callback contract — message + client valid here.
     unsafe {
+        let event_type = EsMessage::from_raw(message).event_type();
         let _ = sys::es_respond_auth_result(
             client,
             message as *const sys::es_message_t,
-            sys::es_auth_result_t::ALLOW,
-            true,
+            result,
+            cache_auth_result(event_type),
         );
     }
 }
 
-fn respond_deny(client: *mut sys::es_client_t, message: *const c_void) {
-    // SAFETY: same contract as respond_allow.
-    unsafe {
-        let _ = sys::es_respond_auth_result(
-            client,
-            message as *const sys::es_message_t,
-            sys::es_auth_result_t::DENY,
-            true,
-        );
-    }
+fn cache_auth_result(event_type: sys::es_event_type_t) -> bool {
+    // The SETFLAGS cache key is the executable and target file, so a
+    // cached decision could hide a later command's flag change.
+    event_type != sys::es_event_type_t::AUTH_SETFLAGS
 }
 
 /// AUTH_OPEN uses a different responder than the other AUTH events:
@@ -745,14 +755,11 @@ fn handle_auth_truncate(
 }
 
 /// Metadata-mutation handler (M03.1.I.D). Catches AUTH_SETMODE,
-/// AUTH_SETOWNER, AUTH_UTIMES. Each event carries the new value(s)
+/// AUTH_SETFLAGS, AUTH_SETOWNER, AUTH_UTIMES. Each event carries the new value(s)
 /// + a target file whose kernel-attached stat captures the BEFORE
 ///   snapshot. We assemble `before` + `after` `FileMetadataWire`
 ///   values + queue a MetadataChange record; no clonefile, no staging.
 ///
-/// All three pass through ALLOW unconditionally — denying a metadata
-/// mutation is louder than the user's chmod/chown/touch typo, and
-/// we capture enough to invert the change regardless.
 fn handle_auth_metadata(
     pump: &PumpHandle,
     client: *mut sys::es_client_t,
@@ -778,6 +785,16 @@ fn handle_auth_metadata(
     let (target_ptr, after_delta) = if event_type == sys::es_event_type_t::AUTH_SETMODE {
         match msg.as_setmode() {
             Some(e) => (e.target, MetaDelta::Mode(e.mode as u32)),
+            None => {
+                respond_allow(client, message);
+                return;
+            }
+        }
+    } else if event_type == sys::es_event_type_t::AUTH_SETFLAGS {
+        // SIP binaries (/usr/bin/chflags) never load the shim's
+        // chflags interposer, so this is their only capture path.
+        match msg.as_setflags() {
+            Some(e) => (e.target, MetaDelta::Flags(e.flags)),
             None => {
                 respond_allow(client, message);
                 return;
@@ -815,7 +832,24 @@ fn handle_auth_metadata(
     }
     let file = unsafe { &*target_ptr };
     let target_path = unsafe { file.path.as_path() };
-    let stat = file.stat;
+    let Some(record) = metadata_change_record(command, target_path, file.stat, after_delta) else {
+        respond_allow(client, message);
+        return;
+    };
+    enqueue_capture_record(pump, client, message, record, None);
+}
+
+fn metadata_change_record(
+    command: CommandId,
+    target_path: &Path,
+    stat: libc::stat,
+    after_delta: MetaDelta,
+) -> Option<CaptureRecord> {
+    // An unchanged flag value would take the planner's full metadata
+    // restore path, where the empty xattr snapshot would clear live xattrs.
+    if matches!(after_delta, MetaDelta::Flags(flags) if flags == stat.st_flags) {
+        return None;
+    }
 
     let before = shit_proto::FileMetadataWire {
         mode: stat.st_mode as u32,
@@ -845,7 +879,7 @@ fn handle_auth_metadata(
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
 
-    let record = CaptureRecord::MetadataChange(MetadataChangeRecord {
+    Some(CaptureRecord::MetadataChange(MetadataChangeRecord {
         command,
         path: target_path.to_path_buf(),
         dev: stat.st_dev as u64,
@@ -853,21 +887,32 @@ fn handle_auth_metadata(
         before,
         after,
         ts_unix_nanos,
-    });
-    enqueue_capture_record(pump, client, message, record, None);
+    }))
 }
+
+/// The producer's ES subscription set. NOTIFY_EXEC/FORK/EXIT are for
+/// tree tracking; they must be subscribed even though we never respond
+/// to them, or the kernel never delivers them.
+const PRODUCER_EVENTS: [sys::es_event_type_t; 11] = [
+    sys::es_event_type_t::AUTH_OPEN,
+    sys::es_event_type_t::AUTH_UNLINK,
+    sys::es_event_type_t::AUTH_RENAME,
+    sys::es_event_type_t::AUTH_TRUNCATE,
+    sys::es_event_type_t::AUTH_SETMODE,
+    sys::es_event_type_t::AUTH_SETFLAGS,
+    sys::es_event_type_t::AUTH_SETOWNER,
+    sys::es_event_type_t::AUTH_UTIMES,
+    sys::es_event_type_t::NOTIFY_EXEC,
+    sys::es_event_type_t::NOTIFY_FORK,
+    sys::es_event_type_t::NOTIFY_EXIT,
+];
 
 /// What field(s) of FileMetadataWire to update for `after`.
 enum MetaDelta {
     Mode(u32),
     Owner(u32, u32),
     Mtime(i128),
-    /// M03.x.SETATTR — chflags delta (new st_flags value). Reserved
-    /// for the future AUTH_SETFLAGS ES handler; the chflags path on
-    /// stock macOS goes through the M07 shim's chflags interposer
-    /// (not ES). Allow-dead until AUTH_SETFLAGS lands in the
-    /// subscription set.
-    #[allow(dead_code)]
+    /// chflags delta (new st_flags value) from AUTH_SETFLAGS.
     Flags(u32),
 }
 
@@ -1410,28 +1455,11 @@ impl PumpState {
             );
         }
 
-        // Subscribe with the producer handler. AUTH_UNLINK is the
-        // only AUTH event for I.3 (I.4 adds AUTH_RENAME +
-        // AUTH_TRUNCATE + AUTH_WRITE). NOTIFY_EXEC/FORK/EXIT are
-        // for tree tracking — they MUST be in the subscription set
-        // even though we never respond to them, otherwise the kernel
-        // never delivers them.
-        let events = [
-            sys::es_event_type_t::AUTH_OPEN,
-            sys::es_event_type_t::AUTH_UNLINK,
-            sys::es_event_type_t::AUTH_RENAME,
-            sys::es_event_type_t::AUTH_TRUNCATE,
-            sys::es_event_type_t::AUTH_SETMODE,
-            sys::es_event_type_t::AUTH_SETOWNER,
-            sys::es_event_type_t::AUTH_UTIMES,
-            sys::es_event_type_t::NOTIFY_EXEC,
-            sys::es_event_type_t::NOTIFY_FORK,
-            sys::es_event_type_t::NOTIFY_EXIT,
-        ];
+        // Subscribe with the producer handler; see PRODUCER_EVENTS.
         let client = unsafe {
             crate::es::client::EsClient::new_with_handler(
                 &PRODUCER_HANDLER as *const _ as *const c_void,
-                &events,
+                &PRODUCER_EVENTS,
             )?
         };
 
@@ -1776,6 +1804,43 @@ fn pump(conn: Arc<Conn>, staging_dir: PathBuf, ctrl_rx: Receiver<ControlMsg>) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn producer_subscribes_to_auth_setflags() {
+        // /usr/bin/chflags is SIP-protected; without this subscription
+        // its flag changes are never captured.
+        assert_eq!(sys::es_event_type_t::AUTH_SETFLAGS.0, 47);
+        assert!(PRODUCER_EVENTS.contains(&sys::es_event_type_t::AUTH_SETFLAGS));
+    }
+
+    #[test]
+    fn equal_setflags_does_not_produce_metadata_record() {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        stat.st_flags = libc::UF_NODUMP;
+        let command = CommandId {
+            session: Uuid::nil(),
+            seq: 1,
+        };
+        assert!(
+            metadata_change_record(
+                command,
+                Path::new("/tmp/flags.txt"),
+                stat,
+                MetaDelta::Flags(libc::UF_NODUMP),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn setflags_auth_responses_are_never_cached() {
+        for event_type in PRODUCER_EVENTS {
+            assert_eq!(
+                cache_auth_result(event_type),
+                event_type != sys::es_event_type_t::AUTH_SETFLAGS
+            );
+        }
+    }
 
     #[test]
     fn path_to_string_short_path_round_trips() {
