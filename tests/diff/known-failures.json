@@ -284,7 +284,7 @@
     "fanotify-perm/large-tree/static/off/233": ["df81a4adf5ec3a3ff299012ef094a6685a90d33e314c1ac3b84208176c7e642c"]
   },
   "297": {
-    "ebpf-lsm/mixed/hook/off/19": ["95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
+    "ebpf-lsm/mixed/hook/off/19": {"note": "Hasu Linux 7.2.4 recorded 95ee6d5f7af7 and 2aa482135aa5 on trunk 985a9a3a (mixed-release-repeat/trunk-01 and trunk-05) and R11a 800cb04c (mixed-repeat/head-01 and head-11).", "outcome": "wrong"},
     "ebpf-lsm/mixed/hook/on/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
     "ebpf-lsm/mixed/static/off/19": ["2aa482135aa53093f42a1c49d29e3a7d4e6e526ad94e7aed9dcaadcdce6942af", "95ee6d5f7af76b6199844c300726bc722693ab6b4b40ebb7f290dcec89108a42"],
     "fanotify-perm/mixed/hook/off/19": ["ab07e16febf4344958be4fe9a71669fac85dc2e470216e57cea02a6df012f82a"],
