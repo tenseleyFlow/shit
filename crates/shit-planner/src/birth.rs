@@ -689,7 +689,7 @@ impl LiveBirths {
             if !has_local_create && !births.contains_key(object) {
                 continue;
             }
-            let mut proved_removed_parent = false;
+            let mut removed_parent = None;
             let move_result = (|| {
                 let [(obs, src, dst)] = moves
                     .get(&(from.as_path(), to.as_path(), *object))?
@@ -705,16 +705,15 @@ impl LiveBirths {
                 if calls.contains_key(&event.id) && obs.call_id.is_none() {
                     return None;
                 }
+                let mut parent_birth = None;
                 let source_guard =
                     if let Some(gone) = removed_source_parent(src, obs, event, &births, &rows)? {
+                        parent_birth = Some(gone.birth);
                         let other_children = rows.keys().any(|&path| {
                             path != gone.path && path != from && path.starts_with(gone.path)
                         });
                         if !other_children {
-                            proved_removed_parent = true;
-                            out.removed_parents.insert(gone.removal.id);
-                            out.consumed.extend(gone.creates);
-                            out.consumed.insert(gone.removal.id);
+                            removed_parent = Some((gone.creates, gone.removal));
                         }
                         // Staging other child inverses needs the original empty
                         // slot. For a split transfer, protect the later occupant
@@ -742,6 +741,7 @@ impl LiveBirths {
                     };
                 let (birth, born) = birth_at_slot(births.get(object)?, src)?;
                 if !ordered_before(birth, obs)
+                    || parent_birth.is_some_and(|mkdir| !ordered_before(mkdir, birth))
                     || src.before != born.after
                     || present(src.before)?.1 != FileKindWire::Regular
                 {
@@ -898,10 +898,20 @@ impl LiveBirths {
                 ))
             })();
 
+            let paired_removal = removed_parent
+                .as_ref()
+                .is_some_and(|(_, removal)| removal.command != event.command);
+            if let Some((creates, removal)) = removed_parent
+                && (paired_removal || move_result.is_some())
+            {
+                out.removed_parents.insert(removal.id);
+                out.consumed.extend(creates);
+                out.consumed.insert(removal.id);
+            }
             if let Some((transfer, consumed)) = move_result {
                 out.transfers.push(transfer);
                 out.consumed.extend(consumed);
-            } else if proved_removed_parent
+            } else if paired_removal
                 || (probe.stat(from).is_none()
                     && probe.stat(to).is_some()
                     && !known_original_source(events, from, *object))
@@ -958,6 +968,7 @@ impl LiveBirths {
 }
 
 struct RemovedSourceParent<'a> {
+    birth: &'a Obs,
     path: &'a Path,
     parent: InodeRef,
     creates: Vec<EventId>,
@@ -1007,6 +1018,7 @@ fn removed_source_parent<'a>(
         return None;
     }
     Some(Some(RemovedSourceParent {
+        birth: mkdir,
         path: &directory.path.0,
         parent: inode(directory.parent?),
         creates: create,
