@@ -198,7 +198,7 @@ access removed by the command, and names that differ by case or normalization.
 Some run as several captured commands. Seeded labels end in `.3` for three
 commands; a named sequence has the same number of commands in every run. Labels
 end in `.last` when only the last command is undone. Part of them is
-in the CI set. Run all of them with `--suite sequences --repeat 10`. The name
+in the [CI set](#ci-set). Run all of them with `--suite sequences --repeat 10`. The name
 cases need a case-insensitive directory and count as unsupported without one;
 `tests/diff/casefold.sh WORK_DIR COMMAND...` provides it. Snapshots of the
 access cases use `shit-tree-dac`, which needs `cap_dac_read_search` and reads
@@ -244,6 +244,26 @@ not a pass; continue with `--run --first BASE_RESULTS HEAD_RESULTS`.
 that was restored and is now refused with the tree unchanged. `--gate` also
 requires two different builds of the commits given, complete results, and open
 issues. With fewer than ten runs in stage 1 the comparison prints a warning.
+
+#### CI set
+
+The CI set runs every case once per push, so it holds only cases whose result is
+stable. A case leaves it when its saved runs give more than a 2% chance per run
+of a result that `known-failures.json` does not list. `tests/diff/stability.py
+RESULTS...` computes the estimate: the runs whose result was seen in no other
+run, as a share of all runs of the case. The cases it moves are named in
+`UNSTABLE` in `scoreboard.py`. The full set (`--suite all`) and the comparison of
+two builds still run them.
+
+| Moved case, all eBPF | Runs | Results | Seen once | Estimate |
+| --- | ---: | ---: | ---: | ---: |
+| `pip-shape/hook/off/0` | 31 | 6 | 3 | 9.7% |
+| `dir-churn/hook/off/19` | 31 | 9 | 5 | 16.1% |
+| `repeat-path/hook/off/19` | 31 | 5 | 3 | 9.7% |
+| `uncaptured-step/hook/off/19` | 31 | 14 | 9 | 29.0% |
+| `uncaptured-step/preload/off/19` | 31 | 8 | 3 | 9.7% |
+| `uncaptured-step.3/preload/off/19` | 31 | 12 | 5 | 16.1% |
+| `uncaptured-step.3.last/preload/off/19` | 31 | 3 | 1 | 3.2% |
 
 <details>
 <summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
