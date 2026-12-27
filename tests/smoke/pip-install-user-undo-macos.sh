@@ -71,6 +71,13 @@ sha256_of() {
     shasum -a 256 "$1" | awk '{print $1}'
 }
 
+# pip runs `rustc --version` for its user agent. With HOME pinned below, a
+# rustup proxy would look for toolchains in the scratch home and can start
+# an install there; pip kills it after 0.5 s and the leftover files, written
+# by a process capture does not see, make undo refuse. Keep rustup on the
+# real home.
+export RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}"
+
 # Pin HOME inside the smoke tmpdir so ~/.local is per-run.
 SMOKE_HOME="${SHIT_SMOKE_TMP}/home"
 mkdir -p "${SMOKE_HOME}/.local/bin"
