@@ -180,6 +180,8 @@ pub struct PlanSummary {
     #[serde(with = "crate::path_bytes")]
     pub cwd: PathBuf,
     pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl PlanSummary {
@@ -189,6 +191,16 @@ impl PlanSummary {
             cmd_string: plan.command.cmd_string.clone(),
             cwd: plan.command.cwd.clone(),
             node_count: plan.nodes.len(),
+            notes: plan
+                .warnings
+                .iter()
+                .filter_map(|warning| match warning {
+                    crate::PlanWarning::AlreadyAbsent { path } => {
+                        Some(format!("{} was already absent", path.display()))
+                    }
+                    _ => None,
+                })
+                .collect(),
         }
     }
 }

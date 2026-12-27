@@ -752,6 +752,11 @@ pub enum PlanWarning {
     /// User-readable note about a tier that can't be fully undone (e.g.,
     /// process kills).
     Informational { tier: InverseTier, message: String },
+    /// The selected commands made this entry and its inverse is already satisfied.
+    AlreadyAbsent {
+        #[serde(with = "crate::path_bytes")]
+        path: PathBuf,
+    },
 }
 
 /// Binding an evidence-based inverse requires immediately before it runs.

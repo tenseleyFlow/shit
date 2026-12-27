@@ -583,7 +583,13 @@ impl LiveBirths {
                             inode, kind: FileKind::Regular, ..
                         }) if inode.inode == 0 || inode == original)
                 }));
-                if let Some(removal) = removal {
+                if let Some(removal) = removal
+                    && path.ancestors().skip(1).any(|dir| {
+                        rows.get(dir).into_iter().flatten().any(|row| {
+                            is_directory_removal(row) && (row.ts, row.id) > (removal.ts, removal.id)
+                        })
+                    })
+                {
                     out.unbound_alias_removals.insert(removal.id, format!(
                         "{} was removed while linked to another name. Capture did not establish where to restore its hard link.", path.display()
                     ));
@@ -785,6 +791,11 @@ impl LiveBirths {
                     return None;
                 }
                 let closed = removed_source_parents(src, obs, event, &births, &rows)?;
+                let missing_parent = if closed.is_empty() {
+                    crate::probe::missing_ancestor(probe, from.parent()?)
+                } else {
+                    None
+                };
                 let source_guard = if let Some(gone) = closed.last() {
                     let other_children = rows.keys().any(|&path| {
                         path != from
@@ -813,6 +824,14 @@ impl LiveBirths {
                             .extend(closed.iter().map(|dir| (dir.creates.clone(), dir.removal)));
                     }
                     guard
+                } else if let Some((path, parent)) = missing_parent {
+                    // The transfer's inverse leaves the source empty. If its
+                    // directory is gone, protect that empty slot instead.
+                    Some(EntryGuard {
+                        path: path.to_owned(),
+                        parent,
+                        expected: EntryBinding::Absent,
+                    })
                 } else {
                     Some(EntryGuard {
                         path: src.path.0.clone(),
@@ -831,8 +850,16 @@ impl LiveBirths {
                 }
                 let mut consumed =
                     creation_rows(&rows, &born.path.0, *object, Operation::Create, obs.tier)?;
-                let (aliases, alias_rows) =
-                    transfer_aliases(src, born, consumed[0], event, events, &rows, probe)?;
+                let (aliases, alias_rows) = transfer_aliases(
+                    src,
+                    born,
+                    consumed[0],
+                    event,
+                    events,
+                    &rows,
+                    probe,
+                    missing_parent.map(|(dir, _)| dir),
+                )?;
                 consumed.extend(alias_rows);
                 consumed.push(event.id);
                 let mut twin = None;
@@ -910,14 +937,37 @@ impl LiveBirths {
                     } else if earlier_victim {
                         return None;
                     } else {
-                        let image = unique(rows.get(to.as_path())?.iter().filter(|row| {
+                        let candidates: Vec<_> = rows.get(to.as_path())?.iter().copied().filter(|row| {
                             matches!(&row.kind, CaptureEventKind::FilePreImage { source, inode, blob, .. }
                                 if source.has_content() && *source != crate::FilePreImageSource::ShimRenameSubtree
                                     && *inode == old && (obs.tier != Tier::Lsm
                                         || start_hash.is_some_and(|hash| *blob == BlobHash::from_bytes(hash))))
-                        }))?;
+                        }).collect();
+                        let image = match candidates.as_slice() {
+                            [image] => *image,
+                            [_, _, ..] if obs.tier == Tier::Preload => {
+                                // A file can be edited before the replacing rename
+                                // takes its own image of the same displaced entry.
+                                // Preserve the earliest timed image in that lifetime.
+                                let mut timed: Vec<_> = candidates
+                                    .iter()
+                                    .copied()
+                                    .map(|row| {
+                                        let time = image_time(row, &images, obs)?;
+                                        (time.links == 1 && time.end_ns < obs.begin_ns?)
+                                            .then_some((time.begin_ns, row))
+                                    })
+                                    .collect::<Option<_>>()?;
+                                timed.sort_unstable_by_key(|(begin, _)| *begin);
+                                if timed[0].0 == timed[1].0 {
+                                    return None;
+                                }
+                                timed[0].1
+                            }
+                            _ => return None,
+                        };
                         restore = Some(image.id);
-                        consumed.push(image.id);
+                        consumed.extend(candidates.iter().map(|row| row.id));
                         // A raw Create of a directory carrying the owed entry
                         // supplies no authority to remove that directory.
                         consumed.extend(ancestor_diff_creates(to, &rows, probe, &out.creates));
@@ -1478,6 +1528,7 @@ fn dyld_replacements(
 // Fanotify reports link(2) as a Create at the new name. Pair it with
 // the source birth and the link-count change on the same inode, and
 // require each surviving name to still bind that entry.
+#[allow(clippy::too_many_arguments)]
 fn transfer_aliases(
     source: &Endpoint,
     born: &Endpoint,
@@ -1486,6 +1537,7 @@ fn transfer_aliases(
     events: &[&CaptureEvent],
     rows: &Rows<'_>,
     probe: &dyn crate::StateProbe,
+    missing_parent: Option<&Path>,
 ) -> Option<(Vec<EntryGuard>, Vec<EventId>)> {
     if source.before == born.after {
         return Some((Vec::new(), Vec::new()));
@@ -1519,22 +1571,24 @@ fn transfer_aliases(
             }
             _ => continue,
         };
-        if rows.get(alias.as_path())?.len() != 1
-            || probe.checked_captured_inode(alias).ok()? != Some(object)
-        {
+        if rows.get(alias.as_path())?.len() != 1 || alias == &source.path.0 {
             return None;
         }
-        guards.push(EntryGuard {
-            path: alias.clone(),
-            parent: probe.checked_parent_identity(alias).ok()??,
-            expected: EntryBinding::Present {
-                inode: object,
-                kind: FileKind::Regular,
-            },
-        });
+        match probe.checked_captured_inode(alias).ok()? {
+            Some(inode) if inode == object => guards.push(EntryGuard {
+                path: alias.clone(),
+                parent: probe.checked_parent_identity(alias).ok()??,
+                expected: EntryBinding::Present {
+                    inode: object,
+                    kind: FileKind::Regular,
+                },
+            }),
+            None if missing_parent.is_some_and(|dir| alias != dir && alias.starts_with(dir)) => {}
+            _ => return None,
+        }
         consumed.push(row.id);
     }
-    (guards.len() == expected).then_some((guards, consumed))
+    (consumed.len() == expected).then_some((guards, consumed))
 }
 
 fn birth_intermediate(

@@ -68,7 +68,7 @@ pub(crate) fn plan_for_paths(
         probe,
         failures: RefCell::default(),
     };
-    let mut plan = plan_inner(command, events, &probe, store);
+    let mut plan = plan_inner(command, events, &probe, store, paths);
     for (path, err) in probe.failures.into_inner() {
         // A selected inverse can depend on a path the glob excludes, such
         // as the source of a rename selected by its destination.
@@ -165,6 +165,7 @@ fn plan_inner(
     events: &[CaptureEvent],
     probe: &dyn StateProbe,
     store: &dyn PlannerStore,
+    paths: Option<&globset::GlobSet>,
 ) -> UndoPlan {
     // AR07.1: refuse-list short-circuit. If the original command
     // matches a refuse-list entry, the plan is a single Refuse node
@@ -317,6 +318,7 @@ fn plan_inner(
         }
     }
     live.retain(|event| !shim_births.consumed.contains(&event.id));
+    let absent_births = absent_births(&live, &shim_births.creates, probe);
     let transfer_nodes = nodes.len();
 
     // W01.B.fix-rename-coalescing — recognize atomic-rename / replace
@@ -384,7 +386,11 @@ fn plan_inner(
                 cohort: 0,
                 conflict: None,
             });
-        } else {
+        } else if !matches!(&ev.kind,
+            CaptureEventKind::TreeOp(TreeOp::Create { path, .. } | TreeOp::Symlink { path, .. }
+                | TreeOp::Link { target: path, .. })
+                if absent_births.iter().any(|dir| path.starts_with(dir)))
+        {
             emit_unless_skipped(ev, probe, store, &class, &mut nodes, &mut warnings);
         }
     }
@@ -440,6 +446,45 @@ fn plan_inner(
         );
     }
 
+    let mut missing_required = HashSet::new();
+    for path in absent_births {
+        let needed = nodes.iter().any(|node| {
+            let op = &node.op;
+            paths.is_none_or(|glob| op.primary_path().is_none_or(|p| glob.is_match(p)))
+                && inverse_paths(op).any(|operand| operand.starts_with(path))
+        });
+        if needed {
+            missing_required.insert(path);
+            nodes.push(PlanNode {
+                op: InverseOp::Refuse {
+                    class: "missing-born-entry".into(),
+                    reason: format!(
+                        "An inverse requires {}, which is already absent.",
+                        path.display()
+                    ),
+                    remediation: None,
+                },
+                cohort: 0,
+                conflict: None,
+            });
+        } else if paths.is_none_or(|glob| {
+            live.iter()
+                .filter_map(|event| event_path(event))
+                .any(|entry| entry.starts_with(path) && glob.is_match(entry))
+                || nodes.iter().enumerate().any(|(index, node)| {
+                    node.op
+                        .primary_path()
+                        .is_some_and(|entry| glob.is_match(entry))
+                        && entry_guards
+                            .get(&index)
+                            .is_some_and(|guards| guards.iter().any(|guard| guard.path == path))
+                })
+        }) {
+            warnings.push(PlanWarning::AlreadyAbsent {
+                path: path.to_owned(),
+            });
+        }
+    }
     // DR-14: partition nodes into cohorts so the orchestrator's
     // `run_parallel` only runs commuting ops concurrently. Without
     // this pass every node would land in cohort 0 and the parallel
@@ -454,9 +499,15 @@ fn plan_inner(
             &nodes,
             &entry_guards,
         ));
-        blocked_by_transfer.sort_unstable();
-        blocked_by_transfer.dedup();
     }
+    blocked_by_transfer.extend(dependent_inverses(
+        missing_required,
+        HashSet::new(),
+        &nodes,
+        &entry_guards,
+    ));
+    blocked_by_transfer.sort_unstable();
+    blocked_by_transfer.dedup();
 
     UndoPlan {
         command,
@@ -465,6 +516,45 @@ fn plan_inner(
         entry_guards,
         blocked_by_transfer,
     }
+}
+
+fn absent_births<'a>(
+    events: &[&'a CaptureEvent],
+    bindings: &std::collections::HashMap<crate::EventId, InodeRef>,
+    probe: &dyn StateProbe,
+) -> std::collections::BTreeSet<&'a Path> {
+    // Journaled departures have their own inverses. An omitted departure
+    // supplies no authority to recreate a missing entry or stage its children.
+    let departures: HashSet<_> = events
+        .iter()
+        .filter_map(|row| match &row.kind {
+            CaptureEventKind::TreeOp(TreeOp::Unlink { path, inode, .. }) => Some((path, *inode)),
+            CaptureEventKind::TreeOp(TreeOp::Rename { from, inode, .. }) => Some((from, *inode)),
+            _ => None,
+        })
+        .collect();
+    events
+        .iter()
+        .filter_map(|row| {
+            let CaptureEventKind::TreeOp(TreeOp::Create { path, inode, .. }) = &row.kind else {
+                return None;
+            };
+            let &parent = bindings.get(&row.id)?;
+            (!departures.contains(&(path, *inode))
+                && matches!(probe.checked_stat(path), Ok(None))
+                && probe.checked_parent_identity(path).ok().flatten() == Some(parent))
+            .then_some(path.as_path())
+        })
+        .collect()
+}
+
+fn inverse_paths(op: &InverseOp) -> impl Iterator<Item = &Path> {
+    let other = match op {
+        InverseOp::Rename { from, .. } => Some(from.as_path()),
+        InverseOp::CreateHardlink { source, .. } => Some(source.as_path()),
+        _ => None,
+    };
+    [op.primary_path(), other].into_iter().flatten()
 }
 
 fn blocked_transfer_inverses(
@@ -504,6 +594,15 @@ fn blocked_transfer_inverses(
             _ => {}
         }
     }
+    dependent_inverses(paths, inodes, nodes, guards)
+}
+
+fn dependent_inverses<'a>(
+    mut paths: HashSet<&'a Path>,
+    mut inodes: HashSet<InodeRef>,
+    nodes: &'a [PlanNode],
+    guards: &'a BTreeMap<usize, Vec<EntryGuard>>,
+) -> Vec<usize> {
     if paths.is_empty() {
         return Vec::new();
     }
@@ -513,18 +612,15 @@ fn blocked_transfer_inverses(
         let before = (paths.len(), inodes.len());
         for (index, node) in nodes.iter().enumerate() {
             let op = &node.op;
-            let other = match op {
-                InverseOp::Rename { from, .. } => Some(from.as_path()),
-                InverseOp::CreateHardlink { source, .. } => Some(source.as_path()),
-                _ => None,
-            };
-            let operands = [op.primary_path(), other].into_iter().flatten();
+            let has_second_path = matches!(
+                op,
+                InverseOp::Rename { .. } | InverseOp::CreateHardlink { .. }
+            );
             let by_inode = op
                 .primary_inode()
                 .is_some_and(|inode| inodes.contains(&inode));
             if by_inode
-                || operands
-                    .clone()
+                || inverse_paths(op)
                     .chain(
                         guards
                             .get(&index)
@@ -535,7 +631,7 @@ fn blocked_transfer_inverses(
                     .any(|path| paths.iter().any(|entry| paths_overlap(path, entry)))
             {
                 blocked.insert(index);
-                if other.is_some()
+                if has_second_path
                     || by_inode
                     || op
                         .primary_path()
@@ -547,7 +643,7 @@ fn blocked_transfer_inverses(
                 // dependency to both endpoints. A plain ancestor operation
                 // is skipped without blocking unrelated siblings.
                 if by_inode
-                    || other.is_some()
+                    || has_second_path
                     || matches!(
                         op,
                         InverseOp::RecreatePath {
@@ -556,7 +652,7 @@ fn blocked_transfer_inverses(
                         } | InverseOp::EnsureDir { .. }
                     )
                 {
-                    paths.extend(operands);
+                    paths.extend(inverse_paths(op));
                 }
             }
         }

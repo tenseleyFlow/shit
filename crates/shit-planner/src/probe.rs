@@ -13,6 +13,23 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Find the highest missing entry and the identity of its existing parent.
+/// An inspection error or a non-directory parent cannot establish absence.
+pub(crate) fn missing_ancestor<'a>(
+    probe: &dyn StateProbe,
+    path: &'a Path,
+) -> Option<(&'a Path, InodeRef)> {
+    for entry in path.ancestors() {
+        if probe.checked_stat(entry).ok()?.is_some() {
+            return None;
+        }
+        if let Some(parent) = probe.checked_parent_identity(entry).ok()? {
+            return Some((entry, parent));
+        }
+    }
+    None
+}
+
 pub trait StateProbe {
     /// Stat the path. Returns `None` when the path doesn't exist.
     fn stat(&self, path: &Path) -> Option<ProbeStat>;
