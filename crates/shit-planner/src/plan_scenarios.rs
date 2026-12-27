@@ -2865,3 +2865,55 @@ fn excluded_unreadable_path_does_not_block_the_selected_undo() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(std::fs::read(s.p("d/unrelated")).unwrap(), b"x");
 }
+
+fn replace_outside_journal(s: &mut Sim, bytes: &[u8]) {
+    s.seed_file("temp", bytes, 0o644);
+    std::fs::rename(s.p("temp"), s.p("f")).unwrap();
+}
+
+#[test]
+fn renamed_replacement_with_different_content_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"original", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"drift");
+    s.mv("f", "out");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "post-content-mismatch");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn unreadable_replacement_refuses_before_restoring_permissions() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"original", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"drift");
+    change_mode(&mut s, "f", 0);
+    let path = s.p("f");
+    let access = std::fs::read(&path);
+    if access.is_ok() {
+        return; // Requires an unprivileged filesystem probe.
+    }
+    assert_eq!(
+        access.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    for dry_run in [true, false] {
+        let reports = undo_two(&s, split, dry_run);
+        let mode = std::fs::metadata(&path).unwrap().mode() & 0o7777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_request_refused(&reports, "path-unverified");
+        assert_eq!(mode, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"drift");
+        if dry_run {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+    }
+}

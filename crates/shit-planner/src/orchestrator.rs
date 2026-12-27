@@ -404,6 +404,23 @@ impl<'a, E: InverseOpExecutor, P: StateProbe> Orchestrator<'a, E, P> {
                 }
             }
             let conflict = conflict_for(state, node);
+            // An outside replacement can be visible only after projecting a
+            // newer rename. Refuse before that rename changes the live tree.
+            if let (
+                ConflictPolicy::Abort,
+                Some(Conflict::Hard { detail }),
+                InverseOp::RestoreContent { path, inode, .. },
+            ) = (policy, &conflict, op)
+                && state.has_live_replacement(path, *inode)
+            {
+                preflight.records[op_index] = Some(refusal_record(
+                    op_index,
+                    "post-content-mismatch",
+                    detail.clone(),
+                    None,
+                ));
+                continue;
+            }
             let applies =
                 op_index < abort_at && (conflict.is_none() || policy == ConflictPolicy::Force);
             if policy == ConflictPolicy::Abort

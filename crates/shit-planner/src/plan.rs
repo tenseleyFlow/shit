@@ -28,6 +28,7 @@ use crate::inode::InodeRef;
 use crate::inverse::{
     Conflict, ContainerOp, InverseOp, NativeDelegation, PlanNode, PlanWarning, UndoPlan,
 };
+use crate::metadata::FileKind;
 use crate::probe::StateProbe;
 use crate::store::PlannerStore;
 use std::cell::RefCell;
@@ -107,13 +108,15 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 
 struct PlanningProbe<'a> {
     probe: &'a dyn StateProbe,
-    failures: RefCell<BTreeMap<PathBuf, io::Error>>,
+    failures: RefCell<BTreeMap<PathBuf, String>>,
 }
 
 impl StateProbe for PlanningProbe<'_> {
     fn stat(&self, path: &Path) -> Option<crate::ProbeStat> {
         self.probe.checked_stat(path).unwrap_or_else(|err| {
-            self.failures.borrow_mut().insert(path.to_path_buf(), err);
+            self.failures
+                .borrow_mut()
+                .insert(path.to_path_buf(), err.to_string());
             None
         })
     }
@@ -123,11 +126,24 @@ impl StateProbe for PlanningProbe<'_> {
     }
 
     fn checked_content_hash(&self, path: &Path) -> io::Result<Option<crate::BlobHash>> {
-        self.probe.checked_content_hash(path)
-    }
-
-    fn has_projected_content_change(&self, path: &Path) -> bool {
-        self.probe.has_projected_content_change(path)
+        self.probe
+            .checked_content_hash(path)
+            .and_then(|hash| {
+                if hash.is_none()
+                    && (self.probe.has_projected_content_change(path)
+                        || self.stat(path).is_some_and(|stat| {
+                            FileKind::from_mode(stat.meta.mode) == Some(FileKind::Regular)
+                        }))
+                {
+                    return Err(io::Error::other("cannot verify post-command content"));
+                }
+                Ok(hash)
+            })
+            .inspect_err(|err| {
+                self.failures
+                    .borrow_mut()
+                    .insert(path.to_path_buf(), err.to_string());
+            })
     }
 }
 
@@ -1825,19 +1841,8 @@ fn emit_for_event(
             // content hash and the current content doesn't match, the user has
             // edited the file since our command — applying the restore would
             // clobber those edits. Surface as Hard so the user must opt in.
-            let projected_content = probe.has_projected_content_change(path);
-            if (conflict.is_none() || projected_content)
-                && let Some(expected_post) = post_content_hash
-            {
-                let current = probe.checked_content_hash(path).and_then(|current| {
-                    if current.is_none() && projected_content {
-                        return Err(io::Error::other(
-                            "cannot verify projected post-command content",
-                        ));
-                    }
-                    Ok(current)
-                });
-                match current {
+            if let Some(expected_post) = post_content_hash {
+                match probe.checked_content_hash(path) {
                     Ok(Some(current)) if &current != expected_post => {
                         conflict = Some(Conflict::Hard {
                             detail: format!(
@@ -1847,18 +1852,8 @@ fn emit_for_event(
                             ),
                         });
                     }
-                    Err(err) => {
-                        nodes.push(PlanNode {
-                            op: InverseOp::Refuse {
-                                class: "path-unverified".into(),
-                                reason: format!("{}: {err}", path.display()),
-                                remediation: None,
-                            },
-                            cohort: 0,
-                            conflict: None,
-                        });
-                        return;
-                    }
+                    // The planning probe records the failure with its path.
+                    Err(_) => return,
                     _ => {}
                 }
             }

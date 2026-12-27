@@ -211,6 +211,12 @@ impl<'a> ProjectedState<'a> {
         self.followed_alias.get()
     }
 
+    pub(crate) fn has_live_replacement(&self, path: &Path, inode: InodeRef) -> bool {
+        self.entry(path).is_ok_and(|entry| {
+            entry.is_some_and(|entry| entry.backing.is_some() && entry.stat.inode != inode)
+        })
+    }
+
     fn entry(&self, path: &Path) -> io::Result<Option<Entry>> {
         self.entry_at_key(&self.key(path)?)
     }
