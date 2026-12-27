@@ -246,7 +246,7 @@ impl Checkpoints {
                 && self.refuse_interrupted(index, &record, marker)
             {
                 record.ended_at = Some(ts);
-                if let Err(err) = index.put_command(&record) {
+                if let Err(err) = index.put_command_with_checkpoint(&record, true) {
                     tracing::error!(%command, %err, "could not close interrupted command");
                 }
             }

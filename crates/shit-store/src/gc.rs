@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use crate::blob::BlobStore;
 use crate::index::{Index, IndexError};
-use crate::refcount::reap_commands;
+use crate::refcount::{checkpoint_reap_eligible, reap_commands};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GcError {
@@ -145,7 +145,7 @@ pub fn run_pass(
         report.commands_dropped += summary.commands_dropped;
         report.events_dropped += summary.events_dropped;
         if summary.commands_dropped == 0 {
-            // Every command in the batch was pinned (rare). Without
+            // Every command in the batch became protected. Without
             // this break we'd loop forever on the same batch.
             break;
         }
@@ -250,7 +250,7 @@ fn mark_expired_batch(
     limit: usize,
 ) -> Result<Vec<CommandId>, IndexError> {
     let conn = index.conn().lock().unwrap();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT c.session, c.seq
          FROM commands c
          LEFT JOIN pins  p ON c.session = p.session AND c.seq = p.seq
@@ -258,9 +258,11 @@ fn mark_expired_batch(
          WHERE p.session IS NULL
            AND h.session IS NULL
            AND c.started_logical < ?1
+           AND {}
          ORDER BY c.importance ASC, c.started_logical ASC
          LIMIT ?2",
-    )?;
+        checkpoint_reap_eligible()
+    ))?;
     // `u64::MAX as i64` wraps to -1; saturate so "aggressive mode"
     // (cutoff = u64::MAX) still passes SQL's signed comparison.
     let cutoff_signed: i64 = age_cutoff_logical.min(i64::MAX as u64) as i64;

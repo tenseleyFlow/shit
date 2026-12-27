@@ -36,6 +36,16 @@ pub struct Index {
     path: PathBuf,
 }
 
+// Both undo selection and the checkpoint GC guard use this ordering.
+// A session-close refusal has a close timestamp but no PostExec exit code.
+pub(crate) fn undo_order_time(table: &str) -> String {
+    format!(
+        "CASE WHEN {table}.folder_checkpoint_required = 1 AND {table}.exit_code IS NULL
+              THEN {table}.started_wall_nanos
+              ELSE COALESCE({table}.ended_wall_nanos, {table}.started_wall_nanos) END"
+    )
+}
+
 impl Index {
     /// Open (or create) the index at `path`. Runs migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
@@ -529,7 +539,8 @@ impl Index {
     /// was refused or has no durable evidence. They block older undo.
     pub fn list_recent_commands(&self, limit: u32) -> Result<Vec<CommandRecord>, IndexError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let order_time = undo_order_time("commands");
+        let mut stmt = conn.prepare(&format!(
             "SELECT session, seq, cmd_string, cwd, pid, shell_kind,
                     started_logical, started_wall_nanos,
                     ended_logical, ended_wall_nanos, exit_code
@@ -541,9 +552,9 @@ impl Index {
                      AND discriminant IN ('FolderCheckpointPending', 'FolderCheckpoint')
                  )
              )
-             ORDER BY COALESCE(ended_wall_nanos, started_wall_nanos) DESC, seq DESC
-             LIMIT ?1",
-        )?;
+             ORDER BY {order_time} DESC, seq DESC, session DESC
+             LIMIT ?1"
+        ))?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let session_blob: Vec<u8> = row.get(0)?;
             let seq: i64 = row.get(1)?;
