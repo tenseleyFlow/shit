@@ -217,22 +217,33 @@ tests/diff/compare.py --run --tier ebpf-lsm --output OUT \
 
 or pass two finished result directories without `--run`. The mutator and tree
 tools come from the base; when the base predates the sequences, take them from
-a newer build with `--tools DIR`. The comparison fails when
+a newer build with `--tools DIR`.
 
-- a case that was restored in every base run is not restored in every head run.
-  A case that the base restored only sometimes may be refused more often;
-- more runs exit 0 with a wrong tree, or do so further from the original. This
-  has no tolerance;
-- more runs leave a wrong tree at or past any distance from the original. In
-  cases that vary, `--tolerance` (20%) of the runs, rounded down, may do so if
-  they exit non-zero and the base had a wrong run as well. All cases together
-  may use the same share of the partly applied base runs;
-- more runs fail without having changed the tree.
+A new kind of result fails at once: a wrong result whose fingerprint no base run
+shows, or any other result of a case that was restored in every base run. A case
+that the base restored only sometimes may be refused more often.
+
+Some cases go wrong in a share of the runs of any build, so a higher count of a
+kind that the base also shows is decided by repeats. Counts are taken by
+fingerprint and over all fingerprints of a class.
+
+| Stage | Runs of each build | Cases | Goes on, or fails in the last stage, when the head's count is higher |
+| --- | ---: | --- | --- |
+| 1 | 10 | all | at all |
+| 2 | 30 | flagged in stage 1 | with p < 0.05 |
+| 3 | 100 | still higher in stage 2 | with p < 0.05 |
+
+p is that of Fisher's one-sided exact test on the runs of that stage alone. A
+fingerprint that the head first shows in stage 2 or 3 fails when no base run of
+that stage has it. The exit status is 0 for not worse, 1 for worse, 2 when
+`--gate` or `--first` refuses the input, and 3 when flagged cases still need
+repeats. Finished directories cannot be repeated, so they can end in 3, which is
+not a pass; continue with `--run --first BASE_RESULTS HEAD_RESULTS`.
 
 `accepted-changes.json` can accept one thing, by open issue number: a named case
 that was restored and is now refused with the tree unchanged. `--gate` also
 requires two different builds of the commits given, complete results, and open
-issues. Use ten repeats or more; below that the comparison prints a warning.
+issues. With fewer than ten runs in stage 1 the comparison prints a warning.
 
 <details>
 <summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
