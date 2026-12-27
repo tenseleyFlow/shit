@@ -22,7 +22,8 @@ case "$strict" in off|on) ;; *) usage ;; esac
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 export SHIT_REPO_ROOT="$(cd -- "$script_dir/../.." && pwd -P)"
-bin="${SHIT_DIFF_BIN_DIR:-$SHIT_REPO_ROOT/target/release}"
+target_dir="${CARGO_TARGET_DIR:-$SHIT_REPO_ROOT/target}"
+bin="${SHIT_DIFF_BIN_DIR:-$target_dir/release}"
 bin="$(cd -- "$bin" && pwd -P)"
 export SHIT_SMOKE_BIN_DIR="$bin"
 export SHIT_FORCE_TIER="$tier"
