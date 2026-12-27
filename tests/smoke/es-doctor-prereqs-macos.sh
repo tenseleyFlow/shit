@@ -77,18 +77,21 @@ def expect(cond, msg):
     if not cond:
         fails.append(msg)
 
+expect(m.get("es_configured") is True, f"macos.es_configured should be true; got {m.get('es_configured')!r}")
 expect(m.get("es_capable") is True, f"macos.es_capable should be true; got {m.get('es_capable')!r}")
 expect(m.get("es_blockers") == [], f"macos.es_blockers should be []; got {m.get('es_blockers')!r}")
 
 sip = m.get("sip") or {}
-expect(sip.get("state") in ("disabled", "custom"),
-       f"macos.sip.state should be disabled|custom; got {sip.get('state')!r}")
+expect(sip.get("state") == "disabled",
+       f"macos.sip.state should be disabled; got {sip.get('state')!r}")
 expect(sip.get("authenticated_root") in ("enabled", "disabled"),
        f"macos.sip.authenticated_root should be reported; got {sip.get('authenticated_root')!r}")
 expect(sip.get("amfi_bypass") is True,
        f"macos.sip.amfi_bypass should be true; got {sip.get('amfi_bypass')!r}")
 
 es = m.get("endpoint_security") or {}
+expect(es.get("client_can_subscribe") is True,
+       f"macos.endpoint_security.client_can_subscribe should be true; got {es.get('client_can_subscribe')!r}")
 expect(es.get("helper_has_es_entitlement") is True,
        f"macos.endpoint_security.helper_has_es_entitlement should be true; got {es.get('helper_has_es_entitlement')!r}")
 
@@ -106,11 +109,9 @@ smoke_log "doctor JSON: es_capable=true + all 3 prereq fields green ✓"
 # ─────────────────────────────────────────────────────────────────────
 
 SETUP_CHECK_OUT="${SHIT_SMOKE_TMP}/setup-check.out"
-"${SHIT_BIN}" setup-es-mode --check >"${SETUP_CHECK_OUT}" 2>&1
-SETUP_CHECK_RC=$?
-if [ "${SETUP_CHECK_RC}" -ne 0 ]; then
+if ! "${SHIT_BIN}" setup-es-mode --check >"${SETUP_CHECK_OUT}" 2>&1; then
     sed 's/^/    /' "${SETUP_CHECK_OUT}" >&2
-    smoke_fail "setup-es-mode --check exited ${SETUP_CHECK_RC} (expected 0)"
+    smoke_fail "setup-es-mode --check did not verify client creation"
 fi
 # All three prereq lines should show ✓ pass.
 PASS_COUNT="$(grep -cE '\[✓ pass\]' "${SETUP_CHECK_OUT}" || true)"

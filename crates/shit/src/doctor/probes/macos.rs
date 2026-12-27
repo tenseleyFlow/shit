@@ -133,6 +133,7 @@ fn find_helper_bin() -> Option<PathBuf> {
     }
     for abs in [
         "/usr/local/libexec/shit-helper",
+        "/usr/local/bin/shit-helper",
         "/opt/homebrew/bin/shit-helper",
     ] {
         let p = PathBuf::from(abs);
@@ -289,8 +290,7 @@ pub fn probe_sip_state() -> SipReport {
 }
 
 /// Parse `csrutil authenticated-root status`. Apple Silicon machines
-/// have a System volume seal that's independent of SIP itself. The
-/// AMFI-bypass install path needs BOTH disabled.
+/// have a System volume seal that's independent of SIP itself.
 ///
 /// Output forms (macOS 11+):
 /// - `Authenticated Root status: enabled`
@@ -326,14 +326,16 @@ fn probe_authenticated_root() -> String {
 
 /// Parse `nvram boot-args` output for the AMFI bypass flag. nvram
 /// emits `boot-args\t<value>` (tab-separated). The bypass flag is
-/// `amfi_get_out_of_my_way=0x1` (or `=1`); we match the key
-/// substring rather than the exact value so a future Apple change
-/// to "=0x3" or similar still surfaces as bypass-active.
-///
-/// Returns true iff the bypass flag is present in the boot-args.
+/// `amfi_get_out_of_my_way=0x1` (or `=1`).
 pub fn parse_nvram_amfi_bypass(out: &str) -> bool {
-    let lower = out.to_lowercase();
-    lower.contains("amfi_get_out_of_my_way")
+    out.strip_prefix("boot-args\t").is_some_and(|args| {
+        args.split_ascii_whitespace().any(|arg| {
+            matches!(
+                arg,
+                "amfi_get_out_of_my_way=0x1" | "amfi_get_out_of_my_way=1"
+            )
+        })
+    })
 }
 
 fn probe_amfi_bypass() -> bool {
@@ -358,47 +360,13 @@ pub fn parse_codesign_entitlements_has_es(out: &str) -> bool {
     out.contains("com.apple.developer.endpoint-security.client")
 }
 
-/// Read the installed helper's codesigned entitlements and report
-/// whether the ES key is present. The helper path is resolved the
-/// same way the daemon resolves it for spawning:
-/// `SHIT_HELPER_BIN` env override → `target/release/shit-helper` →
-/// `/usr/local/bin/shit-helper` → `/opt/homebrew/bin/shit-helper`.
-///
-/// Returns false on any failure (helper not found, codesign not
-/// installed, helper unsigned, etc.) — power-user mode requires the
-/// helper to be explicitly codesigned with the entitlement plist;
-/// missing = needs to run the codesign-on-install script.
-pub fn probe_helper_has_es_entitlement(helper_path: Option<&Path>) -> bool {
-    let helper = match helper_path {
-        Some(p) => p.to_path_buf(),
-        None => {
-            // Resolve like the daemon does. Cheap because we don't
-            // execute the helper — just check codesign metadata.
-            let env_override = std::env::var_os("SHIT_HELPER_BIN").map(PathBuf::from);
-            let candidates = [
-                env_override,
-                Some(PathBuf::from("target/release/shit-helper")),
-                Some(PathBuf::from("/usr/local/bin/shit-helper")),
-                Some(PathBuf::from("/opt/homebrew/bin/shit-helper")),
-            ];
-            let mut found = None;
-            for c in candidates.into_iter().flatten() {
-                if c.exists() {
-                    found = Some(c);
-                    break;
-                }
-            }
-            match found {
-                Some(p) => p,
-                None => return false,
-            }
-        }
-    };
+/// Read the selected helper's embedded entitlements.
+fn probe_helper_has_es_entitlement(helper: &Path) -> bool {
     let out = Command::new("codesign")
         .arg("-d")
         .arg("--entitlements")
         .arg("-")
-        .arg(&helper)
+        .arg(helper)
         .output();
     match out {
         Ok(o) => {
@@ -413,31 +381,12 @@ pub fn probe_helper_has_es_entitlement(helper_path: Option<&Path>) -> bool {
     }
 }
 
-/// Compose `(es_capable, es_blockers)` from the four prereq probes.
-/// Pure function for unit-test friendliness; the caller wires in the
-/// already-collected reports + the EndpointSecurityReport so this
-/// function does no I/O.
-///
-/// `es_capable = true` iff:
-/// - `sip.state` is `"disabled"` OR `"custom"` (custom may keep SIP
-///   off for the filesystem-protection bit even with kext-signing on,
-///   which is enough for our purposes; if it's still blocking we'd
-///   see the next probe report blockers anyway)
-/// - `sip.amfi_bypass == true`
-/// - `endpoint_security.helper_has_es_entitlement == true`
-///
-/// `sip.authenticated_root` is reported but is not a prereq. An
-/// ad-hoc signed helper got ES events with Authenticated Root still
-/// enabled (macOS 15.7.7 Tart guest, SIP disabled, AMFI boot-arg set;
-/// lane M2). The sealed system volume does not take part in AMFI's
-/// entitlement check.
-///
-/// When any prereq fails, the returned `Vec<EsBlocker>` enumerates
-/// each missing piece with a remediation command.
-pub fn compose_es_capable(sip: &SipReport, es: &EndpointSecurityReport) -> (bool, Vec<EsBlocker>) {
+/// Check the opt-in lab configuration. Client creation is verified separately.
+/// The macOS 15.7.7 Tart guest passed ES capture with Authenticated Root enabled.
+pub fn es_configuration_blockers(sip: &SipReport, es: &EndpointSecurityReport) -> Vec<EsBlocker> {
     let mut blockers: Vec<EsBlocker> = Vec::new();
 
-    if !matches!(sip.state.as_str(), "disabled" | "custom") {
+    if sip.state != "disabled" {
         blockers.push(EsBlocker {
             component: "sip".into(),
             reason: format!(
@@ -472,8 +421,7 @@ pub fn compose_es_capable(sip: &SipReport, es: &EndpointSecurityReport) -> (bool
         });
     }
 
-    let capable = blockers.is_empty();
-    (capable, blockers)
+    blockers
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -843,8 +791,12 @@ fn worker_main(
 /// - Signed + notarized binary with the entitlement (M04 +
 ///   Apple paperwork), OR
 /// - Running as root WITH one of the above.
-pub fn probe_endpoint_security() -> EndpointSecurityReport {
-    let Some(bin) = find_helper_bin() else {
+pub fn probe_endpoint_security(helper_path: Option<&Path>) -> EndpointSecurityReport {
+    let bin = helper_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("SHIT_HELPER_BIN").map(PathBuf::from))
+        .or_else(find_helper_bin);
+    let Some(bin) = bin else {
         return EndpointSecurityReport {
             entitlement_present: false,
             fda_granted: false,
@@ -859,11 +811,13 @@ pub fn probe_endpoint_security() -> EndpointSecurityReport {
         };
     };
 
+    let helper_has_es_entitlement = probe_helper_has_es_entitlement(&bin);
     let out = Command::new(&bin).arg("es-probe").output();
     let stdout = match &out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         Ok(o) => {
             return EndpointSecurityReport {
+                helper_has_es_entitlement,
                 notes: vec![format!(
                     "shit-helper es-probe exited {} (stderr: {})",
                     o.status,
@@ -874,6 +828,7 @@ pub fn probe_endpoint_security() -> EndpointSecurityReport {
         }
         Err(e) => {
             return EndpointSecurityReport {
+                helper_has_es_entitlement,
                 notes: vec![format!("spawn shit-helper es-probe failed: {e}")],
                 ..Default::default()
             };
@@ -881,15 +836,17 @@ pub fn probe_endpoint_security() -> EndpointSecurityReport {
     };
 
     let line = stdout.lines().next().unwrap_or("").trim();
-    parse_es_probe_line(line)
+    EndpointSecurityReport {
+        helper_has_es_entitlement,
+        ..parse_es_probe_line(line)
+    }
 }
 
-/// Parse the one-line JSON the helper's `es-probe` emits. Hand-rolled
-/// (no serde_json import needed for one field) and tolerant of the
-/// `UnknownResult,"raw":<u32>` two-field shape.
+/// Parse the one-line JSON the helper's `es-probe` emits.
 fn parse_es_probe_line(line: &str) -> EndpointSecurityReport {
-    let result = line.split('"').nth(3).unwrap_or("").to_string();
-    let (entitlement_present, client_can_subscribe, note) = match result.as_str() {
+    let value = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+    let result = value.get("result").and_then(|r| r.as_str()).unwrap_or("");
+    let (entitlement_present, client_can_subscribe, note) = match result {
         "Success" => (
             true,
             true,
@@ -912,9 +869,7 @@ fn parse_es_probe_line(line: &str) -> EndpointSecurityReport {
         "NotPrivileged" => (
             false,
             false,
-            "ES returned NOT_PRIVILEGED — helper not running as root. \
-             Production helpers run as root via shitd; the doctor's user-context \
-             probe correctly reports this gap"
+            "ES returned NOT_PRIVILEGED. Verifying client creation requires running the helper as root."
                 .to_string(),
         ),
         "InvalidArgument" => (
@@ -949,7 +904,7 @@ fn parse_es_probe_line(line: &str) -> EndpointSecurityReport {
         client_can_subscribe,
         subscribed_event_kinds: vec![],
         notes: vec![note],
-        // overwritten by the doctor's dispatch with `probe_helper_has_es_entitlement`
+        // Filled in by the probe from the same helper binary.
         helper_has_es_entitlement: false,
     }
 }
@@ -1246,6 +1201,13 @@ mod tests {
     }
 
     #[test]
+    fn es_probe_parser_requires_a_success_result() {
+        for line in [r#"{"other":"Success"}"#, r#"{"result":"Success""#] {
+            assert!(!parse_es_probe_line(line).client_can_subscribe);
+        }
+    }
+
+    #[test]
     fn sip_probe_returns_one_of_known_states() {
         // Running locally; csrutil should respond. On CI runners
         // it's also reachable. Tolerate "unknown" so the test
@@ -1306,6 +1268,19 @@ mod tests {
     }
 
     #[test]
+    fn amfi_parser_requires_a_whole_enabled_argument() {
+        for arg in [
+            "prefixed_amfi_get_out_of_my_way=1",
+            "other=amfi_get_out_of_my_way=1",
+            "amfi_get_out_of_my_way=1extra",
+            "amfi_get_out_of_my_way=0",
+            "amfi_get_out_of_my_way",
+        ] {
+            assert!(!parse_nvram_amfi_bypass(&format!("boot-args\t{arg}\n")));
+        }
+    }
+
+    #[test]
     fn codesign_entitlements_parser_detects_es_key() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC ...>
@@ -1326,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_es_capable_fully_green() {
+    fn es_configuration_fully_green() {
         let sip = SipReport {
             state: "disabled".into(),
             authenticated_root: "disabled".into(),
@@ -1336,13 +1311,12 @@ mod tests {
             helper_has_es_entitlement: true,
             ..Default::default()
         };
-        let (capable, blockers) = compose_es_capable(&sip, &es);
-        assert!(capable);
+        let blockers = es_configuration_blockers(&sip, &es);
         assert!(blockers.is_empty());
     }
 
     #[test]
-    fn compose_es_capable_stock_mac_lists_all_three_blockers() {
+    fn es_configuration_stock_mac_lists_all_three_blockers() {
         let sip = SipReport {
             state: "enabled".into(),
             authenticated_root: "enabled".into(),
@@ -1352,8 +1326,7 @@ mod tests {
             helper_has_es_entitlement: false,
             ..Default::default()
         };
-        let (capable, blockers) = compose_es_capable(&sip, &es);
-        assert!(!capable);
+        let blockers = es_configuration_blockers(&sip, &es);
         let names: Vec<&str> = blockers.iter().map(|b| b.component.as_str()).collect();
         assert!(names.contains(&"sip"));
         assert!(!names.contains(&"authenticated_root"));
@@ -1370,7 +1343,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_es_capable_ignores_authenticated_root() {
+    fn es_configuration_ignores_authenticated_root() {
         // Lane M2 evidence: ES delivered AUTH events to an ad-hoc
         // signed helper on a guest with SIP off, the AMFI boot-arg
         // set and Authenticated Root still enabled.
@@ -1383,16 +1356,12 @@ mod tests {
             helper_has_es_entitlement: true,
             ..Default::default()
         };
-        let (capable, blockers) = compose_es_capable(&sip, &es);
-        assert!(capable, "auth-root must not block: blockers={blockers:?}");
+        let blockers = es_configuration_blockers(&sip, &es);
         assert!(blockers.is_empty());
     }
 
     #[test]
-    fn compose_es_capable_accepts_custom_sip() {
-        // `csrutil enable --without fs` leaves SIP "custom" with FS
-        // protection off — that's the same effective posture as
-        // fully disabled for AMFI's purposes.
+    fn es_configuration_requires_sip_disabled() {
         let sip = SipReport {
             state: "custom".into(),
             authenticated_root: "disabled".into(),
@@ -1402,12 +1371,13 @@ mod tests {
             helper_has_es_entitlement: true,
             ..Default::default()
         };
-        let (capable, blockers) = compose_es_capable(&sip, &es);
-        assert!(capable, "custom SIP should pass: blockers={blockers:?}");
+        let blockers = es_configuration_blockers(&sip, &es);
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].component, "sip");
     }
 
     #[test]
-    fn compose_es_capable_partial_block_only_lists_failing_components() {
+    fn es_configuration_partial_block_only_lists_failing_components() {
         // SIP off + auth-root off + AMFI on, but helper unsigned.
         let sip = SipReport {
             state: "disabled".into(),
@@ -1418,8 +1388,7 @@ mod tests {
             helper_has_es_entitlement: false,
             ..Default::default()
         };
-        let (capable, blockers) = compose_es_capable(&sip, &es);
-        assert!(!capable);
+        let blockers = es_configuration_blockers(&sip, &es);
         assert_eq!(blockers.len(), 1);
         assert_eq!(blockers[0].component, "helper_entitlement");
     }
