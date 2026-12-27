@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! FreeBSD libc entry points that call internal syscalls instead of the public open wrappers.
+
+use crate::{entry_note, next, policy};
+use libc::{
+    FILE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, c_char, c_int,
+};
+use std::cell::Cell;
+use std::ffi::CStr;
+use std::sync::OnceLock;
+
+core::arch::global_asm!(".symver fopen, fopen@FBSD_1.0");
+
+/// Classify known characters for capture. Unknown modes go to libc untouched.
+fn observed_fopen_flags(mode: &[u8]) -> Option<c_int> {
+    let (&first, modifiers) = mode.split_first()?;
+    let (mut access, mut flags) = match first {
+        b'r' => (O_RDONLY, 0),
+        b'w' => (O_WRONLY, O_CREAT | O_TRUNC),
+        b'a' => (O_WRONLY, O_CREAT | O_APPEND),
+        _ => return None,
+    };
+    for &modifier in modifiers {
+        match modifier {
+            b'+' => access = O_RDWR,
+            b'x' => flags |= O_EXCL,
+            b'e' => flags |= O_CLOEXEC,
+            b'b' => {}
+            _ => return None,
+        }
+    }
+    Some(access | flags)
+}
+
+/// `fopen(3)` uses libc's internal `_open` on FreeBSD.
+///
+/// # Safety
+/// `path` and `mode` must satisfy the libc `fopen` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut FILE {
+    type Fopen = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut FILE;
+    static SYMBOL: OnceLock<usize> = OnceLock::new();
+    // SAFETY: __error returns the calling thread's errno slot.
+    let errno = unsafe { *libc::__error() };
+    let addr = next::lookup(&SYMBOL, b"fopen\0");
+    if addr == 0 {
+        unsafe { policy::set_errno(libc::ENOSYS) };
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the next fopen symbol has the C signature above.
+    let real: Fopen = unsafe { std::mem::transmute(addr) };
+    let Some(mode_text) = (!mode.is_null()).then(|| unsafe { CStr::from_ptr(mode).to_bytes() })
+    else {
+        unsafe { policy::set_errno(errno) };
+        return unsafe { real(path, mode) };
+    };
+    let Some(flags) = observed_fopen_flags(mode_text) else {
+        unsafe { policy::set_errno(errno) };
+        return unsafe { real(path, mode) };
+    };
+
+    let result = Cell::new(std::ptr::null_mut());
+    policy::write_open(
+        "open",
+        flags,
+        || policy::OpenTarget::Path(entry_note::wire_path(path)),
+        |attempt_flags| {
+            // The shared open policy only adds O_EXCL. Let libc interpret
+            // the original mode, with an extra x for that one attempt.
+            let mut exclusive = Vec::new();
+            let libc_mode = if attempt_flags != flags {
+                exclusive.extend_from_slice(mode_text);
+                exclusive.extend_from_slice(b"x\0");
+                exclusive.as_ptr().cast::<c_char>()
+            } else {
+                mode
+            };
+            unsafe { policy::set_errno(errno) };
+            // SAFETY: libc_mode is either the caller's mode or a live C string.
+            let stream = unsafe { real(path, libc_mode) };
+            result.set(stream);
+            if stream.is_null() {
+                -1
+            } else {
+                policy::with_saved_errno(|| unsafe { libc::fileno(stream) })
+            }
+        },
+    );
+    result.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::test_capture;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn fopen_reports_the_birth_and_captures_an_existing_files_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let create = test_capture::capture(|| unsafe {
+            let stream = fopen(name.as_ptr(), c"w+be".as_ptr());
+            assert!(!stream.is_null());
+            assert_ne!(
+                libc::fcntl(libc::fileno(stream), libc::F_GETFD) & libc::FD_CLOEXEC,
+                0
+            );
+            assert!(libc::fputs(c"original".as_ptr(), stream) >= 0);
+            assert_eq!(libc::fclose(stream), 0);
+        });
+        assert_eq!(create.len(), 1, "{create:#?}");
+        assert_eq!(create[0].syscall, "open_create");
+        assert!(create[0].obs.is_some());
+        let overwrite = test_capture::capture(|| unsafe {
+            let stream = fopen(name.as_ptr(), c"w".as_ptr());
+            assert!(!stream.is_null());
+            assert_eq!(libc::fclose(stream), 0);
+        });
+        assert_eq!(overwrite.len(), 1, "{overwrite:#?}");
+        assert_eq!(overwrite[0].pre_image.as_ref().unwrap().bytes, b"original");
+        assert!(std::fs::read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fopen_leaves_unrecognized_modes_to_libc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid");
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let notes = test_capture::capture(|| unsafe {
+            assert!(fopen(name.as_ptr(), c"q".as_ptr()).is_null());
+            assert_eq!(*libc::__error(), libc::EINVAL);
+        });
+        assert!(notes.is_empty());
+        assert!(!path.exists());
+    }
+}

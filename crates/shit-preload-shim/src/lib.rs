@@ -143,6 +143,8 @@ core::arch::global_asm!(
 pub mod dispatch;
 #[cfg(unix)]
 mod entry_note;
+#[cfg(target_os = "freebsd")]
+mod freebsd_creators;
 pub mod install_config;
 pub mod install_pattern;
 pub mod prefix_match;
@@ -475,7 +477,7 @@ mod next {
 
     /// L5 — cached `dlsym(RTLD_NEXT, name)` for interposers kept outside
     /// this module; 0 when absent.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn lookup(cache: &'static OnceLock<usize>, name: &'static [u8]) -> usize {
         *cache.get_or_init(|| unsafe { dlsym_next(name) })
     }
