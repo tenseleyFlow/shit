@@ -111,8 +111,24 @@ def sequence_cases(tier):
     return cases
 
 
-def in_ci(case):
-    """The part of the sequences that fits the self-hosted runner."""
+# Cases that would give a result known-failures.json does not list in more than
+# 2% of their runs, by the estimate of stability.py. The CI set leaves them out;
+# the full set and the comparison of two builds keep them.
+UNSTABLE = frozenset((
+    "ebpf-lsm/pip-shape/hook/off/0",
+    "ebpf-lsm/dir-churn/hook/off/19",
+    "ebpf-lsm/repeat-path/hook/off/19",
+    "ebpf-lsm/uncaptured-step/hook/off/19",
+    "ebpf-lsm/uncaptured-step/preload/off/19",
+    "ebpf-lsm/uncaptured-step.3/preload/off/19",
+    "ebpf-lsm/uncaptured-step.3.last/preload/off/19",
+))
+
+
+def in_ci_shape(case):
+    """The operations, and the sequences that fit the self-hosted runner."""
+    if case.profile in PROFILES:
+        return True
     if case.profile in REVIEW_SEQUENCES:
         return case.config == "hook"
     if case.seed != 19:
@@ -120,11 +136,15 @@ def in_ci(case):
     return case.config == "hook" or (case.config == "preload" and case.profile == "uncaptured-step")
 
 
+def in_ci(case):
+    return in_ci_shape(case) and case.id not in UNSTABLE
+
+
 SUITES = {
     "operations": operation_cases,
     "review": lambda tier: [c for c in sequence_cases(tier) if c.profile in REVIEW_SEQUENCES],
     "sequences": sequence_cases,
-    "ci": lambda tier: operation_cases(tier) + [c for c in sequence_cases(tier) if in_ci(c)],
+    "ci": lambda tier: [c for c in SUITES["all"](tier) if in_ci(c)],
     "all": lambda tier: operation_cases(tier) + sequence_cases(tier),
 }
 CASE_IDS = frozenset(case.id for tier in TIERS for case in SUITES["all"](tier))
