@@ -52,27 +52,48 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.runner-preflight.outputs.tiers) }}
     runs-on: ${{ fromJSON(matrix.runner) }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       SHIT_DIFF_BIN_DIR: ${{ github.workspace }}/target/diff-bin
 
     steps:
-      - name: Check for stale helper capabilities
+      - name: Check for stale capabilities
         run: |
-          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
-          if [[ -f "$helper" ]]; then
-            caps=$(getcap "$helper")
-            if [[ -n "$caps" ]]; then
-              sudo setcap -r "$helper"
-              caps=$(getcap "$helper")
-              test -z "$caps"
-              echo '::error::Cleared stale capabilities from the previous scoreboard run'
-              exit 1
-            fi
-          fi
+          # Runs before the checkout, so it cannot use clear-caps.sh. A file
+          # that cannot be read or cleared does not keep the next one from it.
+          stale=0
+          for file in "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"; do
+            [[ -f "$file" ]] || continue
+            if caps=$(getcap "$file") && [[ -z "$caps" ]]; then continue; fi
+            stale=1
+            echo "::error::Stale capabilities on $file: ${caps:-unknown}"
+            sudo setcap -r "$file" || echo "::error::Cannot clear $file"
+          done
+          exit "$stale"
       - uses: actions/checkout@v4
       - name: Test scoreboard gate
         run: python3 -m unittest discover -s tests/diff
+      - name: Report cases removed from the CI set
+        env:
+          TIER: ${{ matrix.tier }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # A pull request runs on its merge with the current base, the first
+          # parent. The checkout is shallow, but the commit still names it.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(git cat-file commit HEAD | awk '$1 == "parent" { print $2; exit }')
+          else
+            base=$BEFORE
+          fi
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            echo "CI set, $TIER: no base commit to compare with." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          checkout=$(mktemp -d "$RUNNER_TEMP/ci-base.XXXXXX")
+          git fetch --quiet --depth 1 origin "$base"
+          git archive "$base" tests/diff | tar -x -C "$checkout"
+          python3 tests/diff/ci_changes.py --tier "$TIER" "$checkout" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.88
       - name: Install Rust musl target
         run: rustup target add x86_64-unknown-linux-musl
@@ -81,7 +102,7 @@ jobs:
       - name: Install musl and runner tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools libcap2-bin jq binutils
+          sudo apt-get install -y --no-install-recommends musl-tools libcap2-bin jq binutils e2fsprogs
 
       - name: Check chown fixture prerequisite
         run: |
@@ -98,12 +119,13 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: tests/diff/build.sh
 
-      - name: Verify known failures reference open issues
+      - name: Verify known failures and accepted changes reference open issues
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          jq -e 'all(keys[]; test("^[1-9][0-9]*$"))' tests/diff/known-failures.json
-          for issue in $(jq -r 'keys[]' tests/diff/known-failures.json); do
+          files=(tests/diff/known-failures.json tests/diff/accepted-changes.json)
+          jq -es 'all(.[] | keys[]; test("^[1-9][0-9]*$"))' "${files[@]}"
+          for issue in $(jq -r 'keys[]' "${files[@]}" | sort -un); do
             state=$(gh api "repos/$GITHUB_REPOSITORY/issues/$issue" --jq 'select(.pull_request == null) | .state')
             test "$state" = open || { echo "Known failure issue #$issue is not open"; exit 1; }
           done
@@ -115,30 +137,22 @@ jobs:
         run: |
           set -euo pipefail
           helper="$SHIT_DIFF_BIN_DIR/shit-helper"
-          clear_caps() {
-            caps=$(getcap "$helper") || return 1
-            if [[ -n "$caps" ]]; then sudo setcap -r "$helper" || return 1; fi
-            caps=$(getcap "$helper") && [[ -z "$caps" ]]
-          }
-          trap 'status=$?; clear_caps || status=1; exit "$status"' EXIT
+          # Reads what a command left unreadable to its owner.
+          snapshot="$SHIT_DIFF_BIN_DIR/shit-tree-dac"
+          trap 'status=$?; tests/diff/clear-caps.sh "$helper" "$snapshot" || status=1; exit "$status"' EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
           mkdir -p diff-evidence
           uname -a | tee diff-evidence/kernel.txt
           sudo setcap "$HELPER_CAPS+ep" "$helper"
+          sudo setcap cap_dac_read_search+ep "$snapshot"
           SHIT_HELPER_BIN="$helper" "$SHIT_DIFF_BIN_DIR/shit" doctor --json | tee diff-evidence/doctor.json
-          tests/diff/scoreboard.sh --tier "$SHIT_FORCE_TIER" --output diff-evidence/scoreboard
+          tests/diff/casefold.sh "$RUNNER_TEMP" \
+            tests/diff/scoreboard.sh --tier "$SHIT_FORCE_TIER" --output diff-evidence/scoreboard
 
-      - name: Clear helper capabilities
+      - name: Clear capabilities
         if: always()
-        run: |
-          helper="$SHIT_DIFF_BIN_DIR/shit-helper"
-          if [[ -f "$helper" ]]; then
-            caps=$(getcap "$helper")
-            if [[ -n "$caps" ]]; then sudo setcap -r "$helper"; fi
-            caps=$(getcap "$helper")
-            test -z "$caps"
-          fi
+        run: tests/diff/clear-caps.sh "$SHIT_DIFF_BIN_DIR/shit-helper" "$SHIT_DIFF_BIN_DIR/shit-tree-dac"
 
       - name: Publish scoreboard
         if: always()

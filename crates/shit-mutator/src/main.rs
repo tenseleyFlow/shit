@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod mutation;
+mod sequence;
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -12,6 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
+use sequence::{Sequence, Shape};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
@@ -47,16 +49,39 @@ enum Profile {
     LargeTree,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Selection {
+    Independent(Profile),
+    Sequence(Sequence),
+}
+
+fn selection(name: &str) -> Result<Selection, String> {
+    Profile::from_str(name, false)
+        .map(Selection::Independent)
+        .or_else(|_| Sequence::from_str(name, false).map(Selection::Sequence))
+        .map_err(|_| "unknown profile".to_owned())
+}
+
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
     seed: u64,
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4096))]
     ops: u16,
-    #[arg(long)]
-    root: PathBuf,
-    #[arg(long, value_enum)]
-    profile: Profile,
+    #[arg(long, required_unless_present = "shape")]
+    root: Option<PathBuf>,
+    /// The review sequences are fixed and ignore the seed and operation count.
+    #[arg(long, value_parser = selection)]
+    profile: Selection,
+    /// Number of commands to split the plan into.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    commands: Option<u16>,
+    /// Run this command of the plan, counted from one.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    command: u16,
+    /// Print what the plan needs from the harness and exit.
+    #[arg(long, conflicts_with_all = ["prepare", "only"])]
+    shape: bool,
     /// Populate an empty root without executing the command.
     #[arg(long, conflicts_with = "only")]
     prepare: bool,
@@ -104,26 +129,37 @@ impl Action {
     }
 }
 
-fn plan(seed: u64, profile: Profile, ops: u16) -> Vec<Action> {
-    // SplitMix64 fixes the seed-to-plan mapping across libcs and platforms.
-    let mut state = seed;
-    let mut next = || {
-        state = state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = state;
+/// SplitMix64 fixes the seed-to-plan mapping across libcs and platforms.
+struct Random(u64);
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z ^ (z >> 31)
-    };
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+}
+
+fn plan(seed: u64, profile: Profile, ops: u16) -> Vec<Action> {
+    let mut random = Random::new(seed);
     let operations = &Profile::value_variants()[..Profile::value_variants().len() - 2];
     (0..ops)
         .map(|index| {
             let op = match profile {
-                Profile::Mixed | Profile::LargeTree => {
-                    operations[(next() % operations.len() as u64) as usize]
-                }
+                Profile::Mixed | Profile::LargeTree => operations[random.below(operations.len())],
                 op => op,
             };
-            Action::new(index, op, next())
+            Action::new(index, op, random.next())
         })
         .collect()
 }
@@ -201,13 +237,10 @@ impl Entry {
     }
 }
 
-fn run(plan: &[Action], only: Option<u16>) -> Vec<Entry> {
+fn run<'a>(plan: impl IntoIterator<Item = &'a Action>) -> Vec<Entry> {
     let mut log = Vec::<Entry>::new();
     let mut pending: Option<(usize, mutation::Child)> = None;
-    for action in plan
-        .iter()
-        .filter(|action| only.is_none_or(|i| i == action.index))
-    {
+    for action in plan {
         let previous_gate = pending.as_ref().map(|(_, child)| child.gate_fd());
         let (entry, child) = mutation::apply(action, previous_gate);
         if let Some((index, child)) = pending.take() {
@@ -226,22 +259,79 @@ fn run(plan: &[Action], only: Option<u16>) -> Vec<Entry> {
     log
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
-    if args.only.is_some_and(|i| i >= args.ops) {
-        bail!("--only must be less than --ops");
-    }
-    let plan = plan(args.seed, args.profile, args.ops);
-    if args.prepare {
-        return prepare(&plan, &args.root, args.profile).context("prepare fixture");
-    }
-    mutation::check_shim()?;
-    std::env::set_current_dir(&args.root).context("enter fixture")?;
+fn print_lines<T: Serialize>(entries: &[T]) -> Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
-    for entry in run(&plan, args.only) {
-        serde_json::to_writer(&mut out, &entry)?;
+    for entry in entries {
+        serde_json::to_writer(&mut out, entry)?;
         writeln!(out)?;
     }
     out.flush()?;
     Ok(())
+}
+
+fn main() -> Result<()> {
+    if let [flag, step] = std::env::args().skip(1).collect::<Vec<_>>().as_slice()
+        && flag == sequence::STEP_FLAG
+    {
+        return sequence::child(step);
+    }
+    let args = Args::parse();
+    let command = usize::from(args.command);
+    let root = args.root.unwrap_or_default();
+    let enter = || {
+        mutation::check_shim()?;
+        std::env::set_current_dir(&root).context("enter fixture")
+    };
+    match args.profile {
+        Selection::Independent(profile) => {
+            let commands = args.commands.map_or(1, usize::from);
+            let ops = usize::from(args.ops);
+            if commands > ops || command > commands {
+                bail!("--command must not exceed --commands, nor --commands exceed --ops");
+            }
+            if args.only.is_some_and(|i| i >= args.ops) {
+                bail!("--only must be less than --ops");
+            }
+            if args.only.is_some() && commands > 1 {
+                bail!("--only needs a single command");
+            }
+            let shape = Shape {
+                commands: (0..commands)
+                    .map(|k| (ops * k / commands, ops * (k + 1) / commands))
+                    .collect(),
+                casefold: false,
+                restricted: false,
+                dependent: false,
+            };
+            if args.shape {
+                return print_lines(&[shape]);
+            }
+            let plan = plan(args.seed, profile, args.ops);
+            if args.prepare {
+                return prepare(&plan, &root, profile).context("prepare fixture");
+            }
+            enter()?;
+            let (start, end) = shape.commands[command - 1];
+            print_lines(&run(plan[start..end]
+                .iter()
+                .filter(|action| args.only.is_none_or(|i| i == action.index))))
+        }
+        Selection::Sequence(sequence) => {
+            let script = sequence.script(args.seed, args.ops, args.commands)?;
+            if args.shape {
+                return print_lines(&[script.shape()]);
+            }
+            if args.prepare {
+                return script.prepare(&root).context("prepare fixture");
+            }
+            if args.only.is_some() {
+                bail!("the steps of a sequence depend on each other; --only does not apply");
+            }
+            if command > script.shape().commands.len() {
+                bail!("--command must not exceed the number of commands");
+            }
+            enter()?;
+            print_lines(&script.run(command)?)
+        }
+    }
 }

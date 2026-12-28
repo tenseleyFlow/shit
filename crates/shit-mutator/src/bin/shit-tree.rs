@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-#[path = "../tree_metadata.rs"]
-mod tree_metadata;
-
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use shit_mutator::tree::{Kind, Tree, print_json, snapshot};
 
 #[derive(Parser)]
 struct Args {
@@ -37,161 +33,10 @@ enum Command {
         status: u8,
         #[arg(long)]
         undo_log: PathBuf,
+        /// Number of commands the undo was asked to cover.
+        #[arg(long, default_value_t = 1)]
+        commands: u64,
     },
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Kind {
-    File,
-    Directory,
-    Symlink,
-    Fifo,
-    Socket,
-    BlockDevice,
-    CharDevice,
-}
-
-type Bytes = String;
-type Attrs = BTreeMap<Bytes, Bytes>;
-type Tree = BTreeMap<Bytes, Node>;
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Node {
-    kind: Kind,
-    content: Option<String>,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    xattrs: Attrs,
-    acl: Attrs,
-    target: Option<Bytes>,
-    links: Vec<Bytes>,
-    mtime: (i64, i64),
-    rdev: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unreadable: Vec<String>,
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> Bytes {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        result.push(HEX[(byte >> 4) as usize] as char);
-        result.push(HEX[(byte & 0xf) as usize] as char);
-    }
-    result
-}
-
-fn snapshot(root: &Path) -> Result<Tree> {
-    ensure!(
-        root.symlink_metadata()?.is_dir(),
-        "root must be a directory"
-    );
-    let mut tree = Tree::new();
-    let mut inodes = BTreeMap::<(u64, u64), Vec<Bytes>>::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(path) = pending.pop() {
-        let relative = path.strip_prefix(root)?;
-        let name = if relative.as_os_str().is_empty() {
-            hex(b".")
-        } else {
-            hex(relative.as_os_str().as_bytes())
-        };
-        let meta = path
-            .symlink_metadata()
-            .with_context(|| format!("stat {}", path.display()))?;
-        let kind = meta.file_type();
-        let mut unreadable = Vec::new();
-        let (kind, content, target, rdev) = if kind.is_file() {
-            let content = capture(hash_file(&path), &path, "content", &mut unreadable)?;
-            (Kind::File, content, None, None)
-        } else if kind.is_dir() {
-            if let Some(children) = capture(path.read_dir(), &path, "children", &mut unreadable)? {
-                for child in children {
-                    pending.push(child?.path());
-                }
-            }
-            (Kind::Directory, None, None, None)
-        } else if kind.is_symlink() {
-            let target = fs::read_link(&path)?;
-            (
-                Kind::Symlink,
-                None,
-                Some(hex(target.as_os_str().as_bytes())),
-                None,
-            )
-        } else if kind.is_fifo() {
-            (Kind::Fifo, None, None, None)
-        } else if kind.is_socket() {
-            (Kind::Socket, None, None, None)
-        } else if kind.is_block_device() {
-            (Kind::BlockDevice, None, None, Some(meta.rdev()))
-        } else if kind.is_char_device() {
-            (Kind::CharDevice, None, None, Some(meta.rdev()))
-        } else {
-            anyhow::bail!("unsupported file type at {}", path.display());
-        };
-        if kind != Kind::Directory && meta.nlink() > 1 {
-            inodes
-                .entry((meta.dev(), meta.ino()))
-                .or_default()
-                .push(name.clone());
-        }
-        let (xattrs, acl) = capture(
-            tree_metadata::read(&path, kind == Kind::Directory),
-            &path,
-            "attributes",
-            &mut unreadable,
-        )?
-        .unwrap_or_default();
-        tree.insert(
-            name,
-            Node {
-                kind,
-                content,
-                mode: meta.mode() & 0o7777,
-                uid: meta.uid(),
-                gid: meta.gid(),
-                xattrs,
-                acl,
-                target,
-                links: Vec::new(),
-                mtime: (meta.mtime(), meta.mtime_nsec()),
-                rdev,
-                unreadable,
-            },
-        );
-    }
-    for mut paths in inodes.into_values().filter(|paths| paths.len() > 1) {
-        paths.sort_unstable();
-        for name in &paths {
-            tree.get_mut(name).unwrap().links.clone_from(&paths);
-        }
-    }
-    Ok(tree)
-}
-
-fn hash_file(path: &Path) -> io::Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    io::copy(&mut File::open(path)?, &mut hasher)?;
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-fn capture<T>(
-    result: io::Result<T>,
-    path: &Path,
-    field: &str,
-    unreadable: &mut Vec<String>,
-) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            unreadable.push(field.to_owned());
-            Ok(None)
-        }
-        Err(error) => Err(error).with_context(|| format!("read {field} of {}", path.display())),
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -285,7 +130,7 @@ fn classify<'a>(
     }
 }
 
-fn undo_refused(status: u8, log: &str) -> Result<bool> {
+fn undo_refused(status: u8, log: &str, commands: u64) -> Result<bool> {
     let summary = log
         .lines()
         .find_map(|line| line.strip_prefix("undo report: "))
@@ -301,7 +146,11 @@ fn undo_refused(status: u8, log: &str) -> Result<bool> {
             .parse()
             .context("invalid undo report count value")
     };
-    ensure!(count("commands")? == 1, "expected one undo command");
+    let reported = count("commands")?;
+    ensure!(
+        reported == commands,
+        "expected {commands} undo command(s), not {reported}"
+    );
     let applied = count("applied")?;
     count("skipped")?;
     let refused = count("refused")?;
@@ -312,8 +161,10 @@ fn undo_refused(status: u8, log: &str) -> Result<bool> {
         "invalid undo report suffix"
     );
     let unsuccessful = failed > 0 || conflicts > 0 || (refused > 0 && applied == 0);
+    // Some commands undone and others refused: builds differ on the status.
+    let mixed = !unsuccessful && refused > 0;
     ensure!(
-        status == u8::from(unsuccessful),
+        status == u8::from(unsuccessful) || (mixed && status == 1),
         "undo exit status does not match the command report"
     );
     let has_conflict = log.lines().any(|line| {
@@ -332,18 +183,12 @@ fn undo_refused(status: u8, log: &str) -> Result<bool> {
         "undo conflict lacks a reason"
     );
     ensure!(refused == 0 || has_refusal, "undo refusal lacks a reason");
-    Ok(failed == 0 && (conflicts > 0 || refused > 0))
+    Ok(failed == 0 && (conflicts > 0 || (refused > 0 && !mixed)))
 }
 
 fn read_tree(path: &Path) -> Result<Tree> {
     serde_json::from_reader(BufReader::new(File::open(path)?))
         .with_context(|| format!("read snapshot {}", path.display()))
-}
-
-fn print_json(value: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(io::stdout().lock(), value)?;
-    println!();
-    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -358,12 +203,13 @@ fn main() -> Result<()> {
             after,
             status,
             undo_log,
+            commands,
         } => print_json(&classify(
             &read_tree(&before)?,
             &read_tree(&post)?,
             &read_tree(&after)?,
             status,
-            undo_refused(status, &fs::read_to_string(undo_log)?)?,
+            undo_refused(status, &fs::read_to_string(undo_log)?, commands)?,
         )),
     }
 }
@@ -371,6 +217,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use shit_mutator::tree::{Node, hex};
 
     use super::*;
 
@@ -482,12 +331,42 @@ mod tests {
     #[test]
     fn requires_a_valid_undo_report_and_a_reason() -> Result<()> {
         let header = "undo report: commands=1 applied=0 skipped=0 refused=0 failed=0 conflicts=1 dry_run=false";
-        assert!(undo_refused(2, "error: unrecognized option --yes").is_err());
-        assert!(undo_refused(1, header).is_err());
+        assert!(undo_refused(2, "error: unrecognized option --yes", 1).is_err());
+        assert!(undo_refused(1, header, 1).is_err());
         assert!(undo_refused(
             1,
-            &format!("{header}\n  conflict (ConflictMissing): path is missing\n")
+            &format!("{header}\n  conflict (ConflictMissing): path is missing\n"),
+            1,
         )?);
+        let applied = header
+            .replace("commands=1", "commands=3")
+            .replace("conflicts=1", "conflicts=0");
+        assert!(!undo_refused(0, &applied, 3)?);
+        assert!(undo_refused(0, &applied, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grades_a_partly_refused_undo_against_the_tree() -> Result<()> {
+        let log = "undo report: commands=2 applied=1 skipped=0 refused=1 failed=0 conflicts=0 dry_run=false\n\n\
+            Refused (out of scope for shit undo):\n  older command refused for missing evidence\n";
+        for status in [0, 1] {
+            assert!(!undo_refused(status, log, 2)?);
+        }
+        assert!(undo_refused(2, log, 2).is_err());
+        assert!(undo_refused(0, &log.replace("applied=1", "applied=0"), 2).is_err());
+        assert!(undo_refused(1, &log.replace("applied=1", "applied=0"), 2)?);
+        assert!(undo_refused(1, &log.replace("refused=1", "refused=0"), 2).is_err());
+
+        let temp = tempfile::tempdir()?;
+        let before = snapshot(temp.path())?;
+        fs::write(temp.path().join("older"), b"kept")?;
+        let after = snapshot(temp.path())?;
+        fs::write(temp.path().join("newer"), b"undone")?;
+        let post = snapshot(temp.path())?;
+        let report = classify(&before, &post, &after, 1, undo_refused(1, log, 2)?);
+        assert_eq!(report.outcome, Outcome::Wrong);
+        assert!(!report.post_to_after.is_empty());
         Ok(())
     }
 

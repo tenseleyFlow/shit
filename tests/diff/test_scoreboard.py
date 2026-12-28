@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 from scoreboard import (
-    FixtureIdentities, OutcomeResult, digest, gate_result, load_known, observation, observed_values,
+    GATED_TIERS, HERE, REVIEW_SEQUENCES, SUITES, UNSTABLE, FixtureIdentities, OutcomeResult, VaryingResult,
+    damage, digest, gate_result, load_known, observation, observed_values, table, wrong_kind,
 )
 
 
@@ -14,6 +15,7 @@ FIXTURE = FixtureIdentities(1000, 100, 1, frozenset({2049}))
 HOSTED = FixtureIdentities(1001, 1001, 4, frozenset({4097}))
 VARIABLE_CASE = "ebpf-lsm/mixed/preload/off/19"
 NOTE = "Two hasu runs recorded different partial restores."
+SHIPPED = load_known(HERE / "known-failures.json")
 OUTCOME_RULE = {"outcome": "wrong", "note": NOTE}
 WRONG = {
     "outcome": "wrong",
@@ -166,6 +168,133 @@ class KnownFailuresTest(unittest.TestCase):
         original = fingerprint("#12 (deleted)", [11, 12], 0o640)
         self.assertEqual(original, fingerprint("#99 (deleted)", [21, 22], 0o640))
         self.assertNotEqual(original, fingerprint("#99 (deleted)", [21, 22], 0o600))
+
+
+class VaryingOutcomesTest(unittest.TestCase):
+    CASE = "ebpf-lsm/nested-newer/hook/off/0"
+    AFTER = {"66696c65": {"content": "x"}}
+    SEEN = digest(observation(WRONG, AFTER, FIXTURE))
+    RULE = {"outcomes": ["refused", "silent"], "fingerprints": [SEEN], "note": NOTE}
+
+    def load(self, issues):
+        return KnownFailuresTest.load(self, issues)
+
+    def test_accepts_only_what_was_observed(self):
+        known = self.load({"318": {self.CASE: self.RULE}})
+        self.assertEqual(
+            known[self.CASE], VaryingResult(318, frozenset({"refused", "silent"}), frozenset({self.SEEN}), NOTE),
+        )
+        entry, problem = gate_result(self.CASE, WRONG, self.AFTER, known, FIXTURE)
+        self.assertIsNone(problem)
+        self.assertEqual((entry["issue"], entry["signature"]), (318, self.SEEN))
+        self.assertIsNone(gate_result(self.CASE, {"outcome": "refused"}, {}, known, None)[1])
+        for outcome in ("exact", "dir-mtime"):
+            problem = gate_result(self.CASE, {"outcome": outcome}, {}, known, None)[1]
+            self.assertIn("expected refused or silent", problem)
+        partial = {**WRONG, "undo_status": 1, "post_to_after": WRONG["before_to_after"]}
+        self.assertIn("observed partial", gate_result(self.CASE, partial, self.AFTER, known, FIXTURE)[1])
+
+    def test_an_unrelated_missing_file_is_not_a_known_result(self):
+        for case, change in (
+            ("ebpf-lsm/repeat-path.3/hook/off/19", {"undo_status": 0}),
+            ("ebpf-lsm/implicit/hook/off/0", {"undo_status": 0}),
+            ("ebpf-lsm/implicit/hook/off/0", {"undo_status": 1, "post_to_after": WRONG["before_to_after"]}),
+        ):
+            report = {**WRONG, "before_to_after": [{"path": "666f6f", "fields": ["missing"]}], **change}
+            with self.subTest(case=case, status=report["undo_status"]):
+                self.assertIsNotNone(gate_result(case, report, {}, SHIPPED, FIXTURE)[1])
+
+    def test_shipped_rules_name_what_each_configuration_did(self):
+        hook, static = (SHIPPED[f"ebpf-lsm/nested/{config}/off/0"] for config in ("hook", "static"))
+        self.assertEqual(hook.outcomes - static.outcomes, {"partial"})
+        self.assertLess(static.fingerprints, hook.fingerprints)
+        # With the preload library every run was restored, so any wrong one fails.
+        self.assertNotIn("ebpf-lsm/nested/preload/off/0", SHIPPED)
+
+    def test_rejects_rules_that_name_no_variation_or_no_evidence(self):
+        for rule in (
+            {**self.RULE, "outcomes": ["silent"]},
+            {**self.RULE, "outcomes": ["silent", "partial"]},
+            {**self.RULE, "outcomes": ["exact", "refused"]},
+            {**self.RULE, "outcomes": ["silent", "silent"]},
+            {**self.RULE, "outcomes": ["refused", "wrong"]},
+            {**self.RULE, "outcomes": ["refused", "silent", "error"]},
+            {**self.RULE, "outcomes": "silent"},
+            {**self.RULE, "fingerprints": []},
+            {**self.RULE, "fingerprints": ["*"]},
+            {**self.RULE, "fingerprints": [self.SEEN, self.SEEN]},
+            {**self.RULE, "note": ""},
+            {**self.RULE, "extra": 1},
+            {"outcomes": ["refused", "silent"], "note": NOTE},
+            {"outcomes": ["refused", "silent"], "fingerprints": [self.SEEN]},
+        ):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                self.load({"318": {self.CASE: rule}})
+        with self.assertRaises(ValueError):
+            self.load({"318": {"ebpf-lsm/nested-newer/hook/off/1": self.RULE}})
+        with self.assertRaises(ValueError):
+            self.load({"318": {self.CASE: self.RULE}, "319": {self.CASE: ["a" * 64]}})
+
+
+class SuiteTest(unittest.TestCase):
+    def test_ci_adds_a_bounded_number_of_sequences(self):
+        for tier in GATED_TIERS:
+            old, ci, full = (SUITES[name](tier) for name in ("operations", "ci", "all"))
+            self.assertEqual(len(old), 330)
+            kept = [case for case in old if case.id not in UNSTABLE]
+            self.assertGreaterEqual(len(kept), 328)
+            self.assertEqual(ci[:len(kept)], kept)
+            self.assertLessEqual(len(ci) - len(old), 60)
+            self.assertLessEqual({case.id for case in ci}, {case.id for case in full})
+            self.assertEqual(len({case.id for case in full}), len(full))
+
+    def test_every_review_sequence_runs_in_every_configuration(self):
+        cases = SUITES["review"]("ebpf-lsm")
+        self.assertEqual(len(REVIEW_SEQUENCES), 22)
+        for config in ("hook", "preload", "static"):
+            chosen = [case for case in cases if case.config == config]
+            self.assertEqual({c.profile for c in chosen if not c.undo_last}, set(REVIEW_SEQUENCES))
+            self.assertEqual(
+                {c.profile for c in chosen if c.undo_last},
+                {name for name, commands in REVIEW_SEQUENCES.items() if commands > 1},
+            )
+
+    def test_arguments_name_the_commands_and_the_undo_form(self):
+        case = next(c for c in SUITES["sequences"]("ebpf-lsm") if c.id == "ebpf-lsm/dir-churn.3.last/hook/off/19")
+        self.assertEqual(case.argv("out")[1:], [
+            "--commands", "3", "--undo-last", "ebpf-lsm", "hook", "off", "19", "dir-churn", "6", "out",
+        ])
+
+
+class WrongKindTest(unittest.TestCase):
+    def test_separates_silent_from_partly_applied(self):
+        change = [{"path": "66", "fields": ["content"]}]
+        for status, post, kind in ((0, change, "silent"), (0, [], "silent"), (1, change, "partial"), (1, [], "unchanged")):
+            with self.subTest(kind=kind, post=post):
+                self.assertEqual(wrong_kind({"undo_status": status, "post_to_after": post}), kind)
+
+    def test_damage_leaves_out_directory_mtimes_only(self):
+        tree = {"64": {"kind": "directory"}, "66": {"kind": "file"}}
+        report = {"before_to_after": [
+            {"path": "66", "fields": ["mtime"]},
+            {"path": "64", "fields": ["mtime"]},
+            {"path": "67", "fields": ["missing"]},
+        ]}
+        self.assertEqual(damage(report, {**tree, "67": {"kind": "file"}}, tree), [
+            {"path": "66", "fields": ["mtime"]}, {"path": "67", "fields": ["missing"]},
+        ])
+
+    def test_table_counts_runs_and_leaves_unsupported_out(self):
+        case = "ebpf-lsm/r3-case/hook/off/0"
+        lines = table([
+            {"case": case, "outcome": "exact"},
+            {"case": case, "outcome": "wrong", "kind": "partial"},
+            {"case": case, "outcome": "wrong", "kind": "silent"},
+            {"case": "ebpf-lsm/names/hook/off/19", "outcome": "unsupported"},
+        ])
+        self.assertIn("| r3-case | hook | off | 1 | 0 | 0 | 2 | 1 | 1 |", lines)
+        self.assertFalse(any(line.startswith("| names") for line in lines))
+        self.assertIn("Not counted: 1 run(s) unsupported.", lines)
 
 
 if __name__ == "__main__":

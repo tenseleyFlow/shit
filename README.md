@@ -191,6 +191,136 @@ then give the test copy of `shit-helper` the capabilities in
 each operation of a wrong mixed run in isolation. A replay retains the
 original fixture and seed.
 
+The set also has sequences whose steps depend on each other: 22 named ones from
+reviews of the planner, and seeded variations on moved and recreated
+directories, steps that capture does not see, repeated changes to one path,
+access removed by the command, and names that differ by case or normalization.
+Some run as several captured commands. Seeded labels end in `.3` for three
+commands; a named sequence has the same number of commands in every run. Labels
+end in `.last` when only the last command is undone. Part of them is
+in the [CI set](#ci-set). Run all of them with `--suite sequences --repeat 10`. The name
+cases need a case-insensitive directory and count as unsupported without one;
+`tests/diff/casefold.sh WORK_DIR COMMAND...` provides it. Snapshots of the
+access cases use `shit-tree-dac`, which needs `cap_dac_read_search` and reads
+only a directory that `run.sh` made and marked. `tests/diff/clear-caps.sh`
+removes the capabilities after a run.
+
+A case whose outcome varies on one build lists in `known-failures.json` the
+outcomes that were observed and the fingerprint of each wrong result. Anything
+else fails the gate. To decide on a change, compare its build with that of the
+base commit:
+
+```sh
+git show BASE_SHA:tests/diff/known-failures.json > base-catalog.json
+git show BASE_SHA:tests/diff/trunk-runs.json > base-runs.json
+tests/diff/compare.py --run --tier ebpf-lsm --suite review --config hook --output OUT \
+  --gate --base-commit BASE_SHA --head-commit HEAD_SHA \
+  --base-catalog base-catalog.json --base-runs base-runs.json \
+  --allow tests/diff/accepted-changes.json BASE_BIN_DIR HEAD_BIN_DIR
+```
+
+or pass two finished result directories without `--run`. The mutator and tree
+tools come from the base; when the base predates the sequences, take them from
+a newer build with `--tools DIR`.
+
+Without `--suite` and `--config`, all sequences run in all configurations. Use
+that as a report, not as a gate: most of its cases have about ten saved runs of
+trunk, too few to know what trunk does, and trunk compared with itself often
+fails there. In a simulation from saved runs, trunk against itself failed in
+about 2% of comparisons with the 29 cases of the command above, and in at least
+42% with all 179 eBPF cases.
+
+What the base does is known from its runs in the comparison, of any stage, and
+from its catalog and the counts of its saved runs. Both files have to come from
+the base commit, so that a change cannot list its own results. `--gate` does not
+run without them, checks them against the base commit on GitHub, and prints their
+git blob ids. The base has to be a commit that has both files. The counts also
+decide which cases `--suite ci` and `--suite compare` have, so that a change
+cannot take a case out of a gated suite.
+
+The head fails at once with
+
+- a class of wrong result (exit 0, partly applied, or failed without a change)
+  that is not known for the case;
+- a wrong result with an unknown fingerprint in a closed case;
+- a refusal, in any stage, of a case that every base run so far restored. A case
+  that the base restored only sometimes may be refused more often.
+
+A case is closed when the saved runs of trunk are enough to say that they show
+every result it has: 100 runs or more, and an estimate of 0.2% or less per run,
+2% over the ten head runs of stage 1, for a result not seen in them. The
+[CI set](#ci-set) uses the same estimate. Every other case is open. That includes
+a case with few runs that all ended the same way, as they do not show that
+nothing else happens. `trunk-runs.json` has the counts.
+
+Some cases go wrong in a share of the runs of any build, so a higher count of a
+known result is decided by repeats. Counts are taken by fingerprint and over all
+fingerprints of a class.
+
+| Stage | Runs of each build | Cases | Goes on, or fails in the last stage, when the head's count is higher |
+| --- | ---: | --- | --- |
+| 1 | 10 | all | at all |
+| 2 | 30 | flagged in stage 1 | with p < 0.05 |
+| 3 | 100 | still higher in stage 2 | with p < 0.05 |
+
+p is that of Fisher's one-sided exact test on the runs of that stage alone. Runs
+that were unsupported decide nothing: a flagged case stays undecided unless all
+its repeats were supported.
+
+An unknown fingerprint in an open case also goes to repeats, where the count of
+its class decides. The report lists it under "Unlisted results in open cases"
+with the trunk runs of the case and its difference from the nearest known
+result. Someone has to read it; until then the comparison is not a pass.
+`--read FILE` names the ones that were read, by issue or decision:
+
+```json
+{"331": {"note": "Known reordering.", "fingerprints": {"CASE": ["FINGERPRINT"]}}}
+```
+
+The exit status is 0 for not worse, 1 for worse, 2 when the input is refused, and
+3 when flagged cases still need repeats or results still have to be read. With
+`--gate` it is also 3 when a selected case was unsupported on both sides in the
+first stage. The report lists such a case as not compared, so gate on a host that
+supports the whole suite; the name cases need `tests/diff/casefold.sh`. Finished
+directories cannot be repeated, so they can end in 3, which is not a pass;
+continue with `--run --first BASE_RESULTS HEAD_RESULTS`. The directories have to
+hold exactly the cases that `--suite`, `--config` and `--profile` select, or the
+input is refused. Without `--run` that is checked only if one of these options is
+given; `--gate` then requires `--suite` and `--config`.
+
+`accepted-changes.json` can accept one thing, by open issue number: a named case
+that was restored and is now refused with the tree unchanged. `--gate` also
+requires two different builds of the commits given, complete results, and open
+issues. With fewer than ten runs in stage 1 the comparison prints a warning.
+
+#### CI set
+
+The CI set runs every case once per push, so it holds only cases whose result is
+stable. A case is unstable when its saved runs give more than a 2% chance per run
+of a result that `known-failures.json` does not list. `tests/diff/stability.py
+RESULTS...` computes the estimate: the runs whose result was seen in no other
+run, as a share of all runs of the case. It holds for the kernel the runs were
+made on: a case near the limit can fail the job on another kernel until its
+counts say so. `--write trunk-runs.json` saves the counts of every gated case,
+given all saved results of one trunk build. The full
+set (`--suite all`) and the comparison of two builds (`--suite compare`, the
+sequences and all unstable cases) still run the unstable ones.
+
+New counts can move a case out of the CI set. The job summary of each tier lists
+every case that the base commit's set has and the new one has not
+(`tests/diff/ci_changes.py`). A removal does not fail the job.
+
+| Case left out of the CI set, all eBPF | Runs | Results | Seen once | Estimate |
+| --- | ---: | ---: | ---: | ---: |
+| `mixed/hook/off/19` | 10 | 2 | 1 | 10.0% |
+| `mixed/static/off/19` | 10 | 4 | 3 | 30.0% |
+| `dir-churn/hook/off/19` | 31 | 9 | 5 | 16.1% |
+| `repeat-path/hook/off/19` | 31 | 5 | 3 | 9.7% |
+| `uncaptured-step/hook/off/19` | 31 | 14 | 9 | 29.0% |
+| `uncaptured-step/preload/off/19` | 31 | 8 | 3 | 9.7% |
+| `uncaptured-step.3/preload/off/19` | 31 | 12 | 5 | 16.1% |
+| `uncaptured-step.3.last/preload/off/19` | 31 | 3 | 1 | 3.2% |
+
 <details>
 <summary>ebpf-lsm fixed-seed results on Linux 7.2.4</summary>
 
