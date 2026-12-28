@@ -37,7 +37,8 @@ Status: 0 not worse, 1 worse, 2 the input is refused,
 
 --gate is for a decision about a change. It also requires two different builds
 of the commits named, complete result sets of one tier, both files of the base
-commit, and open issues in the allow and read files.
+commit, and open issues in the allow and read files. For two finished
+directories it needs --suite and --config, and they have to hold those cases.
 """
 
 import argparse
@@ -754,6 +755,8 @@ def main():
     files = {"known-failures.json": args.base_catalog, "trunk-runs.json": args.base_runs}
     if args.gate and not all(files.values()):
         parser.error("--gate needs --base-catalog and --base-runs, from the base commit")
+    if args.gate and not args.run and not (args.suite and args.config):
+        parser.error("--gate needs --suite and --config to check finished directories against")
     if args.run != bool(args.tier and args.output):
         parser.error("--run needs --tier and --output, and they need --run")
     if args.repeat < 1:

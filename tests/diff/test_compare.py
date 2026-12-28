@@ -608,10 +608,14 @@ class GateTest(unittest.TestCase):
         }))
         return directory
 
-    def run_gate(self, base, head, *options, state="open", gate=True):
+    SELECTION = "--suite", "review", "--config", "hook"
+    ONE_CASE = *SELECTION, "--profile", "implicit"
+
+    def run_gate(self, base, head, *options, state="open", gate=True, selection=ONE_CASE):
         gate = [
             "--gate", "--base-commit", BASE_COMMIT, "--head-commit", HEAD_COMMIT,
             "--base-catalog", self.files["known-failures.json"], "--base-runs", self.files["trunk-runs.json"],
+            *selection,
         ] if gate else []
         env = {**os.environ, "PATH": f"{self.tmp}:{os.environ['PATH']}", "STATE": state}
         return subprocess.run(
@@ -707,6 +711,24 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(compare.GateError, "the same build"):
             build = json.loads((base / "batch.json").read_text())["build"]
             compare.check_builds([build, build], [BASE_COMMIT, BASE_COMMIT])
+
+    def test_finished_directories_need_a_selection_and_all_its_cases(self):
+        base = self.batch("base", rows("exact", 10), BASE_COMMIT)
+        head = self.batch("head", rows("exact", 10), HEAD_COMMIT)
+        self.assertEqual(self.run_gate(base, head).returncode, 0)
+        for selection in ((), self.SELECTION[:2], self.SELECTION[2:], ("--profile", "implicit")):
+            with self.subTest(selection=selection):
+                result = self.run_gate(base, head, selection=selection)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("--gate needs --suite and --config", result.stderr)
+        result = self.run_gate(base, head, selection=self.SELECTION)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(f"{base} does not hold the 29 selected case(s): 28 missing", result.stderr)
+        # Both directories are checked.
+        more = [*rows("exact", 10), *rows("exact", 10, "ebpf-lsm/nested/hook/off/0")]
+        result = self.run_gate(base, self.batch("more", more, HEAD_COMMIT))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("more does not hold the 1 selected case(s): 0 missing, 1 not selected", result.stderr)
 
     def test_warns_below_ten_repeats(self):
         base = self.batch("base", rows("exact", 3), BASE_COMMIT)

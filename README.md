@@ -283,7 +283,7 @@ directories cannot be repeated, so they can end in 3, which is not a pass;
 continue with `--run --first BASE_RESULTS HEAD_RESULTS`. The directories have to
 hold exactly the cases that `--suite`, `--config` and `--profile` select, or the
 input is refused. Without `--run` that is checked only if one of these options is
-given.
+given; `--gate` then requires `--suite` and `--config`.
 
 `accepted-changes.json` can accept one thing, by open issue number: a named case
 that was restored and is now refused with the tree unchanged. `--gate` also
