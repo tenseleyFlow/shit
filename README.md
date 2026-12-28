@@ -296,8 +296,10 @@ The CI set runs every case once per push, so it holds only cases whose result is
 stable. A case is unstable when its saved runs give more than a 2% chance per run
 of a result that `known-failures.json` does not list. `tests/diff/stability.py
 RESULTS...` computes the estimate: the runs whose result was seen in no other
-run, as a share of all runs of the case. `--write trunk-runs.json` saves the
-counts of every gated case, given all saved results of one trunk build. The full
+run, as a share of all runs of the case. It holds for the kernel the runs were
+made on: a case near the limit can fail the job on another kernel until its
+counts say so. `--write trunk-runs.json` saves the counts of every gated case,
+given all saved results of one trunk build. The full
 set (`--suite all`) and the comparison of two builds (`--suite compare`, the
 sequences and all unstable cases) still run the unstable ones.
 

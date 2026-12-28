@@ -245,7 +245,7 @@
   "ebpf-lsm/nested/hook/off/0": {"runs": 219, "once": 0},
   "ebpf-lsm/nested/preload/off/0": {"runs": 10, "once": 0},
   "ebpf-lsm/nested/static/off/0": {"runs": 10, "once": 1},
-  "ebpf-lsm/pip-shape/hook/off/0": {"runs": 391, "once": 5},
+  "ebpf-lsm/pip-shape/hook/off/0": {"runs": 392, "once": 6},
   "ebpf-lsm/pip-shape/preload/off/0": {"runs": 10, "once": 0},
   "ebpf-lsm/pip-shape/static/off/0": {"runs": 10, "once": 3},
   "ebpf-lsm/r3-alias/hook/off/0": {"runs": 79, "once": 0},
