@@ -278,7 +278,10 @@ result. Someone has to read it; until then the comparison is not a pass.
 ```
 
 The exit status is 0 for not worse, 1 for worse, 2 when the input is refused, and
-3 when flagged cases still need repeats or results still have to be read. Finished
+3 when flagged cases still need repeats or results still have to be read. With
+`--gate` it is also 3 when a selected case was unsupported on both sides in the
+first stage. The report lists such a case as not compared, so gate on a host that
+supports the whole suite; the name cases need `tests/diff/casefold.sh`. Finished
 directories cannot be repeated, so they can end in 3, which is not a pass;
 continue with `--run --first BASE_RESULTS HEAD_RESULTS`. The directories have to
 hold exactly the cases that `--suite`, `--config` and `--profile` select, or the

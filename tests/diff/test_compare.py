@@ -79,7 +79,6 @@ class CompareTest(unittest.TestCase):
             ([silent] * 3, [silent] * 2 + rows("refused", 1)),
             ([silent] * 3, [silent] * 3),
             (rows("exact", 2) + [silent], rows("refused", 3)),
-            (rows("unsupported", 3), rows("unsupported", 3)),
         ):
             with self.subTest(base=base[0], head=head[0]):
                 result = judge(base, head)
@@ -207,7 +206,8 @@ class InsideWrongTest(unittest.TestCase):
         near, far = wrong({"a": ["content"]}), wrong({"a": ["missing"]})
         skip = rows("unsupported", 1)
         self.assertIn("not known for the base", judge(skip + [near] * 9, skip + [far] * 9).verdict)
-        self.assertEqual(judge(skip + [near] * 9, skip + [near] * 9).verdict, "")
+        same = judge(skip + [near] * 9, skip + [near] * 9)
+        self.assertEqual((same.problems, same.verdict), ([], "not compared: 1 of 10 runs unsupported on both sides"))
         flagged = judge(skip + mix(near, 1, 9), skip + mix(near, 2, 9))
         self.assertEqual({rate.runs for rate in flagged.higher(flagged.stages[0])}, {9})
 
@@ -729,6 +729,28 @@ class GateTest(unittest.TestCase):
         result = self.run_gate(base, self.batch("more", more, HEAD_COMMIT))
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("more does not hold the 1 selected case(s): 0 missing, 1 not selected", result.stderr)
+
+    def test_a_case_unsupported_on_both_sides_is_no_pass(self):
+        nested = "ebpf-lsm/nested/hook/off/0"
+        selection = *self.ONE_CASE, "--profile", "nested"
+        heading = "Not compared: 1 case(s) with runs that were unsupported on both sides in stage 1."
+        for name, count in (("all", 10), ("one", 1)):
+            with self.subTest(name):
+                data = [*rows("exact", 10, nested), *rows("unsupported", count), *rows("exact", 10 - count)]
+                base = self.batch(f"{name}-base", data, BASE_COMMIT)
+                head = self.batch(f"{name}-head", data, HEAD_COMMIT)
+                result = self.run_gate(base, head, selection=selection)
+                self.assertEqual((result.returncode, result.stderr), (3, ""))
+                self.assertIn(heading, result.stdout)
+                self.assertIn(f"| `{CASE}` | {count} of 10 |", result.stdout)
+                # Without --gate it is reported only.
+                result = self.run_gate(base, head, gate=False)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(heading, result.stdout)
+        # A loss in another case is still a loss.
+        data = [*mix({**SILENT, "case": nested}, 1), *rows("unsupported", 10)]
+        head = self.batch("worse", data, HEAD_COMMIT)
+        self.assertEqual(self.run_gate(self.tmp / "all-base", head, selection=selection).returncode, 1)
 
     def test_warns_below_ten_repeats(self):
         base = self.batch("base", rows("exact", 3), BASE_COMMIT)

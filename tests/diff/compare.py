@@ -33,7 +33,8 @@ Any other case is open. An unknown fingerprint in it is flagged too, decided on
 the count of its class, and listed until --read names it.
 
 Status: 0 not worse, 1 worse, 2 the input is refused,
-3 not decided, as flagged cases need repeats or results need to be read.
+3 not decided, as flagged cases need repeats or results need to be read. With
+--gate also 3 if a case was unsupported in the first stage: it was not compared.
 
 --gate is for a decision about a change. It also requires two different builds
 of the commits named, complete result sets of one tier, both files of the base
@@ -439,12 +440,21 @@ class CaseResult:
         return bool(self.significant if len(self.stages) > 1 else self.higher(self.stages[0]) or self.unlisted)
 
     @property
+    def not_compared(self):
+        """The first stage had runs that were unsupported on both sides."""
+        return not self.failures and self.stages[0].base["unsupported"] > 0
+
+    def show_unsupported(self):
+        return f"{self.stages[0].base['unsupported']} of {sum(self.stages[0].base.values())}"
+
+    @property
     def needs_repeats(self):
         return self.undecided and self.short is None
 
     @property
     def decided(self):
-        return "not yet" if self.undecided or (self.unread and not self.problems) else f"stage {len(self.stages)}"
+        waits = self.undecided or self.not_compared or self.unread
+        return "not yet" if waits and not self.problems else f"stage {len(self.stages)}"
 
     def flagged_rates(self):
         """Every count that was higher on the head in some stage, in all stages."""
@@ -466,6 +476,8 @@ class CaseResult:
             return f"flagged: needs {STAGES[len(self.stages)]} runs of each build"
         if self.unread:
             return f"{len(self.unread)} unlisted result(s) to read"
+        if self.not_compared:
+            return f"not compared: {self.show_unsupported()} runs unsupported on both sides"
         if self.accepted:
             return "accepted: " + self.accepted
         return "not worse in repeats" if len(self.stages) > 1 else ""
@@ -558,6 +570,14 @@ def report(results, record):
                   f"| {record.read.get((r.case, signature), 'no') if (kind, signature) in r.unlisted else 'fails'} |"
                   for r, (kind, signature) in found),
             ]
+    missed = [r for r in results if r.not_compared]
+    if missed:
+        lines += [
+            "", f"Not compared: {len(missed)} case(s) with runs that were unsupported on both sides in stage 1. "
+            "This is not a pass; with --gate the comparison stays undecided.", "",
+            "| Case | Unsupported runs of each build |", "| --- | ---: |",
+            *(f"| `{r.case}` | {r.show_unsupported()} |" for r in missed),
+        ]
     unused = sorted(r.case for r in results if r.case in record.allowed and not r.accepted)
     if unused:
         lines += ["", "Allowed but not seen in this run: " + ", ".join(f"`{case}`" for case in unused)]
@@ -816,7 +836,8 @@ def main():
         (args.output / "compare.md").write_text(text + "\n")
     if any(result.problems for result in results):
         return WORSE
-    return UNDECIDED if any(result.undecided or result.unread for result in results) else 0
+    waiting = any(r.undecided or r.unread or (args.gate and r.not_compared) for r in results)
+    return UNDECIDED if waiting else 0
 
 
 if __name__ == "__main__":
