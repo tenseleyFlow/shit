@@ -129,6 +129,18 @@ pub enum FileKind {
 }
 
 impl FileKind {
+    pub(crate) fn mode_bits(self) -> u32 {
+        match self {
+            Self::Regular => 0o100000,
+            Self::Directory => 0o040000,
+            Self::Symlink => 0o120000,
+            Self::Fifo => 0o010000,
+            Self::Socket => 0o140000,
+            Self::BlockDevice => 0o060000,
+            Self::CharDevice => 0o020000,
+        }
+    }
+
     pub fn from_mode(mode: u32) -> Option<Self> {
         const S_IFMT: u32 = 0o170000;
         const S_IFREG: u32 = 0o100000;

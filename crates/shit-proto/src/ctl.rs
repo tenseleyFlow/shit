@@ -174,6 +174,8 @@ pub enum CtlRequest {
     /// hook frames and the handlers are shared by both transports.
     /// Reply is `HookAck` once the frame is queued (not once handled).
     Hook(HookMessage),
+    /// Explicit opt-in to apply the inverses that pass preflight.
+    UndoPartial(UndoRequest),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

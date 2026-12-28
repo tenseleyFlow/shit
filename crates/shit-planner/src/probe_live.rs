@@ -15,7 +15,7 @@
 //! authoritative answer.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::inode::{BlobHash, InodeRef};
 use crate::metadata::FileMetadata;
@@ -32,10 +32,26 @@ impl LiveStateProbe {
 }
 
 impl StateProbe for LiveStateProbe {
+    fn may_alias_paths(&self) -> bool {
+        true
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::read_link(path)
+    }
+
     fn stat(&self, path: &Path) -> Option<ProbeStat> {
+        self.checked_stat(path).ok().flatten()
+    }
+
+    fn checked_stat(&self, path: &Path) -> io::Result<Option<ProbeStat>> {
         use std::os::unix::fs::MetadataExt;
 
-        let meta = std::fs::symlink_metadata(path).ok()?;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if absent(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let inode = InodeRef::new(meta.dev(), meta.ino());
         // mtime: MetadataExt gives sec + nsec; combine into i128.
         let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
@@ -56,16 +72,48 @@ impl StateProbe for LiveStateProbe {
             acl: None,
             flags,
         };
-        Some(ProbeStat { inode, meta: fm })
+        Ok(Some(ProbeStat { inode, meta: fm }))
     }
 
     fn content_hash(&self, path: &Path) -> Option<BlobHash> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        hash_file(path).ok()
+        self.checked_content_hash(path).ok().flatten()
     }
+
+    fn checked_content_hash(&self, path: &Path) -> io::Result<Option<BlobHash>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if absent(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_file() {
+            return Ok(None);
+        }
+        hash_file(path).map(Some)
+    }
+
+    fn content_hash_prefix(&self, path: &Path, bytes: u64) -> Option<BlobHash> {
+        self.checked_content_hash_prefix(path, bytes).ok().flatten()
+    }
+
+    fn checked_content_hash_prefix(&self, path: &Path, bytes: u64) -> io::Result<Option<BlobHash>> {
+        use std::io::Read;
+
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut prefix = io::BufReader::new(file).take(bytes);
+        let mut hasher = blake3::Hasher::new();
+        let read = io::copy(&mut prefix, &mut hasher)?;
+        Ok((read == bytes).then(|| BlobHash::from_bytes(*hasher.finalize().as_bytes())))
+    }
+}
+
+fn absent(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 /// M03.x.SETATTR — read BSD/macOS `st_flags` for the path. Linux has

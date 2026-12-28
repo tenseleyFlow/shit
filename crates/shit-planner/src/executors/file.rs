@@ -69,6 +69,19 @@ impl<R: BlobReader, P: PrivilegedOpRouter> InverseOpExecutor for FileExecutor<'_
         op.tier() == InverseTier::Files
     }
 
+    fn verify_sources(&self, op: &InverseOp) -> Result<(), String> {
+        if let InverseOp::RestoreContent { path, blob, .. } = op {
+            self.blob_reader
+                .verify(blob)
+                .map_err(|e| format!("{}: cannot open restore blob {blob}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn restore_blobs(&self) -> Option<&dyn BlobReader> {
+        Some(self.blob_reader)
+    }
+
     fn execute(&self, op: &InverseOp, dry_run: bool, _policy: ConflictPolicy) -> ExecutionOutcome {
         if !self.supports(op) {
             return ExecutionOutcome::Failed {
@@ -134,7 +147,9 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
             InverseOp::Rename { .. } => self.apply_rename(op),
             InverseOp::CreateSymlink { .. } => self.apply_create_symlink(op),
             InverseOp::CreateHardlink { .. } => self.apply_create_hardlink(op),
-            InverseOp::FileExtend { .. } => self.apply_file_extend(op),
+            InverseOp::FileExtend { .. } | InverseOp::FileExtendWithInode { .. } => {
+                self.apply_file_extend(op)
+            }
             InverseOp::EnsureDir { path, mode } => outcome(ensure_dir(path, *mode)),
             InverseOp::RemoveBornDir { path } => remove_born_dir(path),
             other => ExecutionOutcome::Failed {
@@ -485,7 +500,11 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
     /// Append-only ops are the common case (logs, command output
     /// captured via `>>`).
     fn apply_file_extend(&self, op: &InverseOp) -> ExecutionOutcome {
-        let InverseOp::FileExtend { path, truncate_to } = op else {
+        let (InverseOp::FileExtend { path, truncate_to }
+        | InverseOp::FileExtendWithInode {
+            path, truncate_to, ..
+        }) = op
+        else {
             return ExecutionOutcome::Failed {
                 err: "apply_file_extend: wrong variant".into(),
             };
@@ -497,6 +516,11 @@ impl<R: BlobReader, P: PrivilegedOpRouter> FileExecutor<'_, R, P> {
         // truncating UP would write zero bytes the user never put
         // there.
         match fs::metadata(path) {
+            Ok(m) if !m.is_file() => {
+                return ExecutionOutcome::Failed {
+                    err: format!("FileExtend: {path:?} is not a regular file"),
+                };
+            }
             Ok(m) if m.len() < *truncate_to => {
                 return ExecutionOutcome::Failed {
                     err: format!(
@@ -700,26 +724,16 @@ fn restore_mtime_only(path: &Path, target: &crate::metadata::FileMetadata) -> Re
 /// For symlinks: removes the symlink itself, not the target — matches
 /// the `unlink(2)` semantic.
 ///
-/// For directories: try empty rmdir first. If ENOTEMPTY, fall back to
-/// `remove_dir_all`. W01.B.fix-rename-coalescing surfaced this: when
-/// the user's command creates a directory AND populates it (e.g.
-/// `git commit` creates `.git/objects/2d/` then writes the new object
-/// file inside), kqueue may capture the dir's TreeOpCreate but miss
-/// the file-inside's TreeOpCreate (race between dir-create and the
-/// watch wiring up via add_path). At undo time the planner emits
-/// `Unlink` for the dir but not for its leftover contents — the dir
-/// is "not empty" in a way the planner couldn't have known about.
-/// Recursive removal is correct here because the dir didn't exist
-/// pre-command, so by construction every file inside was also
-/// created by the command and is part of the undo scope.
+/// A directory's creation says nothing about the origin of its entries.
+/// Require the other inverses to empty it before removing it.
 fn unlink_inner(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("lstat {path:?}: {e}"))?;
     if meta.file_type().is_dir() {
         match fs::remove_dir(path) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => {
-                fs::remove_dir_all(path).map_err(|e2| format!("rmdir-recursive {path:?}: {e2}"))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(format!(
+                "refusing to remove {path:?}: directory still contains entries after its planned removals"
+            )),
             Err(e) => Err(format!("rmdir {path:?}: {e}")),
         }
     } else {
@@ -799,8 +813,8 @@ fn remove_born_dir(path: &Path) -> ExecutionOutcome {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExecutionOutcome::Applied,
         Ok(m) if !m.is_dir() => {
-            return ExecutionOutcome::AppliedWithNote {
-                note: format!(
+            return ExecutionOutcome::Skipped {
+                reason: format!(
                     "{} was created by the command and is now not a directory; left in place",
                     path.display()
                 ),
@@ -811,14 +825,12 @@ fn remove_born_dir(path: &Path) -> ExecutionOutcome {
     match fs::remove_dir(path) {
         Ok(()) => ExecutionOutcome::Applied,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExecutionOutcome::Applied,
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-            ExecutionOutcome::AppliedWithNote {
-                note: format!(
-                    "{} was created by the command but is not empty after undo; left in place",
-                    path.display()
-                ),
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => ExecutionOutcome::Skipped {
+            reason: format!(
+                "{} was created by the command but is not empty after undo; left in place",
+                path.display()
+            ),
+        },
         Err(e) => ExecutionOutcome::Failed {
             err: format!("rmdir {path:?}: {e}"),
         },
@@ -1114,30 +1126,26 @@ mod tests {
     }
 
     #[test]
-    fn unlink_recursively_removes_nonempty_directory() {
-        // Models the W01.B git-commit-undo case: the command created a
-        // directory AND populated it (e.g. .git/objects/2d/ + an object
-        // file inside), but kqueue only captured the dir's TreeOpCreate.
-        // At undo time the dir is "not empty" — fall back to recursive
-        // removal because by construction the contents were also created
-        // by the command.
+    fn unlink_of_born_directory_preserves_unjournaled_moved_file() {
         let tmpdir = tempfile::tempdir().expect("tempdir");
-        let target = tmpdir.path().join("dir-with-stuff");
+        let original = tmpdir.path().join("original");
+        std::fs::write(&original, b"before the command").unwrap();
+        let target = tmpdir.path().join("born");
         std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("inner-file"), b"x").unwrap();
-        std::fs::create_dir(target.join("inner-dir")).unwrap();
-        std::fs::write(target.join("inner-dir/nested"), b"y").unwrap();
+        let moved = target.join("moved");
+        std::fs::rename(original, &moved).unwrap();
 
         let r = InMemoryBlobReader::new();
         let e = FileExecutor::new(&r);
         let op = InverseOp::Unlink {
             path: target.clone(),
         };
-        assert_eq!(
+        assert!(matches!(
             e.execute(&op, false, ConflictPolicy::default()),
-            ExecutionOutcome::Applied
-        );
-        assert!(!target.exists());
+            ExecutionOutcome::Failed { err }
+                if err.contains("refusing to remove") && err.contains("born")
+        ));
+        assert_eq!(std::fs::read(&moved).unwrap(), b"before the command");
     }
 
     #[test]
@@ -1317,10 +1325,7 @@ mod tests {
             ExecutionOutcome::Applied,
             "gone already is fine"
         );
-        assert!(matches!(
-            run(&full),
-            ExecutionOutcome::AppliedWithNote { .. }
-        ));
+        assert!(matches!(run(&full), ExecutionOutcome::Skipped { .. }));
         assert!(full.join("later").exists());
     }
 

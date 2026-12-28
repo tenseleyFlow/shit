@@ -16,8 +16,9 @@
 # string "../out" reached the daemon, which stat'd it against its own
 # cwd and stashed nothing, so the truncated bytes were unrecoverable.
 #
-# Both phases must restore the original bytes. The fix is unconditional,
-# so it runs with SHIT_STRICT_CAPTURE=1 and with the flag unset.
+# With strict capture and no helper, default undo must leave the bytes
+# alone. Explicit partial undo must restore the redirect pre-image. With
+# strict capture off, default undo must restore it.
 #
 # Validate-the-gap: on trunk the daemon is started from a different
 # directory, "../out" resolves to nothing there, and undo cannot restore.
@@ -87,12 +88,29 @@ run_phase() {
         smoke_fail "[${label}] pre-image is not keyed to ${want}"
     fi
 
-    set +e
-    "${SHIT_BIN}" undo --yes > "${SHIT_SMOKE_TMP}/${label}.undo.log" 2>&1
-    local rc=$?
-    set -e
-    smoke_log "[${label}] shit undo --yes exit=${rc}"
-    sed 's/^/    undo: /' "${SHIT_SMOKE_TMP}/${label}.undo.log" >&2 || true
+    local undo_log="${SHIT_SMOKE_TMP}/${label}.undo.log"
+    if [ "${label}" = strict ]; then
+        local post_command_sha
+        post_command_sha="$(sha256sum "${probe}" | awk '{print $1}')"
+        if "${SHIT_BIN}" undo > "${undo_log}" 2>&1; then
+            smoke_fail "[${label}] default undo succeeded despite incomplete capture"
+        fi
+        grep -Eq '^undo report: commands=1 applied=0 skipped=[0-9]+ refused=[1-9][0-9]* ' "${undo_log}" \
+            || smoke_fail "[${label}] default undo did not report the refusal"
+        [ "$(sha256sum "${probe}" | awk '{print $1}')" = "${post_command_sha}" ] \
+            || smoke_fail "[${label}] default undo changed the redirect target"
+        if "${SHIT_BIN}" undo --allow-partial > "${undo_log}" 2>&1; then
+            smoke_fail "[${label}] partial undo exited zero with an unresolved refusal"
+        fi
+        grep -Eq '^undo report: commands=1 applied=[1-9][0-9]* skipped=[0-9]+ refused=[1-9][0-9]* failed=0 conflicts=0 ' "${undo_log}" \
+            || smoke_fail "[${label}] partial undo did not restore the available pre-image"
+        grep -qF 'Left undone (--allow-partial):' "${undo_log}" \
+            || smoke_fail "[${label}] partial undo did not identify what was left undone"
+    else
+        "${SHIT_BIN}" undo > "${undo_log}" 2>&1 \
+            || smoke_fail "[${label}] default undo of the redirect failed"
+    fi
+    sed 's/^/    undo: /' "${undo_log}" >&2
 
     # A cd earlier on the line moves the redirect: `cd sub && echo x > other`
     # writes ${root}/sub/other, so a relative "other" must not be resolved
@@ -130,7 +148,7 @@ run_phase() {
 # The daemon starts in a directory unrelated to the shell's.
 cd /
 
-SHIT_STRICT_CAPTURE=1 smoke_start_shitd
+SHIT_HELPER_DISABLED=1 SHIT_STRICT_CAPTURE=1 smoke_start_shitd
 run_phase strict
 smoke_stop_shitd
 

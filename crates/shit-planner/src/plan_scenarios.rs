@@ -797,17 +797,42 @@ fn empty_dir_moved_into_renamed_dir_then_rm_rf_restores_its_source() {
 }
 
 #[test]
-fn recreated_generation_at_rename_destination_is_removed() {
+fn recreated_directory_is_preserved_when_child_removal_is_unplanned() {
     // `mv d t; rm -rf t; mkdir t; echo new > t/f`
+    // The planner currently subsumes the second generation's t/f Create
+    // under the rename. Its missing inverse must stop the whole plan.
     let mut sim = Sim::new();
     sim.seed_dir("d", 0o755);
     sim.seed_file("d/f", b"old\n", 0o644);
-    let before = sim.snapshot();
     sim.mv("d", "t");
     sim.rm_rf("t");
     sim.mkdir("t");
     sim.write("t/f", b"new\n");
-    assert_restored(&sim, &before);
+    let post = sim.snapshot();
+    let log = sim.undo();
+    assert_eq!(sim.snapshot(), post, "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains("refused (directory-not-empty)")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn directory_removal_refuses_before_a_prior_inverse_moves_an_entry_inside() {
+    let mut sim = Sim::new();
+    sim.seed_file("old", b"precious", 0o600);
+    sim.mkdir("born");
+    std::fs::rename(sim.p("old"), sim.p("born/moved")).unwrap();
+    sim.mv("born/moved", "out");
+    let post = sim.snapshot();
+    let log = sim.undo();
+    assert_eq!(sim.snapshot(), post, "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains("refused (directory-not-empty)")),
+        "{log:?}"
+    );
 }
 
 #[test]
@@ -854,6 +879,36 @@ fn moved_file_unlinked_without_pre_image_refuses() {
         "no refusal\n{}",
         log.join("\n")
     );
+}
+
+#[test]
+fn uncaptured_unlink_before_create_blocks_undo() {
+    assert_mixed_undo_refused(false);
+}
+
+#[test]
+fn uncaptured_unlink_after_create_blocks_undo() {
+    assert_mixed_undo_refused(true);
+}
+
+fn assert_mixed_undo_refused(create_first: bool) {
+    let mut sim = Sim::new();
+    sim.seed_file("old", b"lost", 0o600);
+    // A journaled move followed by a regular-file unlink without an image
+    // yields an unproven-move refusal.
+    sim.mv("old", "moved");
+    if create_first {
+        sim.write("new", b"ok");
+    }
+    sim.rm_uncaptured("moved");
+    if !create_first {
+        sim.write("new", b"ok");
+    }
+    let post = sim.snapshot();
+    let log = sim.undo();
+    assert_eq!(sim.snapshot(), post, "{log:?}");
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("refused (unproven-move)"), "{log:?}");
 }
 
 #[test]
@@ -2095,4 +2150,834 @@ fn scratch_file_carried_by_its_dirs_rename_then_removed_leaves_nothing() {
         "{nodes:#?}"
     );
     assert_restored(&sim, &before);
+}
+
+fn undo_two(s: &Sim, split: usize, dry_run: bool) -> Vec<crate::ExecutionReport> {
+    undo_commands(s, &[split], dry_run)
+}
+
+fn undo_commands(s: &Sim, splits: &[usize], dry_run: bool) -> Vec<crate::ExecutionReport> {
+    use crate::orchestrator::{UndoOptions, run_undo_request};
+
+    let mut commands = Vec::new();
+    let mut start = 0;
+    for end in splits.iter().copied().chain([s.events.len()]) {
+        let mut command = command_record();
+        command.command.seq += commands.len() as u64;
+        let mut events = s.events[start..end].to_vec();
+        for event in &mut events {
+            event.command = command.command;
+        }
+        commands.push((command, events));
+        start = end;
+    }
+    run_undo_request(
+        commands.into_iter().rev(),
+        &s.store,
+        &s.blobs,
+        &LiveStateProbe::new(),
+        |_| FileExecutor::new(&s.blobs),
+        &UndoOptions {
+            dry_run,
+            ..Default::default()
+        },
+    )
+}
+
+fn assert_request_refused(reports: &[crate::ExecutionReport], class: &str) {
+    let records: Vec<_> = reports.iter().flat_map(|report| &report.records).collect();
+    assert!(
+        records.iter().any(|r| matches!(
+            &r.op, crate::InverseOp::Refuse { class: found, .. } if found == class
+        )),
+        "{reports:#?}"
+    );
+    assert!(
+        !records.iter().any(|r| matches!(
+            r.outcome_kind,
+            OutcomeKind::Applied | OutcomeKind::WouldApply
+        )),
+        "{reports:#?}"
+    );
+}
+
+#[test]
+fn older_create_is_visible_at_its_original_name_after_projecting_a_newer_rename() {
+    let mut s = Sim::new();
+    s.mkdir("d");
+    s.write("d/f", b"bytes");
+    let split = s.events.len();
+    s.mv("d/f", "out");
+    let post = s.snapshot();
+    let dry = undo_two(&s, split, true);
+    assert!(
+        dry.iter().all(crate::ExecutionReport::fully_applied),
+        "{dry:#?}"
+    );
+    assert_eq!(dry.iter().map(|r| r.records.len()).sum::<usize>(), 3);
+    assert_eq!(s.snapshot(), post);
+    let real = undo_two(&s, split, false);
+    assert!(
+        real.iter().all(crate::ExecutionReport::fully_applied),
+        "{real:#?}"
+    );
+    assert!(s.snapshot().is_empty());
+}
+
+#[test]
+fn implicit_parent_blocks_older_directory_removal_before_any_command_runs() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    s.mkdir("d");
+    let split = s.events.len();
+    s.mkdir_unseen("d/sub");
+    s.mv("f", "d/sub/f");
+    s.rmtree_top_unseen("d/sub");
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "directory-not-empty");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn implicit_parent_in_the_same_command_blocks_undo() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    s.mkdir("d");
+    s.mkdir_unseen("d/sub");
+    s.mv("f", "d/sub/f");
+    s.rmtree_top_unseen("d/sub");
+    let post = s.snapshot();
+    let log = s.undo();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("refused (directory-not-empty)")),
+        "{log:?}"
+    );
+    assert_eq!(s.snapshot(), post, "{log:?}");
+}
+
+#[test]
+fn a_newer_mode_restore_does_not_invalidate_an_empty_directory_check() {
+    use crate::StateProbe;
+
+    let mut s = Sim::new();
+    s.mkdir("d");
+    let path = s.p("d");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if let CaptureEventKind::TreeOp(TreeOp::Create { mode, .. }) = &mut s.events[0].kind {
+        *mode = 0o40300;
+    }
+    let split = s.events.len();
+    let probe = LiveStateProbe::new();
+    let before = probe.stat(&path).unwrap().meta;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let after = probe.stat(&path).unwrap().meta;
+    s.emit(CaptureEventKind::MetadataChange {
+        inode: Sim::inode_of(&path),
+        path,
+        before,
+        after,
+    });
+    let reports = undo_two(&s, split, false);
+    assert!(
+        reports.iter().all(crate::ExecutionReport::fully_applied),
+        "{reports:#?}"
+    );
+    assert!(s.snapshot().is_empty());
+}
+
+fn nested_scratch_directory(s: &mut Sim) {
+    s.mkdir("a");
+    s.mkdir("a/b");
+    s.mv("f", "a/b/f");
+    s.rm_rf("a/b");
+}
+
+#[test]
+fn nested_scratch_directory_cleanup_precedes_removal_of_its_parent() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    let before = s.snapshot();
+    nested_scratch_directory(&mut s);
+    assert_restored(&s, &before);
+}
+
+#[test]
+fn nested_scratch_directory_cleanup_is_in_the_prepared_multi_command_plan() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    let before = s.snapshot();
+    nested_scratch_directory(&mut s);
+    let split = s.events.len();
+    s.write("newer", b"new");
+    let post = s.snapshot();
+    let dry = undo_two(&s, split, true);
+    assert!(
+        dry.iter().all(crate::ExecutionReport::fully_applied),
+        "{dry:#?}"
+    );
+    assert_eq!(s.snapshot(), post);
+    let real = undo_two(&s, split, false);
+    assert!(
+        real.iter().all(crate::ExecutionReport::fully_applied),
+        "{real:#?}"
+    );
+    assert_eq!(s.snapshot(), before, "{real:#?}");
+}
+
+#[test]
+fn parallel_reverse_rename_of_parent_precedes_child_rename() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"bytes", 0o644);
+    let before = s.snapshot();
+    s.mkdir("d");
+    s.mv("f", "d/f");
+    s.mv_walk_skipping("d", "e", Some("d/f"));
+    s.mkdir("d");
+    let probe = LiveStateProbe::new();
+    let plan = plan(command_record(), &s.events, &probe, &s.store);
+    assert!(
+        plan.nodes[1].cohort < plan.nodes[2].cohort,
+        "{:#?}",
+        plan.nodes
+    );
+    let exec = FileExecutor::new(&s.blobs);
+    let reports =
+        Orchestrator::new(&exec, &probe).run_parallel(&plan, false, ConflictPolicy::Abort, 4);
+    assert_eq!(s.snapshot(), before, "{reports:#?}");
+}
+
+#[test]
+fn retained_scratch_directory_is_reported_as_skipped() {
+    let mut s = Sim::new();
+    s.mkdir("d");
+    s.write_unseen("d/f", b"captured bytes");
+    s.rm_rf("d");
+    let probe = LiveStateProbe::new();
+    let plan = plan(command_record(), &s.events, &probe, &s.store);
+    let exec = FileExecutor::new(&s.blobs);
+    let orch = Orchestrator::new(&exec, &probe);
+    for dry_run in [true, false] {
+        let report = orch.run(&plan, dry_run, ConflictPolicy::Abort);
+        assert!(!report.fully_applied(), "{report:#?}");
+        assert!(
+            report
+                .records
+                .iter()
+                .any(|r| matches!(r.op, crate::InverseOp::RemoveBornDir { .. })
+                    && r.outcome_kind == OutcomeKind::Skipped),
+            "{report:#?}"
+        );
+    }
+    assert_eq!(std::fs::read(s.p("d/f")).unwrap(), b"captured bytes");
+}
+
+#[test]
+fn missing_blob_for_a_transient_file_does_not_block_unrelated_undo() {
+    let mut s = Sim::new();
+    s.write("tmp", b"tmp");
+    s.rm_rf("tmp");
+    let split = s.events.len();
+    s.write("newer", b"bytes");
+    s.blobs = InMemoryBlobReader::new();
+    let reports = undo_two(&s, split, false);
+    assert!(
+        reports.iter().all(crate::ExecutionReport::fully_applied),
+        "{reports:#?}"
+    );
+    assert!(s.snapshot().is_empty());
+}
+
+#[test]
+fn pip_style_reinstall_removes_temporary_names_reintroduced_by_reverse_renames() {
+    let mut s = Sim::new();
+    s.seed_dir("site/__pycache__", 0o755);
+    s.seed_file("site/__pycache__/module.pyc", b"old cache", 0o644);
+    s.seed_dir("site/v1.dist-info", 0o755);
+    s.seed_file("site/v1.dist-info/INSTALLER", b"old installer", 0o644);
+    let before = s.snapshot();
+    s.mv("site", "old-site");
+    s.mkdir("site");
+    s.mkdir("site/__pycache__");
+    s.write("site/__pycache__/module.pyc.tmp", b"new cache");
+    s.mv(
+        "site/__pycache__/module.pyc.tmp",
+        "site/__pycache__/module.pyc",
+    );
+    s.mkdir("site/v2.dist-info");
+    s.write("site/v2.dist-info/INSTALLER.tmp", b"new installer");
+    s.mv(
+        "site/v2.dist-info/INSTALLER.tmp",
+        "site/v2.dist-info/INSTALLER",
+    );
+    s.write("site/v2.dist-info/RECORD", b"wheel record");
+    s.write("site/v2.dist-info/RECORD.tmp", b"final record");
+    let from = s.p("site/v2.dist-info/RECORD.tmp");
+    let to = s.p("site/v2.dist-info/RECORD");
+    let inode = Sim::inode_of(&from);
+    s.pre_image(&to, FilePreImageSource::ShimPreMutation);
+    let stamp = s.events.last().unwrap().ts;
+    std::fs::rename(&from, &to).unwrap();
+    s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
+    s.events.last_mut().unwrap().ts = stamp;
+    s.rm_rf("old-site");
+    assert_restored(&s, &before);
+}
+
+#[test]
+fn projected_append_truncation_keeps_the_older_content_drift_check() {
+    for drift in [false, true] {
+        let mut s = Sim::new();
+        s.seed_file("file", b"before", 0o600);
+        s.write("file", b"after");
+        let CaptureEventKind::FilePreImage {
+            post_content_hash, ..
+        } = &mut s.events.last_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        *post_content_hash = Some(BlobHash::from_bytes(*blake3::hash(b"after").as_bytes()));
+        let split = s.events.len();
+        let path = s.p("file");
+        s.emit(CaptureEventKind::FileAppendPreStash {
+            inode: Sim::inode_of(&path),
+            path: path.clone(),
+            pre_size: 5,
+        });
+        let post: &[u8] = if drift {
+            b"drift + append"
+        } else {
+            b"after + append"
+        };
+        std::fs::write(&path, post).unwrap();
+        let dry = undo_two(&s, split, true);
+        assert_eq!(std::fs::read(&path).unwrap(), post);
+        let real = undo_two(&s, split, false);
+        for reports in [dry, real] {
+            let hard = reports
+                .iter()
+                .flat_map(|r| &r.records)
+                .any(|r| r.outcome_kind == OutcomeKind::ConflictHard);
+            assert_eq!(hard, drift, "{reports:#?}");
+        }
+        let expected: &[u8] = if drift { b"drift" } else { b"before" };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+}
+
+fn report_existing_path_as_create(s: &mut Sim, name: &str, kind: FileKind) {
+    let path = s.p(name);
+    s.emit(CaptureEventKind::TreeOp(TreeOp::Create {
+        inode: Sim::inode_of(&path),
+        mode: std::fs::symlink_metadata(&path).unwrap().mode(),
+        path,
+        kind,
+    }));
+}
+
+#[test]
+fn directory_diff_create_does_not_delete_a_carried_child() {
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.seed_file("d/f", b"precious", 0o644);
+    let before = s.snapshot();
+    s.mv_walk_skipping("d", "e", Some("d/f"));
+    report_existing_path_as_create(&mut s, "e/f", FileKind::Regular);
+    s.mv("e/f", "out");
+    assert_restored(&s, &before);
+}
+
+#[test]
+fn directory_diff_birth_keeps_an_original_destination_image() {
+    for nested in [false, true] {
+        let mut s = Sim::new();
+        let (parent, moved) = if nested {
+            ("d/sub", "e/sub")
+        } else {
+            ("d", "e")
+        };
+        s.seed_dir(parent, 0o755);
+        s.seed_file(&format!("{parent}/f"), b"precious", 0o644);
+        let before = s.snapshot();
+        s.mv_walk_skipping("d", "e", Some(&format!("{parent}/f")));
+        report_existing_path_as_create(&mut s, moved, FileKind::Directory);
+        report_existing_path_as_create(&mut s, &format!("{moved}/f"), FileKind::Regular);
+        s.write(&format!("{moved}/t"), b"temp");
+        let from = s.p(&format!("{moved}/t"));
+        let to = s.p(&format!("{moved}/f"));
+        let inode = Sim::inode_of(&from);
+        s.pre_image(&to, FilePreImageSource::ShimPreMutation);
+        let stamp = s.events.last().unwrap().ts;
+        std::fs::rename(&from, &to).unwrap();
+        s.emit(CaptureEventKind::TreeOp(TreeOp::Rename { from, to, inode }));
+        s.events.last_mut().unwrap().ts = stamp;
+        assert_restored(&s, &before);
+    }
+}
+
+#[test]
+fn parallel_preflight_checks_siblings_of_a_blocking_conflict() {
+    let mut s = Sim::new();
+    s.seed_file("a", b"orig", 0o600);
+    s.mkdir("d");
+    s.write("new", b"x");
+    s.mv("a", "b");
+    s.write_unseen("a", b"outside");
+    s.write_unseen("d/later", b"outside");
+    let post = s.snapshot();
+    let probe = LiveStateProbe::new();
+    let exec = FileExecutor::new(&s.blobs);
+    let plan = plan(command_record(), &s.events, &probe, &s.store);
+    for dry_run in [true, false] {
+        let report =
+            Orchestrator::new(&exec, &probe).run_parallel(&plan, dry_run, ConflictPolicy::Abort, 4);
+        assert_request_refused(&[report], "directory-not-empty");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn partial_undo_does_not_chmod_a_replacement_when_its_restore_blob_is_missing() {
+    use crate::orchestrator::{UndoOptions, run_undo_request};
+
+    let mut s = Sim::new();
+    s.seed_file("f", b"before", 0o644);
+    s.write("t", b"secret");
+    std::fs::set_permissions(s.p("t"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    s.mv("t", "f");
+    s.blobs = InMemoryBlobReader::new();
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        let reports = run_undo_request(
+            [(command_record(), s.events.clone())],
+            &s.store,
+            &s.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&s.blobs),
+            &UndoOptions {
+                dry_run,
+                allow_partial: true,
+                ..Default::default()
+            },
+        );
+        assert_request_refused(&reports, "restore-source-unavailable");
+        assert!(
+            reports[0].records.iter().any(|r| {
+                matches!(r.op, crate::InverseOp::RestoreMetadata { .. })
+                    && r.outcome_kind == OutcomeKind::Skipped
+            }),
+            "{reports:#?}"
+        );
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+fn change_mode(s: &mut Sim, name: &str, mode: u32) {
+    use crate::StateProbe;
+
+    let path = s.p(name);
+    let before = LiveStateProbe.stat(&path).unwrap().meta;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let after = LiveStateProbe.stat(&path).unwrap().meta;
+    s.emit(CaptureEventKind::MetadataChange {
+        inode: Sim::inode_of(&path),
+        path,
+        before,
+        after,
+    });
+}
+
+fn write_with_post_hash(s: &mut Sim, bytes: &[u8]) {
+    s.write("f", bytes);
+    let CaptureEventKind::FilePreImage {
+        post_content_hash, ..
+    } = &mut s.events.last_mut().unwrap().kind
+    else {
+        unreachable!()
+    };
+    *post_content_hash = Some(BlobHash::from_bytes(*blake3::hash(bytes).as_bytes()));
+}
+
+fn append_with_pre_size(s: &mut Sim, bytes: &[u8]) {
+    use std::io::Write;
+
+    let path = s.p("f");
+    s.emit(CaptureEventKind::FileAppendPreStash {
+        inode: Sim::inode_of(&path),
+        pre_size: std::fs::metadata(&path).unwrap().len(),
+        path: path.clone(),
+    });
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn inaccessible_directory_cannot_hide_an_older_create() {
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o700);
+    s.write("d/f", b"made by command");
+    let split = s.events.len();
+    change_mode(&mut s, "d", 0);
+    let access = std::fs::symlink_metadata(s.p("d/f"));
+    if access.is_ok() {
+        change_mode(&mut s, "d", 0o700);
+        return;
+    }
+    assert_eq!(
+        access.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    for dry_run in [true, false] {
+        let reports = undo_two(&s, split, dry_run);
+        let dir = s.p("d");
+        let mode = std::fs::metadata(&dir).unwrap().mode() & 0o7777;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_request_refused(&reports, "path-unverified");
+        assert_eq!(mode, 0);
+        assert_eq!(std::fs::read(s.p("d/f")).unwrap(), b"made by command");
+        if dry_run {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn unreadable_live_content_refuses_before_changing_permissions() {
+    assert_unreadable_content_refused(false);
+}
+
+#[test]
+fn unreadable_projected_prefix_refuses_before_changing_permissions() {
+    assert_unreadable_content_refused(true);
+}
+
+fn assert_unreadable_content_refused(append: bool) {
+    let mut s = Sim::new();
+    s.seed_file("f", b"old", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let mut splits = vec![s.events.len()];
+    std::fs::write(s.p("f"), b"drift").unwrap();
+    if append {
+        append_with_pre_size(&mut s, b"+");
+        splits.push(s.events.len());
+    }
+    let mode = if append { 0o200 } else { 0 };
+    change_mode(&mut s, "f", mode);
+    let path = s.p("f");
+    let access = std::fs::read(&path);
+    if access.is_ok() {
+        return;
+    }
+    assert_eq!(
+        access.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    for dry_run in [true, false] {
+        let reports = undo_commands(&s, &splits, dry_run);
+        let actual_mode = std::fs::metadata(&path).unwrap().mode() & 0o7777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_request_refused(&reports, "path-unverified");
+        assert_eq!(actual_mode, mode);
+        let expected: &[u8] = if append { b"drift+" } else { b"drift" };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        if dry_run {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn projected_rename_through_symlink_parent_removes_the_same_child() {
+    let mut s = Sim::new();
+    std::os::unix::fs::symlink("d", s.p("alias")).unwrap();
+    let before = s.snapshot();
+    s.mkdir("d");
+    s.write("d/f", b"bytes");
+    let split = s.events.len();
+    s.mv("alias/f", "out");
+    assert_two_commands_restore(&s, split, &before);
+}
+
+fn assert_two_commands_restore(s: &Sim, split: usize, before: &BTreeMap<PathBuf, Entry>) {
+    let post = s.snapshot();
+    let dry = undo_two(s, split, true);
+    assert_eq!(s.snapshot(), post);
+    let real = undo_two(s, split, false);
+    for reports in [dry, real] {
+        assert_eq!(reports.iter().map(|r| r.records.len()).sum::<usize>(), 3);
+        assert!(
+            reports.iter().all(crate::ExecutionReport::fully_applied),
+            "{reports:#?}"
+        );
+    }
+    assert_eq!(&s.snapshot(), before);
+}
+
+#[test]
+fn projected_case_variant_rename_parent_identifies_a_single_directory() {
+    assert_case_variant_parents_restore(false);
+}
+
+#[test]
+fn case_variant_create_parent_shares_its_directory_removal() {
+    assert_case_variant_parents_restore(true);
+}
+
+fn assert_case_variant_parents_restore(create_through_alias: bool) {
+    let mut s = Sim::new();
+    let before = s.snapshot();
+    s.mkdir("d");
+    if !s.p("D").exists() {
+        return; // Requires a case-insensitive volume.
+    }
+    let split = if create_through_alias {
+        s.write("D/f", b"bytes");
+        let split = s.events.len();
+        s.write("newer", b"unrelated bytes");
+        split
+    } else {
+        s.write("d/f", b"bytes");
+        let split = s.events.len();
+        s.mv("D/f", "out");
+        split
+    };
+    assert_two_commands_restore(&s, split, &before);
+}
+
+#[test]
+fn projected_rename_to_ambiguous_case_spelling_refuses() {
+    assert_ambiguous_rename_refused("f", "F");
+}
+
+#[test]
+fn projected_rename_to_ambiguous_unicode_spelling_refuses() {
+    assert_ambiguous_rename_refused("é", "e\u{301}");
+}
+
+fn assert_ambiguous_rename_refused(recorded: &str, alternate: &str) {
+    let mut s = Sim::new();
+    s.write(recorded, b"bytes");
+    if !s.p(alternate).exists() {
+        return; // Requires case folding or Unicode normalization on the volume.
+    }
+    let split = s.events.len();
+    s.mv(alternate, "out");
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "path-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn restored_blob_prefix_is_checked_against_the_older_post_hash() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"old", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let first = s.events.len();
+    std::fs::write(s.p("f"), b"drift").unwrap();
+    let expected = s.snapshot();
+    append_with_pre_size(&mut s, b"+");
+    let second = s.events.len();
+    s.write("f", b"later overwrite");
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        let reports = undo_commands(&s, &[first, second], dry_run);
+        assert!(
+            reports
+                .iter()
+                .flat_map(|r| &r.records)
+                .any(|r| r.outcome_kind == OutcomeKind::ConflictHard),
+            "{reports:#?}"
+        );
+        assert_eq!(
+            s.snapshot(),
+            if dry_run {
+                post.clone()
+            } else {
+                expected.clone()
+            }
+        );
+    }
+}
+
+#[test]
+fn short_append_source_refuses_before_the_newer_command_runs() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"before", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    s.write("newer", b"newer");
+    std::fs::write(s.p("f"), b"z").unwrap();
+    let post = s.snapshot();
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn excluded_unreadable_path_does_not_block_the_selected_undo() {
+    use crate::orchestrator::{UndoOptions, compile_paths_filter, run_undo_request};
+
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.write("d/unrelated", b"x");
+    s.write("chosen", b"y");
+    let dir = s.p("d");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::symlink_metadata(s.p("d/unrelated")).is_ok() {
+        return; // Requires an unprivileged filesystem probe.
+    }
+
+    let run = |patterns: &[String], dry_run| {
+        run_undo_request(
+            [(command_record(), s.events.clone())],
+            &s.store,
+            &s.blobs,
+            &LiveStateProbe::new(),
+            |_| FileExecutor::new(&s.blobs),
+            &UndoOptions {
+                dry_run,
+                paths_filter: compile_paths_filter(patterns).unwrap(),
+                ..Default::default()
+            },
+        )
+    };
+
+    for dry_run in [true, false] {
+        let all_paths = run(&[], dry_run);
+        assert_request_refused(&all_paths, "path-unverified");
+        assert!(s.p("chosen").exists());
+
+        let reports = run(&["**/chosen".into()], dry_run);
+        assert_eq!(s.p("chosen").exists(), dry_run);
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(reports[0].fully_applied(), "{reports:#?}");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(std::fs::read(s.p("d/unrelated")).unwrap(), b"x");
+}
+
+fn replace_outside_journal(s: &mut Sim, bytes: &[u8]) {
+    s.seed_file("temp", bytes, 0o644);
+    std::fs::rename(s.p("temp"), s.p("f")).unwrap();
+}
+
+#[test]
+fn renamed_replacement_with_different_content_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"original", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"drift");
+    s.mv("f", "out");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "post-content-mismatch");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn unreadable_replacement_refuses_before_restoring_permissions() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"original", 0o644);
+    write_with_post_hash(&mut s, b"after");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"drift");
+    change_mode(&mut s, "f", 0);
+    let path = s.p("f");
+    let access = std::fs::read(&path);
+    if access.is_ok() {
+        return; // Requires an unprivileged filesystem probe.
+    }
+    assert_eq!(
+        access.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    for dry_run in [true, false] {
+        let reports = undo_two(&s, split, dry_run);
+        let mode = std::fs::metadata(&path).unwrap().mode() & 0o7777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_request_refused(&reports, "path-unverified");
+        assert_eq!(mode, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"drift");
+        if dry_run {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+    }
+}
+
+fn assert_append_replacement_refused(directory: bool) {
+    let mut s = Sim::new();
+    s.seed_file("f", b"x", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    s.write("newer", b"x");
+    if directory {
+        std::fs::remove_file(s.p("f")).unwrap();
+        s.seed_dir("f", 0o755);
+    } else {
+        replace_outside_journal(&mut s, b"unrelated");
+    }
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn append_target_replaced_with_a_directory_refuses_before_dispatch() {
+    assert_append_replacement_refused(true);
+}
+
+#[test]
+fn append_target_replaced_with_another_inode_refuses_before_dispatch() {
+    assert_append_replacement_refused(false);
+}
+
+#[test]
+fn projected_append_source_from_an_unrelated_inode_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_file("f", b"x", 0o644);
+    append_with_pre_size(&mut s, b"+");
+    let split = s.events.len();
+    replace_outside_journal(&mut s, b"unrelated");
+    s.write("f", b"newer write");
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "append-source-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
+}
+
+#[test]
+fn dangling_symlink_parent_refuses_before_dispatch() {
+    let mut s = Sim::new();
+    s.seed_dir("d", 0o755);
+    s.seed_file("d/f", b"x", 0o644);
+    std::os::unix::fs::symlink("d", s.p("link")).unwrap();
+    s.mv("link/f", "out");
+    let split = s.events.len();
+    s.write("newer", b"x");
+    std::fs::remove_dir(s.p("d")).unwrap();
+    let post = s.snapshot();
+
+    for dry_run in [true, false] {
+        assert_request_refused(&undo_two(&s, split, dry_run), "path-unverified");
+        assert_eq!(s.snapshot(), post);
+    }
 }

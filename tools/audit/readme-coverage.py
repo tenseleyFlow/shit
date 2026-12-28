@@ -29,6 +29,7 @@ WORKFLOW = os.path.join(ROOT, ".github", "workflows", "dr-smoke.yml")
 # an error: add a pattern here rather than letting it land in a wrong row.
 FAMILIES = [
     ("Strict capture (opt-in loss-aware refusal)", r"^strict-"),
+    ("Undo refusal", r"^refusal-"),
     ("Refuse-list", r"^refuse-"),
     ("Git operations", r"^git-"),
     ("Shell state", r"^(cd|set-e|alias)-"),

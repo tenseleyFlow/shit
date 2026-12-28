@@ -1705,6 +1705,21 @@ jobs:
             /tmp/shit-smoke.*/shitd.log
             /tmp/shit-smoke.*/state/shit/log/
 
+  refusal-atomicity-linux:
+    name: refusal atomicity smoke (R10)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: install python3 + sqlite
+        run: sudo apt-get update && sudo apt-get install -y python3 sqlite3
+      - name: build binaries and shim
+        run: cargo build --release -p shitd -p shit -p shit-preload-shim
+      - name: run smoke
+        run: bash tests/smoke/refusal-atomicity-linux.sh
+
   strict-redirect-relative:
     # R3 slice D -- relative redirect targets resolve against the shell cwd.
     name: strict-redirect-relative smoke (R3D)
