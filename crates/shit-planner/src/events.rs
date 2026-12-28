@@ -112,7 +112,7 @@ pub enum FilePreImageSource {
     /// `BaselineCachePromote`.
     EsAuthPreMutation,
     /// The captured bytes came from a mid-command intercept (LSM
-    /// fanotify-perm, LD_PRELOAD shim, kqueue post-hoc). The
+    /// fanotify-perm, older LD_PRELOAD or kqueue recordings). The
     /// classifier treats these conservatively — they may be
     /// pre-command or in-command, the planner can't tell from the
     /// capture alone.
@@ -147,6 +147,12 @@ pub enum FilePreImageSource {
     /// placeholder. The planner restores xattrs from it and never
     /// restores bytes.
     ShimXattrPreMutation,
+    /// A FreeBSD kqueue write notification supplied post-write bytes.
+    /// The daemon records the parent only if it can still verify the
+    /// regular entry and its parent when it receives the image.
+    KqueuePostWrite { parent: Option<InodeRef> },
+    /// Pre-command baseline bytes promoted by a FreeBSD kqueue delete notification.
+    KqueueDeleteBaseline { parent: Option<InodeRef> },
 }
 
 /// L5: the `CaptureRefused` class for a refusal about a whole command
@@ -186,7 +192,9 @@ impl FilePreImageSource {
     pub fn is_trusted_pre_mutation(&self) -> bool {
         matches!(
             self,
-            FilePreImageSource::BaselineCachePromote | FilePreImageSource::EsAuthPreMutation
+            FilePreImageSource::BaselineCachePromote
+                | FilePreImageSource::EsAuthPreMutation
+                | FilePreImageSource::KqueueDeleteBaseline { .. }
         )
     }
 }
@@ -468,7 +476,17 @@ pub enum CaptureEventKind {
         errno: i32,
         source: InodeRef,
     },
+    EntryEvidence(shit_proto::entry_evidence::Fact<EvidencePath>),
+    /// Producer observation tied to the exact pre-image row it describes.
+    FilePreImageObservation {
+        image: EventId,
+        observed: shit_proto::entry_evidence::ImageObservation,
+    },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EvidencePath(#[serde(with = "crate::path_bytes")] pub PathBuf);
 
 /// Mirror of [`shit_proto::DbEngineWire`] on the planner side so
 /// events can serialize without dragging the wire crate into the

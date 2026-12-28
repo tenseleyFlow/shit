@@ -141,6 +141,10 @@ core::arch::global_asm!(
 );
 
 pub mod dispatch;
+#[cfg(unix)]
+mod entry_note;
+#[cfg(target_os = "freebsd")]
+mod freebsd_creators;
 pub mod install_config;
 pub mod install_pattern;
 pub mod prefix_match;
@@ -473,7 +477,7 @@ mod next {
 
     /// L5 — cached `dlsym(RTLD_NEXT, name)` for interposers kept outside
     /// this module; 0 when absent.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn lookup(cache: &'static OnceLock<usize>, name: &'static [u8]) -> usize {
         *cache.get_or_init(|| unsafe { dlsym_next(name) })
     }
@@ -502,9 +506,11 @@ mod next {
     target_os = "macos",
 ))]
 mod policy {
-    //! Pre-mutation notification policy. Stage 1 (this revision):
-    //! only the kill-switch lives here. The UDS notification client
-    //! lands in S24.D.2.
+    //! Pre-mutation notification policy and shim journal client.
+
+    use super::entry_note;
+    use shit_proto::entry_evidence::{Observation, Operation, Phase, State};
+    use shit_proto::wire_path::{decode as decode_path, encode as encode_path};
 
     use std::sync::OnceLock;
 
@@ -733,7 +739,7 @@ mod policy {
         canon: fn(&str) -> Result<String, CanonicalizeError>,
     ) -> AtResolution {
         let joined = join_at_path(dirfd, path);
-        if !joined.starts_with('/') && dirfd != libc::AT_FDCWD {
+        if !decode_path(&joined).is_absolute() && dirfd != libc::AT_FDCWD {
             return AtResolution::Failed(
                 path.to_string(),
                 shit_proto::ShimFailure::CanonicalizeFailed {
@@ -1006,17 +1012,60 @@ mod policy {
         if IN_NOTIFY.with(|f| f.replace(true)) {
             return None;
         }
+        let mut from = entry_note::lookup(from_abs);
+        let mut to = entry_note::lookup(capture_path);
         let (pre_image, pre_stat, gap) = rename_destination(capture_path);
+        if let Some(target) = &mut to
+            && let State::Present(identity) = target.before
+            && !match identity.kind {
+                Some(shit_proto::FileKindWire::Regular) => pre_image.as_ref().is_some_and(|pre| {
+                    identity
+                        .id
+                        .is_some_and(|id| id.dev == pre.dev && id.inode == pre.inode)
+                }),
+                Some(shit_proto::FileKindWire::Symlink) => pre_stat.as_ref().is_some_and(|stat| {
+                    identity
+                        .id
+                        .is_some_and(|id| id.dev == stat.dev && id.inode == stat.inode)
+                }),
+                Some(shit_proto::FileKindWire::Directory) => true,
+                _ => false,
+            }
+        {
+            target.before = State::Unknown;
+        }
+        if let Some(target) = &mut to
+            && (pre_image.is_some() || pre_stat.is_some() || gap.is_some())
+            && target.before == State::Absent
+        {
+            target.before = State::Unknown;
+        }
+        if failure.is_some() {
+            from = None;
+            to = None;
+        }
         let extras = collect_recursive_pre_images(from_abs);
         // L5 (PR B): one id per call, on the pre-call note and on the
         // outcome sent after the call, with the source's inode before it.
         let call_id = next_call_id();
+        let mut obs = entry_note::observation(
+            Operation::Rename,
+            Phase::Before,
+            None,
+            None,
+            Some(call_id),
+            0,
+        );
+        obs.from = from;
+        obs.to = to;
         let source = lstat_identity(from_abs).map_or((0, 0), |st| (st.dev, st.inode));
         let mut pending = PendingRename {
             syscall,
             arg: arg.to_string(),
             call_id,
             source,
+            obs,
+            begin_ns: None,
             held: None,
         };
         // Review of #232 round 2, item 5: a rename over a symlink is
@@ -1029,6 +1078,7 @@ mod policy {
                 failure,
                 pre_stat,
             });
+            pending.begin_ns = entry_note::monotonic_ns();
             return Some(pending);
         }
         // #222: the wire arg stays `from\tto` for the whole rename
@@ -1041,11 +1091,18 @@ mod policy {
             (Some(f), Some(g)) => (Some(f), Some(g)),
             (f, g) => (f.or(g), None),
         };
-        let with_id = || NoteExtra {
-            call_id,
-            ..NoteExtra::default()
-        };
-        let _ = try_notify_full(syscall, arg, pre_image, extras, failure, with_id());
+        let _ = try_notify_full(
+            syscall,
+            arg,
+            pre_image,
+            extras,
+            failure,
+            NoteExtra {
+                call_id,
+                obs: Some(Box::new(pending.obs.clone())),
+                ..NoteExtra::default()
+            },
+        );
         if let Some(g) = second_gap {
             let _ = try_notify_full(
                 "capture_gap",
@@ -1053,10 +1110,11 @@ mod policy {
                 None,
                 Vec::new(),
                 Some(g),
-                with_id(),
+                NoteExtra::default(),
             );
         }
         IN_NOTIFY.with(|f| f.set(false));
+        pending.begin_ns = entry_note::monotonic_ns();
         Some(pending)
     }
 
@@ -1075,9 +1133,18 @@ mod policy {
         call_id: u64,
         /// `(dev, inode)` of `from` before the call; `(0, 0)` if unknown.
         source: (u64, u64),
+        obs: Observation<String>,
+        begin_ns: Option<u64>,
         /// A rename over a symlink, whose note waits for the call's
         /// success.
         held: Option<HeldRename>,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn rename_flags(pending: &mut Option<PendingRename>, flags: libc::c_uint) {
+        if let Some(pending) = pending {
+            pending.obs.flags = u64::from(flags);
+        }
     }
 
     struct HeldRename {
@@ -1106,6 +1173,7 @@ mod policy {
                 .raw_os_error()
                 .unwrap_or(libc::EIO)
         };
+        let end_ns = entry_note::monotonic_ns();
         with_saved_errno(|| {
             if errno == 0
                 && let Some(h) = p.held
@@ -1119,6 +1187,7 @@ mod policy {
                     NoteExtra {
                         pre_stat: h.pre_stat,
                         call_id: p.call_id,
+                        obs: Some(Box::new(p.obs.clone())),
                         ..NoteExtra::default()
                     },
                 );
@@ -1136,7 +1205,9 @@ mod policy {
                         source_dev: p.source.0,
                         source_inode: p.source.1,
                     }),
-                    no_ack: true,
+                    obs: Some(Box::new(entry_note::finish_rename(
+                        p.obs, p.begin_ns, end_ns, errno,
+                    ))),
                     ..NoteExtra::default()
                 },
             );
@@ -1159,7 +1230,7 @@ mod policy {
         Option<shit_proto::ShimStat>,
         Option<shit_proto::ShimFailure>,
     ) {
-        let Ok(m) = std::fs::symlink_metadata(to) else {
+        let Ok(m) = std::fs::symlink_metadata(decode_path(to)) else {
             return (None, None, None);
         };
         let ft = m.file_type();
@@ -1208,7 +1279,7 @@ mod policy {
 
     pub(super) fn lstat_identity(path: &str) -> Option<shit_proto::ShimStat> {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path)
+        std::fs::symlink_metadata(decode_path(path))
             .ok()
             .map(|m| shit_proto::ShimStat {
                 dev: m.dev(),
@@ -1217,9 +1288,9 @@ mod policy {
                 link_target: m
                     .file_type()
                     .is_symlink()
-                    .then(|| std::fs::read_link(path).ok())
+                    .then(|| std::fs::read_link(decode_path(path)).ok())
                     .flatten()
-                    .map(|t| t.to_string_lossy().into_owned()),
+                    .map(|p| p.to_string_lossy().into_owned()),
             })
     }
 
@@ -1246,10 +1317,10 @@ mod policy {
     /// pre-images aren't a `RestoreContent`-shaped fix).
     fn collect_recursive_pre_images(from_abs: &str) -> Vec<shit_proto::ShimPreImage> {
         use std::os::unix::fs::MetadataExt;
-        use std::path::{Path, PathBuf};
+        use std::path::PathBuf;
 
-        let p = Path::new(from_abs);
-        let Ok(meta) = std::fs::symlink_metadata(p) else {
+        let p = decode_path(from_abs);
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
             return Vec::new();
         };
         if !meta.is_dir() {
@@ -1260,7 +1331,7 @@ mod policy {
         let mut total_bytes: u64 = 0;
         // Depth-first walk. (Depth bound keeps a path explosion
         // contained; file/byte caps catch fan-out separately.)
-        let mut stack: Vec<(PathBuf, usize)> = vec![(p.to_path_buf(), 0)];
+        let mut stack: Vec<(PathBuf, usize)> = vec![(p, 0)];
         while let Some((dir, depth)) = stack.pop() {
             if depth > RECURSIVE_MAX_DEPTH {
                 continue;
@@ -1295,13 +1366,11 @@ mod policy {
                 if total_bytes.saturating_add(size) > RECURSIVE_MAX_BYTES {
                     return out;
                 }
-                let Some(s) = path.to_str() else {
-                    continue;
-                };
-                if should_skip_path(s) {
+                let s = encode_path(&path);
+                if should_skip_path(&s) {
                     continue;
                 }
-                if let Some(pre) = capture_pre_image(s) {
+                if let Some(pre) = capture_pre_image(&s) {
                     total_bytes = total_bytes.saturating_add(pre.bytes.len() as u64);
                     out.push(pre);
                 }
@@ -1396,36 +1465,47 @@ mod policy {
             // The planner restores this record's metadata, flags
             // included, so it must hold the file's real st_flags.
             flags: read_st_flags(resolved, false).unwrap_or(0),
+            observed: None,
         }
     }
 
-    // macOS create-only wrappers use `notify_create_resolved` so they can
-    // preserve the dirfd-resolved path and its structured AU10 failure.
-    // Linux/BSD still call this canonicalizing form.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn notify_create(syscall: &'static str, path: &str) {
-        if should_skip_path(path) {
-            return;
+    /// Resolve a path-taking `*at` create's target against its dirfd, before
+    /// the syscall, through the shared `*at` resolver (M3, #231): the
+    /// existing parent is canonicalized and the final name is appended
+    /// lexically. Resolving the final name after success would introduce a
+    /// race: another thread could replace it with a symlink before
+    /// `canonicalize`, misattributing the Create.
+    ///
+    /// A relative name under a real dirfd that the shim cannot resolve
+    /// fails closed with AU10's marker, as does any other resolution failure:
+    /// the daemon then journals the partial Create and a refusal instead of
+    /// silently losing a successful mutation. A missing parent means the
+    /// call should fail; if it succeeds anyway the parent appeared in
+    /// between, and the Create is reported with the marker.
+    pub(super) fn resolve_created_path_at(
+        dirfd: libc::c_int,
+        path: &str,
+    ) -> (String, Option<shit_proto::ShimFailure>) {
+        match resolve_leaf_at_for_notify(dirfd, path, "path") {
+            AtResolution::Resolved(abs) => (abs, None),
+            AtResolution::Failed(raw, failure) => (raw, Some(failure)),
+            AtResolution::Nothing => {
+                // Keep the dirfd base: the joined path, not the bare name.
+                let joined = join_at_path(dirfd, path);
+                (
+                    joined.clone(),
+                    Some(shit_proto::ShimFailure::CanonicalizeFailed {
+                        which_arg: "path".to_string(),
+                        attempted_path: joined,
+                        error_chain: "parent directory did not exist before the call".to_string(),
+                    }),
+                )
+            }
         }
-        // AU10 — canonicalize_or_raw returns the raw user-passed
-        // path on Err so the syscall keeps flowing; the failure is
-        // surfaced over the wire so the daemon can journal the
-        // capture incompleteness instead of silently mis-attributing
-        // the future unlink-inverse to a relative path.
-        let (abs, failure) = canonicalize_or_raw(path, "path");
-        if should_skip_path(&abs) {
-            return;
-        }
-        notify_inner_with_failure(syscall, &abs, None, failure, false);
     }
 
-    /// macOS create-only interposers resolve the canonical parent + lexical
-    /// basename before calling libc, then notify only after libc succeeds.
-    /// Trust that already-absolute destination here: canonicalizing the final
-    /// name post-syscall could follow a replacement raced in by another thread
-    /// and journal an inverse for the wrong path.
-    /// The Linux `mkdir`/`mkdirat` interposers (L5) use it the same way.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// The parent was resolved before creation. Keep the final component
+    /// lexical even if another thread has since replaced it with a symlink.
     pub(super) fn notify_create_resolved(
         syscall: &'static str,
         path: &str,
@@ -1435,6 +1515,59 @@ mod policy {
             return;
         }
         notify_inner_with_failure(syscall, path, None, failure, false);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn mkdir_create(
+        syscall: &'static str,
+        dirfd: libc::c_int,
+        path: &str,
+        call: impl FnOnce() -> libc::c_int,
+    ) -> libc::c_int {
+        if idle(path) {
+            return call();
+        }
+        let (path, failure) = with_saved_errno(|| resolve_created_path_at(dirfd, path));
+        let before = failure
+            .is_none()
+            .then(|| entry_note::lookup(&path))
+            .flatten();
+        let begin = entry_note::monotonic_ns();
+        let rc = call();
+        if rc == 0 {
+            notify_created_directory(syscall, PendingCreate { path, gap: failure }, before, begin);
+        }
+        rc
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    fn notify_created_directory(
+        syscall: &'static str,
+        created: PendingCreate,
+        before: Option<shit_proto::entry_evidence::Endpoint<String>>,
+        begin: Option<u64>,
+    ) {
+        let end = entry_note::monotonic_ns();
+        with_saved_errno(|| {
+            if should_skip_path(&created.path) || IN_NOTIFY.with(|f| f.replace(true)) {
+                return;
+            }
+            let obs = before.and_then(|before| {
+                entry_note::finish_birth(Operation::Mkdir, before, None, begin, end, 0)
+            });
+            let _ = try_notify_full(
+                syscall,
+                &created.path,
+                None,
+                Vec::new(),
+                created.gap,
+                NoteExtra {
+                    obs: obs.map(Box::new),
+                    ..NoteExtra::default()
+                },
+            );
+            IN_NOTIFY.with(|f| f.set(false));
+        });
     }
 
     /// L5 — an `rmdir(2)` (or `unlinkat(AT_REMOVEDIR)`) resolved and
@@ -1583,6 +1716,69 @@ mod policy {
         gap: Option<shit_proto::ShimFailure>,
     }
 
+    #[cfg(target_os = "freebsd")]
+    pub(super) struct GeneratedEntry {
+        parent: Option<shit_proto::entry_evidence::Id>,
+        begin: Option<u64>,
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub(super) fn generated_entry_begin(template: &str) -> Option<GeneratedEntry> {
+        if idle(template) {
+            return None;
+        }
+        let (path, failure) = entry_or_raw(template, "template");
+        if should_skip_path(&path) {
+            return None;
+        }
+        let parent = failure
+            .is_none()
+            .then(|| entry_note::parent_at(&decode_path(&path)))
+            .flatten();
+        Some(GeneratedEntry {
+            parent,
+            begin: entry_note::monotonic_ns(),
+        })
+    }
+
+    #[cfg(target_os = "freebsd")]
+    impl GeneratedEntry {
+        fn resolve(
+            self,
+            actual: &str,
+        ) -> (
+            PendingCreate,
+            Option<shit_proto::entry_evidence::Endpoint<String>>,
+            Option<u64>,
+        ) {
+            let (path, failure) = entry_or_raw(actual, "path");
+            // libc selected this name in a successful exclusive create. The
+            // absence comes from that call, and the parent comes from the
+            // template before libc ran. finish_birth checks the result.
+            let before = self
+                .parent
+                .map(|parent| shit_proto::entry_evidence::Endpoint {
+                    path: path.clone(),
+                    parent: Some(parent),
+                    before: State::Absent,
+                    after: State::Unknown,
+                });
+            (PendingCreate { path, gap: failure }, before, self.begin)
+        }
+
+        pub(super) fn file_created(self, actual: &str, fd: libc::c_int, flags: libc::c_int) {
+            let (created, before, begin) = self.resolve(actual);
+            if !should_skip_path(&created.path) {
+                write_open_end(Some(created), fd, before, begin, flags);
+            }
+        }
+
+        pub(super) fn directory_created(self, actual: &str) {
+            let (created, before, begin) = self.resolve(actual);
+            notify_created_directory("mkdir", created, before, begin);
+        }
+    }
+
     /// True for opens that can change a file's bytes or create it.
     /// `O_TMPFILE` creates no name (a later `linkat` is its own event).
     pub fn is_write_open(flags: libc::c_int) -> bool {
@@ -1670,15 +1866,15 @@ mod policy {
             return call(flags);
         };
         if pending.gap.is_some() || flags & libc::O_EXCL != 0 {
-            let rc = call(flags);
-            write_open_end(Some(pending), rc);
-            return rc;
+            return finish_creating_open(pending, flags, call);
         }
         #[cfg(test)]
         test_capture::run_before_create();
+        let before = with_saved_errno(|| entry_note::lookup(&pending.path));
+        let begin = entry_note::monotonic_ns();
         let rc = call(flags | libc::O_EXCL);
         if rc >= 0 {
-            write_open_end(Some(pending), rc);
+            write_open_end(Some(pending), rc, before, begin, flags | libc::O_EXCL);
             return rc;
         }
         if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
@@ -1693,7 +1889,25 @@ mod policy {
                 p
             });
         let rc = call(flags);
-        write_open_end(again, rc);
+        write_open_end(again, rc, None, None, flags);
+        rc
+    }
+
+    fn finish_creating_open(
+        pending: PendingCreate,
+        flags: libc::c_int,
+        call: impl Fn(libc::c_int) -> libc::c_int,
+    ) -> libc::c_int {
+        let before = with_saved_errno(|| {
+            if pending.gap.is_none() && flags & libc::O_EXCL != 0 {
+                entry_note::lookup(&pending.path)
+            } else {
+                None
+            }
+        });
+        let begin = entry_note::monotonic_ns();
+        let rc = call(flags);
+        write_open_end(Some(pending), rc, before, begin, flags);
         rc
     }
 
@@ -1716,17 +1930,17 @@ mod policy {
         // would read whatever the cwd holds under that name, so it is
         // never touched: a successful call is reported with the marker
         // and the raw name, whatever the target turns out to be.
-        if failure.is_some() && !abs.starts_with('/') {
+        if failure.is_some() && !decode_path(&abs).is_absolute() {
             return Some(PendingCreate {
                 path: abs,
                 gap: failure,
             });
         }
         // One lstat; the target is stat'ed only through a symlink.
-        let existing = match std::fs::symlink_metadata(&abs) {
+        let existing = match std::fs::symlink_metadata(decode_path(&abs)) {
             // A symlink under O_NOFOLLOW: the open fails with ELOOP.
             Ok(l) if l.file_type().is_symlink() && nofollow => return None,
-            Ok(l) if l.file_type().is_symlink() => std::fs::metadata(&abs).ok(),
+            Ok(l) if l.file_type().is_symlink() => std::fs::metadata(decode_path(&abs)).ok(),
             Ok(l) => Some(l),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return creates.then_some(PendingCreate {
@@ -1758,17 +1972,50 @@ mod policy {
     /// After a write-capable open: a Create for a target that was absent
     /// before and now exists because the call succeeded. Leaves errno as
     /// the call set it.
-    fn write_open_end(pending: Option<PendingCreate>, rc: libc::c_int) {
+    fn write_open_end(
+        pending: Option<PendingCreate>,
+        rc: libc::c_int,
+        before: Option<shit_proto::entry_evidence::Endpoint<String>>,
+        begin: Option<u64>,
+        flags: libc::c_int,
+    ) {
         let Some(p) = pending else {
             return;
         };
-        if rc < 0 {
+        if rc < 0 || IN_NOTIFY.with(|f| f.replace(true)) {
             return;
         }
-        with_saved_errno(|| match p.gap {
-            None => notify_inner_with_failure("open_create", &p.path, None, None, false),
-            Some(f) => notify_inner_with_failure("open", &p.path, None, Some(f), false),
+        with_saved_errno(|| {
+            let end = entry_note::monotonic_ns();
+            let obs = before.and_then(|before| {
+                let identity = entry_note::fd_identity(rc)?;
+                entry_note::finish_birth(
+                    Operation::Create,
+                    before,
+                    Some(identity),
+                    begin,
+                    end,
+                    flags as u64,
+                )
+            });
+            let symbol = if p.gap.is_none() {
+                "open_create"
+            } else {
+                "open"
+            };
+            let _ = try_notify_full(
+                symbol,
+                &p.path,
+                None,
+                Vec::new(),
+                p.gap,
+                NoteExtra {
+                    obs: obs.map(Box::new),
+                    ..NoteExtra::default()
+                },
+            );
         });
+        IN_NOTIFY.with(|f| f.set(false));
     }
 
     /// L5 — `truncate(2)` on a path: capture the existing file, or send
@@ -1839,10 +2086,10 @@ mod policy {
     /// "write" there is a runtime config knob, not a file mutation
     /// we can or should undo.
     fn should_skip_path(path: &str) -> bool {
-        path.starts_with("/dev/")
-            || path == "/dev"
-            || path.starts_with("/proc/")
-            || path.starts_with("/sys/")
+        let path = decode_path(path);
+        ["/dev", "/proc", "/sys"]
+            .iter()
+            .any(|root| path.starts_with(root))
     }
 
     /// Resolve a directory fd to its path with `fcntl(F_GETPATH)`.
@@ -1900,15 +2147,13 @@ mod policy {
         target_os = "macos",
     ))]
     pub fn join_at_path(dirfd: libc::c_int, path: &str) -> String {
-        if path.starts_with('/') || dirfd == libc::AT_FDCWD {
+        if decode_path(path).is_absolute() || dirfd == libc::AT_FDCWD {
             return path.to_string();
         }
         #[cfg(target_os = "linux")]
         {
-            if let Ok(dir) = std::fs::read_link(format!("/proc/self/fd/{dirfd}"))
-                && let Some(s) = dir.join(path).to_str()
-            {
-                return s.to_string();
+            if let Ok(dir) = std::fs::read_link(format!("/proc/self/fd/{dirfd}")) {
+                return encode_path(dir.join(decode_path(path)));
             }
         }
         #[cfg(any(target_os = "freebsd", target_os = "macos"))]
@@ -1924,10 +2169,7 @@ mod policy {
     #[cfg(any(target_os = "freebsd", target_os = "macos"))]
     pub(super) fn join_with_dir(dir: Option<String>, path: &str) -> String {
         match dir {
-            Some(d) => std::path::Path::new(&d)
-                .join(path)
-                .to_str()
-                .map_or_else(|| path.to_string(), str::to_string),
+            Some(d) => encode_path(decode_path(&d).join(decode_path(path))),
             None => path.to_string(),
         }
     }
@@ -1980,13 +2222,14 @@ mod policy {
     /// `path.to_string()` fallback at the bottom of the original
     /// implementation.
     pub(super) fn canonical_path(path: &str) -> Result<String, CanonicalizeError> {
-        use std::path::{Path, PathBuf};
+        use std::path::PathBuf;
 
         // Direct canonicalize. When this succeeds the path exists
         // on disk and we get the symlink-resolved absolute form.
-        let direct_err = match std::fs::canonicalize(path) {
+        let decoded = decode_path(path);
+        let direct_err = match std::fs::canonicalize(&decoded) {
             Ok(p) => {
-                return Ok(p.to_string_lossy().into_owned());
+                return Ok(encode_path(p));
             }
             Err(e) => e,
         };
@@ -1996,7 +2239,7 @@ mod policy {
         // and join the basename. `Path::new("gamma.txt").parent()`
         // returns `Some("")` — an empty path — not `Some(".")`,
         // so we have to treat empty-as-cwd explicitly.
-        let p = Path::new(path);
+        let p = decoded.as_path();
         let Some(name) = p.file_name() else {
             return Err(CanonicalizeError::NoFileName(path.to_string()));
         };
@@ -2006,7 +2249,7 @@ mod policy {
             None => return Err(CanonicalizeError::NoParent(path.to_string())),
         };
         match std::fs::canonicalize(&parent_in) {
-            Ok(parent_abs) => Ok(parent_abs.join(name).to_string_lossy().into_owned()),
+            Ok(parent_abs) => Ok(encode_path(parent_abs.join(name))),
             Err(parent_err) => Err(CanonicalizeError::PathAndParentBothFailed {
                 path: path.to_string(),
                 path_err: direct_err,
@@ -2049,12 +2292,14 @@ mod policy {
     /// `..`, or a trailing slash, names a directory through the path:
     /// those resolve fully, as [`canonical_path`].
     pub(super) fn canonical_parent_join(path: &str) -> Result<String, CanonicalizeError> {
-        use std::path::{Path, PathBuf};
-        let p = Path::new(path);
+        use std::path::PathBuf;
+        let decoded = decode_path(path);
+        let p = decoded.as_path();
         let (Some(name), Some(parent)) = (p.file_name(), p.parent()) else {
             return canonical_path(path);
         };
-        if path.ends_with('/') || path.ends_with("/.") || path == "." {
+        let bytes = decoded.as_os_str().as_encoded_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." {
             return canonical_path(path);
         }
         let parent_in = if parent.as_os_str().is_empty() {
@@ -2063,7 +2308,7 @@ mod policy {
             parent.to_path_buf()
         };
         match std::fs::canonicalize(&parent_in) {
-            Ok(parent_abs) => Ok(parent_abs.join(name).to_string_lossy().into_owned()),
+            Ok(parent_abs) => Ok(encode_path(parent_abs.join(name))),
             Err(parent_err) => Err(CanonicalizeError::PathAndParentBothFailed {
                 path: path.to_string(),
                 path_err: std::io::Error::new(
@@ -2195,16 +2440,44 @@ mod policy {
         path: &str,
         path_resolved: bool,
     ) -> Option<shit_proto::ShimPreImage> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.is_file() {
+        use shit_proto::entry_evidence::ImageObservation;
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let decoded = decode_path(path);
+        let begin = super::entry_note::monotonic_ns();
+        let on_path = std::fs::symlink_metadata(&decoded).ok()?;
+        if !on_path.is_file() || on_path.size() > shit_proto::SHIM_INLINE_PREIMAGE_CAP {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&decoded)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || (meta.dev(), meta.ino()) != (on_path.dev(), on_path.ino()) {
             return None;
         }
         let size = meta.size();
         if size > shit_proto::SHIM_INLINE_PREIMAGE_CAP {
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(shit_proto::SHIM_INLINE_PREIMAGE_CAP + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 != size {
+            return None;
+        }
+        let observed = begin
+            .zip(super::entry_note::monotonic_ns())
+            .map(|(begin_ns, end_ns)| ImageObservation {
+                clock: super::entry_note::clock(),
+                begin_ns,
+                end_ns,
+                links: meta.nlink(),
+            });
         // Resolve to an absolute path so the daemon sees the same
         // identity regardless of the caller's cwd. `canonicalize`
         // follows symlinks; we'd rather emit the path the user saw,
@@ -2212,9 +2485,9 @@ mod policy {
         let resolved = if path_resolved {
             path.to_string()
         } else {
-            std::fs::canonicalize(path)
+            std::fs::canonicalize(&decoded)
                 .ok()
-                .and_then(|p| p.to_str().map(str::to_string))
+                .map(encode_path)
                 .unwrap_or_else(|| path.to_string())
         };
         // M03.x.SETATTR — read BSD/macOS st_flags via raw libc::lstat.
@@ -2237,6 +2510,7 @@ mod policy {
             // build their own ShimPreImage with this set.
             xattr: None,
             flags,
+            observed,
         })
     }
 
@@ -2270,6 +2544,7 @@ mod policy {
             bytes: Vec::new(),
             xattr: None,
             flags,
+            observed: None,
         })
     }
 
@@ -2279,7 +2554,8 @@ mod policy {
     #[cfg(target_os = "macos")]
     fn read_st_flags(path: &str, follow: bool) -> Option<u32> {
         use std::ffi::CString;
-        let Ok(c) = CString::new(path) else {
+        let decoded = decode_path(path);
+        let Ok(c) = CString::new(decoded.as_os_str().as_encoded_bytes()) else {
             return None;
         };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2345,8 +2621,7 @@ mod policy {
         /// L5 (PR B): the rename call's id; 0 for other notes.
         call_id: u64,
         outcome: Option<shit_proto::ShimRenameOutcome>,
-        /// Nothing acts on this note's ack, so do not wait for it.
-        no_ack: bool,
+        obs: Option<Box<Observation<String>>>,
     }
 
     fn frame_error(e: shit_proto::EncodeError) -> std::io::Error {
@@ -2367,7 +2642,7 @@ mod policy {
             pre_stat,
             call_id,
             outcome,
-            no_ack,
+            obs,
         } = extra;
         use shit_proto::{ShimAck, ShimNotification, decode_frame, encode_shim_frame};
         use std::io::{Read, Write};
@@ -2388,6 +2663,7 @@ mod policy {
                 call_id,
                 outcome,
                 command_key: None,
+                obs,
             });
             return Ok(());
         }
@@ -2444,6 +2720,7 @@ mod policy {
             // R8 (#210): lets the daemon attribute this note after the
             // process has exited.
             command_key: crate::runtime::command_key(),
+            obs,
         };
         // L5: shim frames carry their own version byte
         // (`SHIM_WIRE_VERSION`) and the large cap. An encode failure is
@@ -2451,10 +2728,6 @@ mod policy {
         // (review round 2, item 7); anything else is a send failure.
         let frame = encode_shim_frame(&note).map_err(frame_error)?;
         stream.write_all(&frame)?;
-        if no_ack {
-            return Ok(());
-        }
-
         // Best-effort ack read. We don't actually act on the ack today
         // (Allow-always), but draining it lets the listener's per-conn
         // task observe a clean close. Errors here are non-fatal.
@@ -2578,7 +2851,7 @@ mod interposers {
         policy::write_open(
             "open",
             flags,
-            || policy::OpenTarget::Path(cstr_to_string(path)),
+            || policy::OpenTarget::Path(super::entry_note::wire_path(path)),
             |f| {
                 let real = next::real_open();
                 if next::is_zero(next::as_usize(real)) {
@@ -2645,7 +2918,7 @@ mod interposers {
         policy::write_open(
             "openat",
             flags,
-            || policy::OpenTarget::At(dirfd, cstr_to_string(path)),
+            || policy::OpenTarget::At(dirfd, super::entry_note::wire_path(path)),
             |f| {
                 let real = next::real_openat();
                 if next::is_zero(next::as_usize(real)) {
@@ -2671,8 +2944,8 @@ mod interposers {
         // at the source tmpfile path).
         let pending = policy::notify_rename_with_dst_preimage(
             "rename",
-            &cstr_to_string(from),
-            &cstr_to_string(to),
+            &super::entry_note::wire_path(from),
+            &super::entry_note::wire_path(to),
         );
         let real = next::real_rename();
         let rc = if next::is_zero(next::as_usize(real)) {
@@ -2701,8 +2974,8 @@ mod interposers {
         // absolute paths up-front. Without this, daemon-side path
         // equality against shim-recursive-walk FilePreImages fails
         // and the classifier can't reach atomic-replace.
-        let from_str = cstr_to_string(from);
-        let to_str = cstr_to_string(to);
+        let from_str = super::entry_note::wire_path(from);
+        let to_str = super::entry_note::wire_path(to);
         let pending = policy::notify_rename_at("renameat", fromfd, &from_str, tofd, &to_str);
         let real = next::real_renameat();
         let rc = if next::is_zero(next::as_usize(real)) {
@@ -2734,9 +3007,10 @@ mod interposers {
         flags: c_uint,
     ) -> c_int {
         // DR-CR-54.B: same dirfd→absolute resolution as renameat.
-        let from_str = cstr_to_string(from);
-        let to_str = cstr_to_string(to);
-        let pending = policy::notify_rename_at("renameat2", fromfd, &from_str, tofd, &to_str);
+        let from_str = super::entry_note::wire_path(from);
+        let to_str = super::entry_note::wire_path(to);
+        let mut pending = policy::notify_rename_at("renameat2", fromfd, &from_str, tofd, &to_str);
+        policy::rename_flags(&mut pending, flags);
         let real = next::real_renameat2();
         let rc = if next::is_zero(next::as_usize(real)) {
             // glibc < 2.28 had no `renameat2` wrapper; fall back
@@ -2750,6 +3024,25 @@ mod interposers {
             unsafe { real(fromfd, from, tofd, to, flags) }
         };
         policy::rename_end(pending, rc);
+        rc
+    }
+
+    fn create_path(
+        syscall: &'static str,
+        dirfd: c_int,
+        path: *const c_char,
+        call: impl FnOnce() -> c_int,
+    ) -> c_int {
+        let path = cstr_to_string(path);
+        if policy::idle(&path) {
+            return call();
+        }
+        let (path, failure) =
+            policy::with_saved_errno(|| policy::resolve_created_path_at(dirfd, &path));
+        let rc = call();
+        if rc == 0 {
+            policy::with_saved_errno(|| policy::notify_create_resolved(syscall, &path, failure));
+        }
         rc
     }
 
@@ -2767,12 +3060,14 @@ mod interposers {
     /// `path` must be a valid C string.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
-        policy::notify_create("mkfifo", &cstr_to_string(path));
-        let real = next::real_mkfifo();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::mkfifo(path, mode) };
-        }
-        unsafe { real(path, mode) }
+        create_path("mkfifo", libc::AT_FDCWD, path, || {
+            let real = next::real_mkfifo();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::mkfifo(path, mode) }
+            } else {
+                unsafe { real(path, mode) }
+            }
+        })
     }
 
     /// W09.10.1 — `mkfifoat(2)` interposer. Dirfd-relative variant.
@@ -2782,12 +3077,14 @@ mod interposers {
     /// `path` must be a valid C string.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
-        policy::notify_create("mkfifoat", &cstr_to_string(path));
-        let real = next::real_mkfifoat();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::mkfifoat(dirfd, path, mode) };
-        }
-        unsafe { real(dirfd, path, mode) }
+        create_path("mkfifoat", dirfd, path, || {
+            let real = next::real_mkfifoat();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::mkfifoat(dirfd, path, mode) }
+            } else {
+                unsafe { real(dirfd, path, mode) }
+            }
+        })
     }
 
     /// `link(2)` interposer — creates a new hardlink `new` pointing
@@ -2803,16 +3100,14 @@ mod interposers {
     /// `old` and `new` must be valid C strings.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn link(old: *const c_char, new: *const c_char) -> c_int {
-        // Notify with the NEW path — that's what the daemon's
-        // shim_listener TreeOp::Create handler expects (see
-        // shim_listener.rs::"link" | "linkat" arm). The old path
-        // is unchanged; we don't need to journal it.
-        policy::notify_create("link", &cstr_to_string(new));
-        let real = next::real_link();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::link(old, new) };
-        }
-        unsafe { real(old, new) }
+        create_path("link", libc::AT_FDCWD, new, || {
+            let real = next::real_link();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::link(old, new) }
+            } else {
+                unsafe { real(old, new) }
+            }
+        })
     }
 
     /// `linkat(2)` interposer — dirfd-relative variant of `link(2)`.
@@ -2821,15 +3116,6 @@ mod interposers {
     /// is identical regardless of symlink-following semantics on
     /// the source: the destination is still a new directory entry
     /// whose inverse is `unlink(new)`.
-    ///
-    /// `newpath` may be relative to `newdirfd`. We pass it through
-    /// to `notify_create`, which canonicalizes via `realpath(3)`;
-    /// `realpath` fails on a not-yet-existing path so it falls
-    /// back to the raw string. For the common `newdirfd=AT_FDCWD`
-    /// case this yields a CWD-relative path that the daemon resolves
-    /// the same way; for the rare per-dirfd case the daemon's
-    /// `inode_of` falls through to the sentinel and the executor's
-    /// `unlink` reverse handles the missing-inode case fine.
     ///
     /// # Safety
     /// `oldpath` and `newpath` must be valid C strings.
@@ -2841,12 +3127,14 @@ mod interposers {
         newpath: *const c_char,
         flags: c_int,
     ) -> c_int {
-        policy::notify_create("linkat", &cstr_to_string(newpath));
-        let real = next::real_linkat();
-        if next::is_zero(next::as_usize(real)) {
-            return unsafe { libc::linkat(olddirfd, oldpath, newdirfd, newpath, flags) };
-        }
-        unsafe { real(olddirfd, oldpath, newdirfd, newpath, flags) }
+        create_path("linkat", newdirfd, newpath, || {
+            let real = next::real_linkat();
+            if next::is_zero(next::as_usize(real)) {
+                unsafe { libc::linkat(olddirfd, oldpath, newdirfd, newpath, flags) }
+            } else {
+                unsafe { real(olddirfd, oldpath, newdirfd, newpath, flags) }
+            }
+        })
     }
 
     // B10 — FreeBSD `extattr_*` xattr-mutation interposers. Mirrors
@@ -3202,6 +3490,35 @@ mod interposers {
 ))]
 mod tests {
     use std::ffi::CString;
+
+    #[test]
+    fn existing_regular_file_does_not_emit_fifo_create() {
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep");
+        std::fs::write(&keep, b"original").unwrap();
+        let absolute = CString::new(keep.to_str().unwrap()).unwrap();
+        let relative = CString::new("keep").unwrap();
+        let dir = std::fs::File::open(tmp.path()).unwrap();
+        let notes = super::policy::test_capture::capture(|| {
+            let rc = unsafe { super::interposers::mkfifo(absolute.as_ptr(), 0o600) };
+            assert_eq!(rc, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EEXIST)
+            );
+            let rc =
+                unsafe { super::interposers::mkfifoat(dir.as_raw_fd(), relative.as_ptr(), 0o600) };
+            assert_eq!(rc, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EEXIST)
+            );
+        });
+        assert!(notes.is_empty(), "{notes:#?}");
+        assert_eq!(std::fs::read(keep).unwrap(), b"original");
+    }
 
     /// `unlink` (the real interposed symbol) on a nonexistent path
     /// returns -1 with errno = ENOENT. This proves both that the

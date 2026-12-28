@@ -27,6 +27,12 @@ use std::process::Command;
 /// entries.
 const EXPECTED_VERSIONED_EXPORTS: &[(&str, &str)] = &[
     ("open", "FBSD_1.0"),
+    ("fopen", "FBSD_1.0"),
+    ("mkstemp", "FBSD_1.0"),
+    ("mkostemp", "FBSD_1.3"),
+    ("mkstemps", "FBSD_1.0"),
+    ("mkostemps", "FBSD_1.3"),
+    ("mkdtemp", "FBSD_1.0"),
     ("unlink", "FBSD_1.0"),
     ("rename", "FBSD_1.0"),
     ("truncate", "FBSD_1.0"),

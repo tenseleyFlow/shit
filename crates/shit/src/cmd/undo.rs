@@ -44,6 +44,11 @@ pub struct UndoArgs {
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 
+    /// Apply the available inverses even if some are refused. Reports what
+    /// stays undone and exits non-zero when any refusal remains.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub allow_partial: bool,
+
     /// How to handle conflicts (live state differs from captured state).
     /// `abort` halts at the first blocking conflict (default), `skip`
     /// records conflicts and keeps going, `force` applies over them
@@ -87,6 +92,7 @@ impl Default for UndoArgs {
         Self {
             steps: 1,
             dry_run: false,
+            allow_partial: false,
             on_conflict: ConflictPolicyArg::Abort,
             yes: false,
             raw: false,
@@ -141,13 +147,18 @@ pub fn run(args: UndoArgs) -> anyhow::Result<()> {
         ConflictPolicyArg::Skip => shit_proto::ConflictPolicyWire::Skip,
         ConflictPolicyArg::Force => shit_proto::ConflictPolicyWire::Force,
     };
-    let req = shit_proto::CtlRequest::Undo(shit_proto::UndoRequest {
+    let undo = shit_proto::UndoRequest {
         steps: args.steps,
         dry_run: args.dry_run,
         on_conflict: policy_wire,
         paths: args.paths.clone(),
         apply_shell_state: args.apply_shell_state,
-    });
+    };
+    let req = if args.allow_partial {
+        shit_proto::CtlRequest::UndoPartial(undo)
+    } else {
+        shit_proto::CtlRequest::Undo(undo)
+    };
 
     let ctl_path = args
         .ctl_sock
@@ -172,7 +183,11 @@ pub fn run(args: UndoArgs) -> anyhow::Result<()> {
             // confusing them with actionable problems.
             if !report.refusal_lines.is_empty() {
                 println!();
-                println!("Refused (out of scope for shit undo):");
+                if args.allow_partial {
+                    println!("Left undone (--allow-partial):");
+                } else {
+                    println!("Refused (out of scope for shit undo):");
+                }
                 for line in &report.refusal_lines {
                     println!("  {line}");
                 }
@@ -191,11 +206,10 @@ pub fn run(args: UndoArgs) -> anyhow::Result<()> {
             // something to happen. Exit non-zero so scripts can
             // see this state, but with a different message than
             // failed/conflicted (no remediation, no "fix this").
-            if report.ops_applied == 0
-                && report.ops_refused > 0
-                && report.ops_failed == 0
-                && report.ops_conflicted == 0
-            {
+            if report.ops_refused > 0 {
+                if report.ops_applied > 0 {
+                    return Err(anyhow::anyhow!("undo: {} refused", report.ops_refused));
+                }
                 return Err(anyhow::anyhow!(
                     "undo: nothing applicable — {} refused class(es) only",
                     report.ops_refused,

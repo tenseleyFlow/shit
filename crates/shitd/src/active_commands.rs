@@ -88,6 +88,25 @@ impl ActiveCommands {
         true
     }
 
+    /// Remove any commands whose shell closed the session without PostExec.
+    pub fn remove_session(&self, session: uuid::Uuid) -> Vec<CommandId> {
+        let Ok(mut stacks) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        stacks.retain(|_, stack| {
+            stack.retain(|command| {
+                if command.session != session {
+                    return true;
+                }
+                removed.push(*command);
+                false
+            });
+            !stack.is_empty()
+        });
+        removed
+    }
+
     /// Resolve the active command for an emitter pid. Walks the
     /// emitter's ancestor chain; the first ancestor with active
     /// commands is the owning shell. Returns the *most recent* of

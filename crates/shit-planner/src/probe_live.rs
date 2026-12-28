@@ -14,8 +14,10 @@
 //! user accepts the plan. Re-probing right before mutation is the
 //! authoritative answer.
 
+use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::inode::{BlobHash, InodeRef};
 use crate::metadata::FileMetadata;
@@ -32,10 +34,75 @@ impl LiveStateProbe {
 }
 
 impl StateProbe for LiveStateProbe {
-    fn stat(&self, path: &Path) -> Option<ProbeStat> {
-        use std::os::unix::fs::MetadataExt;
+    fn may_alias_paths(&self) -> bool {
+        true
+    }
 
-        let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(target_os = "linux")]
+    fn names_may_alias(&self, dir: &Path) -> bool {
+        !matches!(linux_casefold(dir), Ok(Some(false)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn same_missing_name(&self, dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
+        let casefold = linux_casefold(dir)?;
+        if casefold == Some(false) {
+            return Ok(first == second);
+        }
+        compare_names_on_volume(dir, first, second, |scratch| {
+            Ok(casefold == linux_casefold(scratch)?)
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn names_may_alias(&self, dir: &Path) -> bool {
+        !matches!(bsd_name_lookup(dir), Ok(BsdNameLookup::Bytewise))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn same_missing_name(&self, dir: &Path, first: &OsStr, second: &OsStr) -> io::Result<bool> {
+        if first == second {
+            return Ok(true);
+        }
+        match bsd_name_lookup(dir)? {
+            BsdNameLookup::Bytewise | BsdNameLookup::DefaultBytewise => Ok(false),
+            #[cfg(target_os = "macos")]
+            BsdNameLookup::AppleUnicode {
+                case_sensitive: Some(case_sensitive),
+            } if first.as_encoded_bytes().is_ascii() && second.as_encoded_bytes().is_ascii() => {
+                Ok(!case_sensitive
+                    && first
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(second.as_encoded_bytes()))
+            }
+            #[cfg(target_os = "macos")]
+            rules @ BsdNameLookup::AppleUnicode { .. } => {
+                // APFS and HFS+ apply volume-wide normalization rules.
+                // Let that volume look up the name without writing in the target tree.
+                compare_names_on_volume(dir, first, second, |scratch| {
+                    Ok(rules == bsd_name_lookup(scratch)?)
+                })
+            }
+            BsdNameLookup::OtherFolding => Err(io::Error::other(
+                "cannot compare absent names using this directory's filename lookup rules",
+            )),
+        }
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::read_link(path)
+    }
+
+    fn stat(&self, path: &Path) -> Option<ProbeStat> {
+        self.checked_stat(path).ok().flatten()
+    }
+
+    fn checked_stat(&self, path: &Path) -> io::Result<Option<ProbeStat>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if absent(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let inode = InodeRef::new(meta.dev(), meta.ino());
         // mtime: MetadataExt gives sec + nsec; combine into i128.
         let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
@@ -56,16 +123,182 @@ impl StateProbe for LiveStateProbe {
             acl: None,
             flags,
         };
-        Some(ProbeStat { inode, meta: fm })
+        Ok(Some(ProbeStat { inode, meta: fm }))
+    }
+
+    fn checked_parent_identity(&self, path: &Path) -> io::Result<Option<InodeRef>> {
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        match std::fs::metadata(parent) {
+            Ok(meta) => Ok(meta.is_dir().then(|| InodeRef::new(meta.dev(), meta.ino()))),
+            Err(err) if absent(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn content_hash(&self, path: &Path) -> Option<BlobHash> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        hash_file(path).ok()
+        self.checked_content_hash(path).ok().flatten()
     }
+
+    fn checked_content_hash(&self, path: &Path) -> io::Result<Option<BlobHash>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if absent(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_file() {
+            return Ok(None);
+        }
+        hash_file(path).map(Some)
+    }
+
+    fn content_hash_prefix(&self, path: &Path, bytes: u64) -> Option<BlobHash> {
+        self.checked_content_hash_prefix(path, bytes).ok().flatten()
+    }
+
+    fn checked_content_hash_prefix(&self, path: &Path, bytes: u64) -> io::Result<Option<BlobHash>> {
+        use std::io::Read;
+
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut prefix = io::BufReader::new(file).take(bytes);
+        let mut hasher = blake3::Hasher::new();
+        let read = io::copy(&mut prefix, &mut hasher)?;
+        Ok((read == bytes).then(|| BlobHash::from_bytes(*hasher.finalize().as_bytes())))
+    }
+}
+
+fn absent(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compare_names_on_volume(
+    dir: &Path,
+    first: &OsStr,
+    second: &OsStr,
+    same_rules: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let temp_root = std::env::temp_dir();
+    if std::fs::metadata(dir)?.dev() != std::fs::metadata(&temp_root)?.dev() {
+        return Err(io::Error::other(
+            "cannot compare absent aliases without private temporary storage on this filesystem",
+        ));
+    }
+    let scratch = tempfile::tempdir_in(temp_root)?;
+    if !same_rules(scratch.path())? {
+        return Err(io::Error::other(
+            "temporary directory has different filename lookup rules",
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(scratch.path().join(first))?;
+    match std::fs::symlink_metadata(scratch.path().join(second)) {
+        Ok(_) => Ok(true),
+        Err(err) if absent(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[derive(PartialEq, Eq)]
+enum BsdNameLookup {
+    Bytewise,
+    /// Use the case-sensitive default for missing names, while allowing
+    /// ordinary filesystem lookups to establish aliases of live names.
+    DefaultBytewise,
+    #[cfg(target_os = "macos")]
+    AppleUnicode {
+        case_sensitive: Option<bool>,
+    },
+    OtherFolding,
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn bsd_name_lookup(dir: &Path) -> io::Result<BsdNameLookup> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and info is writable statfs storage.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statfs succeeded and f_fstypename is a NUL-terminated string.
+    let info = unsafe { info.assume_init() };
+    let kind = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_bytes();
+
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: path is NUL-terminated and the query does not write through it.
+        let sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if matches!(kind, b"apfs" | b"hfs") {
+            // Both volumes can alias Unicode spellings, even with case
+            // sensitivity enabled. pathconf answers only the case question.
+            return Ok(BsdNameLookup::AppleUnicode {
+                case_sensitive: match sensitive {
+                    0 | 1 => Some(sensitive == 1),
+                    _ => None,
+                },
+            });
+        }
+        if sensitive == 0 {
+            return Ok(BsdNameLookup::OtherFolding);
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // FreeBSD 15 added this ABI constant. FreeBSD 14 and filesystems
+        // without support leave the rule unknown. UFS and default ZFS
+        // datasets use bytewise lookup. This query cannot report ZFS's
+        // independent normalization setting.
+        const PC_CASE_INSENSITIVE: libc::c_int = 70;
+        // SAFETY: path is NUL-terminated and the query does not write through it.
+        if unsafe { libc::pathconf(path.as_ptr(), PC_CASE_INSENSITIVE) } == 1 {
+            return Ok(BsdNameLookup::OtherFolding);
+        }
+    }
+    if matches!(kind, b"msdos" | b"msdosfs" | b"exfat") {
+        return Ok(BsdNameLookup::OtherFolding);
+    }
+    Ok(if kind == b"ufs" {
+        BsdNameLookup::Bytewise
+    } else {
+        BsdNameLookup::DefaultBytewise
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_casefold(dir: &Path) -> io::Result<Option<bool>> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(dir)?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: writable statfs buffer and a live directory descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatfs succeeded and populated the buffer.
+    let kind = unsafe { info.assume_init() }.f_type;
+    if kind != libc::EXT4_SUPER_MAGIC && kind != libc::F2FS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let mut flags: libc::c_int = 0;
+    // SAFETY: FS_IOC_GETFLAGS writes the inode flags into the supplied int.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+    Ok(Some(flags & FS_CASEFOLD_FL != 0))
 }
 
 /// M03.x.SETATTR — read BSD/macOS `st_flags` for the path. Linux has
@@ -114,6 +347,31 @@ mod tests {
         let p = LiveStateProbe::new();
         assert!(p.stat(Path::new("/no/such/path/shit-test")).is_none());
         assert!(!p.exists(Path::new("/no/such/path/shit-test")));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn compare_missing_names_in_the_target_filesystem_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let same = |first, second| {
+            LiveStateProbe.same_missing_name(dir.path(), OsStr::new(first), OsStr::new(second))
+        };
+        let modified = dir.path().metadata().unwrap().modified().unwrap();
+        assert!(same("Report", "Report").unwrap());
+        assert!(!same("Report", "Package").unwrap());
+        #[cfg(target_os = "freebsd")]
+        assert!(!same("Report", "report").unwrap());
+        assert_eq!(dir.path().metadata().unwrap().modified().unwrap(), modified);
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::write(dir.path().join("Report"), b"probe").unwrap();
+            let folds_case = dir.path().join("report").exists();
+            std::fs::remove_file(dir.path().join("Report")).unwrap();
+            let modified = dir.path().metadata().unwrap().modified().unwrap();
+            assert_eq!(same("Report", "report").unwrap(), folds_case);
+            assert_eq!(dir.path().metadata().unwrap().modified().unwrap(), modified);
+        }
+        assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]

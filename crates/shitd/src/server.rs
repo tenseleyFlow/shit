@@ -4,6 +4,7 @@ use crate::active_commands::ActiveCommands;
 use crate::config::ResolvedConfig;
 use crate::env_track::{self, EnvPreStash};
 use crate::helper_link::HelperLink;
+use crate::shim_listener::ShimDrain;
 use crate::stats::Stats;
 use shit_planner::{CommandId, CommandRecord, TimePoint};
 use shit_proto::{HookMessage, MAX_FRAME_SIZE, decode_frame};
@@ -35,7 +36,7 @@ const IDLE_TICK_MIN: Duration = Duration::from_millis(100);
 pub const UNWATCH_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Commands whose PostExec arrived but whose close barrier has not
-/// finished (helper flush pending, or finalization still running).
+/// finished (shim drain, helper flush or finalization still running).
 /// ctl handlers that read recent commands wait on this so a command
 /// that just ended is not missing from `shit undo` / `shit show`.
 #[derive(Default)]
@@ -89,15 +90,16 @@ impl ClosingCommands {
         // arrived before this ctl request may still be queued.
         tokio::task::yield_now().await;
         let targets = self.snapshot();
-        if targets.is_empty() {
-            return 0;
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
+        self.wait_for(&targets, tokio::time::Instant::now() + timeout)
+            .await
+    }
+
+    async fn wait_for(&self, targets: &[CommandId], deadline: tokio::time::Instant) -> usize {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.any_of(&targets) {
+            if !self.any_of(targets) {
                 return 0;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -151,6 +153,7 @@ pub async fn serve(
     watch_ready: Option<Arc<crate::watch_ready::WatchReadyMap>>,
     live_baseline: Arc<crate::baseline::LiveBaseline>,
     closing: Arc<ClosingCommands>,
+    shim_drain: ShimDrain,
     hook_tx: tokio::sync::mpsc::UnboundedSender<HookEnvelope>,
     mut hook_rx: tokio::sync::mpsc::UnboundedReceiver<HookEnvelope>,
 ) -> anyhow::Result<()> {
@@ -198,7 +201,7 @@ pub async fn serve(
     // One consumer for both transports (datagram socket and
     // `CtlRequest::Hook` via `hook_rx`), so every frame is handled by
     // `handle` on this task, in arrival order, with the same stats.
-    let dispatch = |msg: HookMessage, attempt: u8| {
+    let dispatch = async |msg: HookMessage, attempt: u8| {
         let started = std::time::Instant::now();
         if let Some(id) = needs_command_row(&msg)
             && !matches!(index.command_exists(id), Ok(true))
@@ -228,7 +231,9 @@ pub async fn serve(
             &active,
             helper_link.as_deref(),
             &close_ctx,
-        );
+            Some(&shim_drain),
+        )
+        .await;
         stats.note_hook_latency_us(started.elapsed().as_micros() as u64);
     };
 
@@ -237,7 +242,7 @@ pub async fn serve(
             res = sock.recv_from(&mut buf) => {
                 match res {
                     Ok((n, _peer)) => match decode_frame::<HookMessage>(&buf[..n]) {
-                        Ok(msg) => dispatch(msg, 0),
+                        Ok(msg) => dispatch(msg, 0).await,
                         Err(e) => {
                             stats.note_decode_error();
                             warn!(err = %e, len = n, "decode failed");
@@ -246,7 +251,7 @@ pub async fn serve(
                     Err(e) => warn!(err = %e, "recv_from failed"),
                 }
             }
-            Some((msg, attempt)) = hook_rx.recv() => dispatch(msg, attempt),
+            Some((msg, attempt)) = hook_rx.recv() => dispatch(msg, attempt).await,
             _ = tokio::time::sleep(tick) => {
                 if idle_disabled { continue; }
                 let idle = stats.idle_for();
@@ -296,6 +301,37 @@ fn strict_close_refusal(
     None
 }
 
+fn journal_closed_entry_evidence(
+    ctx: &CloseCtx,
+    command: CommandId,
+    facts: crate::helper_link::EntryFacts,
+) {
+    if facts.is_empty()
+        || !ctx
+            .watch_ready
+            .as_ref()
+            .is_some_and(|map| map.wait_was_observed(command))
+    {
+        return;
+    }
+    use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId, EvidencePath};
+    let events: Vec<_> = facts
+        .into_iter()
+        .map(|fact| CaptureEvent {
+            id: EventId(0),
+            command,
+            ts: next_ts(),
+            partial: false,
+            kind: CaptureEventKind::EntryEvidence(
+                fact.map_paths(|path| EvidencePath(shit_proto::wire_path::decode(&path))),
+            ),
+        })
+        .collect();
+    if let Err(err) = ctx.index.put_event_batch(&events) {
+        warn!(%command, %err, "could not journal command close evidence");
+    }
+}
+
 /// Second half of PostExec: runs once the helper flushed (or the
 /// barrier failed). Writes `ended_at` + exit code and releases readers
 /// waiting in [`ClosingCommands`].
@@ -342,6 +378,69 @@ fn finalize_post_exec(
     ctx.closing.finish(command);
 }
 
+fn finish_session_close(
+    ctx: &CloseCtx,
+    session: uuid::Uuid,
+    at: TimePoint,
+    commands_without_post_exec: Vec<CommandId>,
+) {
+    let Some(link) = ctx.helper_link.clone() else {
+        close_session_row(&ctx.index, session, at);
+        return;
+    };
+    let post_exec_closes: Vec<_> = ctx
+        .closing
+        .snapshot()
+        .into_iter()
+        .filter(|command| command.session == session)
+        .collect();
+    if post_exec_closes.is_empty() && commands_without_post_exec.is_empty() {
+        close_session_row(&ctx.index, session, at);
+        return;
+    }
+    let pending_unwatches: Vec<_> = commands_without_post_exec
+        .into_iter()
+        .map(|command| (command, link.begin_unwatch_tree(command)))
+        .collect();
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        // Share one helper deadline across the whole session. Leave the
+        // hook consumer available to other sessions during the flush.
+        let deadline = tokio::time::Instant::now() + UNWATCH_FLUSH_TIMEOUT;
+        for (command, pending) in pending_unwatches {
+            let result = match pending {
+                Ok(pending) => {
+                    link.wait_unwatch(
+                        command,
+                        pending,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(facts) => journal_closed_entry_evidence(&ctx, command, facts),
+                Err(e) => warn!(%command, err = %e, "helper flush failed during session close"),
+            }
+            if let Some(map) = ctx.watch_ready.as_ref() {
+                map.forget(command);
+            }
+        }
+        let pending = ctx.closing.wait_for(&post_exec_closes, deadline).await;
+        if pending > 0 {
+            warn!(%session, pending, "command close was still pending at session close");
+        }
+        close_session_row(&ctx.index, session, at);
+    });
+}
+
+fn close_session_row(index: &Index, session: uuid::Uuid, at: TimePoint) {
+    if let Err(e) = index.close_session(session, at) {
+        warn!(err = %e, "close_session failed");
+    }
+}
+
 /// L5 (review of #232, item 1): record the root a kernel tier will watch
 /// for `command`, then send the WatchTree request. Recording first means
 /// a failure reply (WatchTreeFailed, or the no-tier observation) that the
@@ -374,7 +473,7 @@ fn needs_command_row(msg: &HookMessage) -> Option<CommandId> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle(
+async fn handle(
     msg: HookMessage,
     index: &Index,
     env_stash: &EnvPreStash,
@@ -383,6 +482,7 @@ fn handle(
     active: &ActiveCommands,
     helper_link: Option<&HelperLink>,
     close_ctx: &CloseCtx,
+    shim_drain: Option<&ShimDrain>,
 ) {
     let session = msg.session();
     let kind = msg.kind();
@@ -479,19 +579,20 @@ fn handle(
                     || link.send_request(&req),
                 );
             }
+            if let Some(shim) = shim_drain {
+                shim.pre_exec(command).await;
+            }
         }
         HookMessage::PostExec { seq, exit_code, .. } => {
             info!(%session, kind, seq, exit_code, "post-exec");
             let command = CommandId { session, seq: *seq };
-            // L5 (review round 5, item 2): shim notes timestamped before
-            // this frame were written under the watch, however late they
-            // are ingested.
-            close_ctx.live_baseline.close_command_watch(command, ts);
             // A replayed PostExec must not rewrite a finalized command or
             // judge its capture again.
-            let finalized = <Index as shit_planner::PlannerStore>::command_by_id(index, command)
-                .is_some_and(|existing| existing.ended_at.is_some());
-            if finalized {
+            let existing = <Index as shit_planner::PlannerStore>::command_by_id(index, command);
+            if existing
+                .as_ref()
+                .is_some_and(|record| record.ended_at.is_some())
+            {
                 warn!(%command, "ignoring PostExec for a command that already closed");
                 return;
             }
@@ -499,11 +600,21 @@ fn handle(
                 warn!(%command, "ignoring duplicate PostExec while close is pending");
                 return;
             }
-            // DR-25: drain the active map entry now that the command is
-            // closed. Tier events that arrive later no longer attribute.
-            if let Some(existing) =
-                <Index as shit_planner::PlannerStore>::command_by_id(index, command)
-            {
+            // Keep the active entry and kernel watch available until queued
+            // shim notes have resolved and journaled. A subsequent PreExec
+            // remains in the hook queue while this drain runs.
+            let shim_close = match shim_drain {
+                Some(shim) => Some(shim.drain(session, Some(*seq)).await),
+                None => None,
+            };
+            let shim_cut = next_ts();
+            close_ctx
+                .live_baseline
+                .close_command_watch(command, shim_cut);
+            if let Some(existing) = existing {
+                if let (Some(shim), Some(close)) = (shim_drain, &shim_close) {
+                    shim.seal(command, shim_cut, close);
+                }
                 active.remove(existing.pid, command);
                 // W09.21.1 — daemon-side xattr post-sweep. The helper
                 // can't observe xattr changes under cap_enter
@@ -521,6 +632,7 @@ fn handle(
                     index,
                 );
             }
+            drop(shim_close);
             // R3 close barrier: tell the helper to stop watching and wait
             // for its UnwatchTreeFlushed marker before writing ended_at.
             // Capture responses for this command that were already on the
@@ -534,10 +646,10 @@ fn handle(
                     let exit_code = *exit_code;
                     tokio::spawn(async move {
                         let barrier = match pending {
-                            Ok(pending) => {
-                                link.wait_unwatch(command, pending, UNWATCH_FLUSH_TIMEOUT)
-                                    .await
-                            }
+                            Ok(pending) => link
+                                .wait_unwatch(command, pending, UNWATCH_FLUSH_TIMEOUT)
+                                .await
+                                .map(|facts| journal_closed_entry_evidence(&ctx, command, facts)),
                             Err(e) => Err(e),
                         };
                         finalize_post_exec(&ctx, command, exit_code, ts, barrier);
@@ -617,10 +729,22 @@ fn handle(
         }
         HookMessage::SessionClose { .. } => {
             info!(%session, kind, "session close");
-            close_ctx.live_baseline.close_session_watches(session, ts);
-            if let Err(e) = index.close_session(session, ts) {
-                warn!(err = %e, "close_session failed");
+            let shim_close = match shim_drain {
+                Some(shim) => Some(shim.drain(session, None).await),
+                None => None,
+            };
+            let shim_cut = next_ts();
+            close_ctx
+                .live_baseline
+                .close_session_watches(session, shim_cut);
+            let commands_without_post_exec = active.remove_session(session);
+            for &command in &commands_without_post_exec {
+                if let (Some(shim), Some(close)) = (shim_drain, &shim_close) {
+                    shim.seal(command, shim_cut, close);
+                }
             }
+            drop(shim_close);
+            finish_session_close(close_ctx, session, ts, commands_without_post_exec);
         }
     }
     debug!(?msg, "decoded frame");
@@ -760,7 +884,9 @@ mod close_barrier_tests {
             &ActiveCommands::new(),
             Some(link.as_ref()),
             &ctx,
-        );
+            None,
+        )
+        .await;
         let swept = <Index as shit_planner::PlannerStore>::events_for_command(&index, cmd(30))
             .into_iter()
             .filter(|ev| {
@@ -781,7 +907,7 @@ mod close_barrier_tests {
         let dir = tempfile::tempdir().unwrap();
         let index = index_with(dir.path(), &[cmd(31)]);
         let ctx = ctx_with(&index, None, None, true);
-        let post_exec = |exit_code| {
+        let post_exec = async |exit_code| {
             handle(
                 HookMessage::PostExec {
                     session: Uuid::nil(),
@@ -796,13 +922,15 @@ mod close_barrier_tests {
                 &ActiveCommands::new(),
                 None,
                 &ctx,
-            );
+                None,
+            )
+            .await;
         };
-        post_exec(3);
+        post_exec(3).await;
         let first =
             <Index as shit_planner::PlannerStore>::command_by_id(index.as_ref(), cmd(31)).unwrap();
         std::thread::sleep(Duration::from_millis(2));
-        post_exec(99);
+        post_exec(99).await;
         let second =
             <Index as shit_planner::PlannerStore>::command_by_id(index.as_ref(), cmd(31)).unwrap();
         assert_eq!(second.exit_code, Some(3));

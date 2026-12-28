@@ -138,8 +138,16 @@ pub struct HelperLink {
 /// after which no marker can arrive.
 #[derive(Debug, Default)]
 struct UnwatchState {
-    waiters: std::collections::HashMap<CommandId, tokio::sync::oneshot::Sender<()>>,
+    waiters: std::collections::HashMap<CommandId, UnwatchWaiter>,
     closed: bool,
+}
+
+pub(crate) type EntryFacts = Vec<shit_proto::entry_evidence::Fact<String>>;
+
+#[derive(Debug)]
+struct UnwatchWaiter {
+    tx: tokio::sync::oneshot::Sender<EntryFacts>,
+    facts: Option<EntryFacts>,
 }
 
 type UnwatchWaiters = std::sync::Mutex<UnwatchState>;
@@ -157,14 +165,14 @@ pub enum UnwatchError {
 
 /// Receiver half of the close barrier for one command.
 pub struct PendingUnwatch {
-    rx: tokio::sync::oneshot::Receiver<()>,
+    rx: tokio::sync::oneshot::Receiver<EntryFacts>,
 }
 
 impl PendingUnwatch {
     /// Wait for the helper's `UnwatchTreeFlushed` marker.
-    pub async fn wait(self, timeout: std::time::Duration) -> Result<(), UnwatchError> {
+    pub async fn wait(self, timeout: std::time::Duration) -> Result<EntryFacts, UnwatchError> {
         match tokio::time::timeout(timeout, self.rx).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(facts)) => Ok(facts),
             Ok(Err(_)) => Err(UnwatchError::LinkClosed),
             Err(_) => Err(UnwatchError::Timeout(timeout)),
         }
@@ -185,7 +193,13 @@ impl HelperLink {
             if state.closed {
                 return Err(UnwatchError::LinkClosed);
             }
-            state.waiters.insert(command, tx);
+            state.waiters.insert(
+                command,
+                UnwatchWaiter {
+                    tx,
+                    facts: Some(Vec::new()),
+                },
+            );
         }
         let req = HelperRequest::UnwatchTree {
             session: command.session,
@@ -209,7 +223,7 @@ impl HelperLink {
         command: CommandId,
         pending: PendingUnwatch,
         timeout: std::time::Duration,
-    ) -> Result<(), UnwatchError> {
+    ) -> Result<EntryFacts, UnwatchError> {
         let result = pending.wait(timeout).await;
         if matches!(result, Err(UnwatchError::Timeout(_))) {
             self.pending_unwatch
@@ -244,6 +258,28 @@ impl HelperLink {
         )
     }
 
+    fn buffer_entry_evidence(
+        &self,
+        command: CommandId,
+        fact: shit_proto::entry_evidence::Fact<String>,
+    ) {
+        const MAX_CLOSE_FACTS: usize = 4096;
+
+        let mut state = self
+            .pending_unwatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(waiter) = state.waiters.get_mut(&command)
+            && let Some(facts) = waiter.facts.as_mut()
+        {
+            if facts.len() == MAX_CLOSE_FACTS {
+                waiter.facts = None;
+            } else {
+                facts.push(fact);
+            }
+        }
+    }
+
     fn complete_unwatch(&self, command: CommandId) {
         let waiter = self
             .pending_unwatch
@@ -252,8 +288,8 @@ impl HelperLink {
             .waiters
             .remove(&command);
         match waiter {
-            Some(tx) => {
-                let _ = tx.send(());
+            Some(waiter) => {
+                let _ = waiter.tx.send(waiter.facts.unwrap_or_default());
             }
             None => tracing::debug!(
                 %command,
@@ -806,6 +842,12 @@ async fn dispatch_loop_inner(
             r = recv_task => {
                 match r {
                     Ok(Ok((resp, fd))) => {
+                        if let HelperResponse::EntryEvidence { session, seq, fact } = resp {
+                            if fd.is_none() && link.kernel_tier == "ebpf-lsm" {
+                                link.buffer_entry_evidence(CommandId { session, seq }, fact);
+                            }
+                            continue;
+                        }
                         if let HelperResponse::UnwatchTreeFlushed { session, command_seq } = &resp {
                             link.complete_unwatch(CommandId {
                                 session: *session,
@@ -988,6 +1030,7 @@ fn dispatch_response(
                     // captures (previously the W02.B path discarded
                     // it as a v1 tradeoff).
                     post_content_hash,
+                    kernel_tier,
                     index,
                 ) {
                     tracing::error!(error = %e, %session, seq, "baseline-promoted FilePreImage journal failed");
@@ -1578,17 +1621,13 @@ fn handle_captured_pre_image(
     };
     let path_buf: PathBuf = shit_proto::wire_path::decode(args.path.as_deref().unwrap_or_default());
 
-    // M03.x.OPEN-UNDO follow-up — tag the FilePreImage's source so
-    // the planner can tell pre-mutation captures (macOS ES) from
-    // post-mutation captures (BSD kqueue post-hoc, Linux LSM, shim).
-    // The classifier's `spurious_creates_with_preimage` rule only
-    // suppresses sibling Create-inverses when the source is
-    // trusted-pre-mutation; otherwise legitimate `cp foo foo.bak`
-    // patterns get their .bak left behind on undo.
-    let source = if kernel_tier == "endpoint-security" {
-        shit_planner::FilePreImageSource::EsAuthPreMutation
-    } else {
-        shit_planner::FilePreImageSource::Other
+    use shit_planner::FilePreImageSource;
+    let source = match kernel_tier {
+        "endpoint-security" => FilePreImageSource::EsAuthPreMutation,
+        "kqueue" if !args.is_delete => FilePreImageSource::KqueuePostWrite {
+            parent: kqueue_image_parent(&path_buf, inode_ref),
+        },
+        _ => FilePreImageSource::Other,
     };
     let pre_image = CaptureEvent {
         id: EventId(0),
@@ -1623,6 +1662,35 @@ fn handle_captured_pre_image(
         )?;
     }
     Ok(())
+}
+
+fn kqueue_image_parent(
+    path: &std::path::Path,
+    object: shit_planner::InodeRef,
+) -> Option<shit_planner::InodeRef> {
+    use std::os::unix::fs::MetadataExt;
+    let before = kqueue_path_parent(path)?;
+    let still_compatible = match std::fs::symlink_metadata(path) {
+        Ok(entry) => {
+            entry.is_file()
+                && entry.nlink() == 1
+                && shit_planner::InodeRef::new(entry.dev(), entry.ino()) == object
+        }
+        // The helper saw the file through its fd before this path disappeared.
+        // Pairing this image now requires a proved departure from the same parent.
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    (still_compatible && kqueue_path_parent(path) == Some(before)).then_some(before)
+}
+
+fn kqueue_path_parent(path: &std::path::Path) -> Option<shit_planner::InodeRef> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(path.parent()?).ok()?;
+    meta.is_dir()
+        .then(|| shit_planner::InodeRef::new(meta.dev(), meta.ino()))
 }
 
 /// Journal a `TreeOp::Unlink` exactly once per `(command, inode, path)`.
@@ -1930,6 +1998,7 @@ fn handle_baseline_promoted_pre_image(
     flags: u32,
     is_delete: bool,
     post_content_hash: Option<[u8; 32]>,
+    kernel_tier: &str,
     index: &Index,
 ) -> Result<(), HelperLinkError> {
     let command = CommandId { session, seq };
@@ -1977,7 +2046,13 @@ fn handle_baseline_promoted_pre_image(
             // transient safety-net for the Create+Unlink+PreImage
             // shape that BSD kqueue can emit (atomic-rename racing
             // dir-diff). See plan.rs::classify_replace_paths.
-            source: shit_planner::FilePreImageSource::BaselineCachePromote,
+            source: if is_delete && kernel_tier == "kqueue" {
+                shit_planner::FilePreImageSource::KqueueDeleteBaseline {
+                    parent: kqueue_path_parent(&path_buf),
+                }
+            } else {
+                shit_planner::FilePreImageSource::BaselineCachePromote
+            },
         },
     };
     index
@@ -2803,6 +2878,7 @@ mod tests_dispatch {
                 call_id: 0,
                 outcome: None,
                 command_key: None,
+                obs: None,
             };
             crate::shim_listener::ingest_notification(
                 &gap,

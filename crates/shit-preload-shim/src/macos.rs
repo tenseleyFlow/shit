@@ -46,38 +46,6 @@ fn cstr_to_string(path: *const c_char) -> String {
     bytes.to_string_lossy().into_owned()
 }
 
-/// Resolve a path-taking `*at` create's target against its dirfd, before
-/// the syscall, through the shared `*at` resolver (M3, #231): the
-/// existing parent is canonicalized and the final name is appended
-/// lexically. Resolving the final name after success would introduce a
-/// race: another thread could replace it with a symlink before
-/// `canonicalize`, misattributing the Create.
-///
-/// A relative name under a real dirfd that `F_GETPATH` cannot resolve
-/// fails closed with AU10's marker, as does any other resolution failure:
-/// the daemon then journals the partial Create and a refusal instead of
-/// silently losing a successful mutation. A missing parent means the
-/// call should fail; if it succeeds anyway the parent appeared in
-/// between, and the Create is reported with the marker.
-fn resolve_created_path_at(dirfd: c_int, path: &str) -> (String, Option<shit_proto::ShimFailure>) {
-    match policy::resolve_leaf_at_for_notify(dirfd, path, "path") {
-        policy::AtResolution::Resolved(abs) => (abs, None),
-        policy::AtResolution::Failed(raw, failure) => (raw, Some(failure)),
-        policy::AtResolution::Nothing => {
-            // Keep the dirfd base: the joined path, not the bare name.
-            let joined = policy::join_at_path(dirfd, path);
-            (
-                joined.clone(),
-                Some(shit_proto::ShimFailure::CanonicalizeFailed {
-                    which_arg: "path".to_string(),
-                    attempted_path: joined,
-                    error_chain: "parent directory did not exist before the call".to_string(),
-                }),
-            )
-        }
-    }
-}
-
 /// Run a create-like syscall, then notify only when it actually succeeded.
 ///
 /// `create`, `resolve_path`, and `notify` are parameters so unit tests can pin
@@ -123,7 +91,7 @@ where
     call_create_and_notify_with(
         syscall,
         create,
-        || resolve_created_path_at(dirfd, &cstr_to_string(path)),
+        || policy::resolve_created_path_at(dirfd, &cstr_to_string(path)),
         notify,
     )
 }
@@ -141,6 +109,9 @@ unsafe fn call_path_create<Create>(
 where
     Create: FnOnce() -> c_int,
 {
+    if matches!(syscall, "mkdir" | "mkdirat") {
+        return policy::mkdir_create(syscall, dirfd, &super::entry_note::wire_path(path), create);
+    }
     unsafe { call_path_create_with(syscall, dirfd, path, create, policy::notify_create_resolved) }
 }
 
@@ -212,8 +183,8 @@ unsafe extern "C" fn my_rmdir(pathname: *const c_char) -> c_int {
 unsafe extern "C" fn my_rename(from: *const c_char, to: *const c_char) -> c_int {
     let pending = policy::notify_rename_with_dst_preimage(
         "rename",
-        &cstr_to_string(from),
-        &cstr_to_string(to),
+        &super::entry_note::wire_path(from),
+        &super::entry_note::wire_path(to),
     );
     let rc = unsafe { libc::rename(from, to) };
     policy::rename_end(pending, rc);
@@ -237,9 +208,9 @@ unsafe extern "C" fn my_renameat(
     let pending = policy::notify_rename_at(
         "renameat",
         fromfd,
-        &cstr_to_string(from),
+        &super::entry_note::wire_path(from),
         tofd,
-        &cstr_to_string(to),
+        &super::entry_note::wire_path(to),
     );
     let rc = unsafe { libc::renameat(fromfd, from, tofd, to) };
     policy::rename_end(pending, rc);
@@ -299,7 +270,7 @@ unsafe extern "C" fn rust_shim_open(path: *const c_char, flags: c_int, mode: c_u
     policy::write_open(
         "open",
         flags,
-        || policy::OpenTarget::Path(cstr_to_string(path)),
+        || policy::OpenTarget::Path(super::entry_note::wire_path(path)),
         |f| unsafe { libc::open(path, f, mode as c_int) },
     )
 }
@@ -320,7 +291,7 @@ unsafe extern "C" fn rust_shim_openat(
     policy::write_open(
         "openat",
         flags,
-        || policy::OpenTarget::At(dirfd, cstr_to_string(path)),
+        || policy::OpenTarget::At(dirfd, super::entry_note::wire_path(path)),
         |f| unsafe { libc::openat(dirfd, path, f, mode as c_int) },
     )
 }
@@ -1853,7 +1824,7 @@ mod rename_wire_tests {
     /// the resolver is checked directly.
     #[test]
     fn unresolvable_dirfd_fails_closed_for_creates() {
-        let (path, failure) = resolve_created_path_at(987_654, "child");
+        let (path, failure) = policy::resolve_created_path_at(987_654, "child");
         assert_eq!(path, "child");
         assert!(matches!(
             failure,

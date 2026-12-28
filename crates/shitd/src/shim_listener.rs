@@ -38,18 +38,21 @@
 use crate::active_commands::ActiveCommands;
 use crate::baseline::LiveBaseline;
 use crate::config::ResolvedConfig;
-use shit_planner::TreeOp;
 use shit_planner::events::{CaptureEvent, CaptureEventKind, EventId};
 use shit_planner::inode::InodeRef;
 use shit_planner::metadata::{FileKind, FileMetadata};
+use shit_planner::{CommandId, TimePoint, TreeOp};
 use shit_proto::{ShimAck, ShimNotification, ShimPreImage, decode_shim_notification, encode_frame};
 use shit_store::{BlobStore, Index};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Hard ceiling on per-connection allocation. Matches
@@ -60,6 +63,264 @@ use tracing::{debug, info, warn};
 /// small. Connections claiming a length above this ceiling are
 /// rejected before allocation.
 const SHIM_BUF_MAX: usize = shit_proto::MAX_LARGE_FRAME_SIZE;
+const MAX_CONNECTIONS: usize = 256;
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+// Bound a stuck journal write separately. Accepted repeat-path frames
+// took up to 103 ms to finish in the close-drain measurements.
+const INGEST_TIMEOUT: Duration = Duration::from_millis(500);
+const PENDING_PRE_EXEC_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) struct ShimState {
+    index: Arc<Index>,
+    blob_store: Arc<BlobStore>,
+    active: Arc<ActiveCommands>,
+    live_baseline: Arc<LiveBaseline>,
+    pending_pre_exec: Mutex<BTreeMap<CommandId, PendingPreExec>>,
+    ingesting: Mutex<BTreeMap<CommandId, usize>>,
+    #[cfg(test)]
+    ingest_delay: Duration,
+}
+
+struct ReceivedNote {
+    note: ShimNotification,
+    ts: TimePoint,
+    unlink_stat: Option<UnlinkStat>,
+    frame_size: usize,
+}
+
+struct PendingPreExec {
+    deadline: Instant,
+    notes: Vec<ReceivedNote>,
+    overflow: bool,
+}
+
+impl ShimState {
+    pub(crate) fn new(
+        index: Arc<Index>,
+        blob_store: Arc<BlobStore>,
+        active: Arc<ActiveCommands>,
+        live_baseline: Arc<LiveBaseline>,
+    ) -> Self {
+        Self {
+            index,
+            blob_store,
+            active,
+            live_baseline,
+            pending_pre_exec: Mutex::default(),
+            ingesting: Mutex::default(),
+            #[cfg(test)]
+            ingest_delay: Duration::ZERO,
+        }
+    }
+
+    fn hold_for_pre_exec(&self, command: CommandId, received: ReceivedNote) {
+        let mut pending = self
+            .pending_pre_exec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pending.retain(|_, batch| batch.deadline > now);
+        if pending.len() >= MAX_CONNECTIONS && !pending.contains_key(&command) {
+            warn!(%command, "too many pending shim command keys; dropping note");
+            return;
+        }
+        let notes = pending.values().flat_map(|batch| &batch.notes);
+        let (count, bytes) = notes.fold((0, 0), |(count, bytes), n| {
+            (count + 1, bytes + n.frame_size)
+        });
+        let batch = pending.entry(command).or_insert_with(|| PendingPreExec {
+            deadline: now + PENDING_PRE_EXEC_TIMEOUT,
+            notes: Vec::new(),
+            overflow: false,
+        });
+        if count >= MAX_CONNECTIONS || bytes + received.frame_size > SHIM_BUF_MAX {
+            batch.overflow = true;
+        } else {
+            batch.notes.push(received);
+        }
+        drop(pending);
+        // PreExec consumes the batch after inserting its row. If the row
+        // appeared before we enqueued this note, consume the batch here.
+        if self.index.command_exists(command).unwrap_or(false)
+            && let Some(batch) = self.take_pending(command)
+        {
+            self.ingest_pending(command, batch);
+        }
+    }
+
+    fn take_pending(&self, command: CommandId) -> Option<PendingPreExec> {
+        self.pending_pre_exec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&command)
+    }
+
+    fn ingest_pending(&self, command: CommandId, batch: PendingPreExec) {
+        for received in batch.notes {
+            self.ingest(received, Resolution::Command(command));
+        }
+        if batch.overflow {
+            journal_gap_once(&self.index, command, GapCause::PendingOverflow, || {
+                "the shim could not hold every notification until the command started".into()
+            });
+        }
+    }
+
+    fn ingest(&self, received: ReceivedNote, resolution: Resolution) {
+        let command = match resolution {
+            Resolution::Command(command) => {
+                let mut ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
+                if closed_key_cached(command, std::time::SystemTime::now()) == Some(true) {
+                    drop(ingesting);
+                    return ingest_late_note(
+                        &received.note,
+                        command,
+                        received.ts,
+                        &self.index,
+                        &self.live_baseline,
+                    );
+                }
+                *ingesting.entry(command).or_default() += 1;
+                Some(command)
+            }
+            Resolution::Closed(command) => {
+                return ingest_late_note(
+                    &received.note,
+                    command,
+                    received.ts,
+                    &self.index,
+                    &self.live_baseline,
+                );
+            }
+            Resolution::Pending(command) => return self.hold_for_pre_exec(command, received),
+            Resolution::Unattributed => None,
+        };
+        #[cfg(test)]
+        std::thread::sleep(self.ingest_delay);
+        ingest_notification(
+            &received.note,
+            command,
+            received.ts,
+            received.unlink_stat,
+            &self.index,
+            &self.blob_store,
+            &self.live_baseline,
+        );
+        if let Some(command) = command {
+            let mut ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                ingesting.entry(command)
+            {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    fn seal(&self, command: CommandId, at: TimePoint, ingest_timed_out: bool) {
+        let still_writing = {
+            let ingesting = self.ingesting.lock().unwrap_or_else(|e| e.into_inner());
+            cache_closed_key(command, at.wallclock_unix_nanos);
+            ingesting.contains_key(&command)
+        };
+        if ingest_timed_out || still_writing {
+            journal_gap_once(&self.index, command, GapCause::CloseDrain, || {
+                "a shim notification was still being journaled when the command finished".into()
+            });
+        }
+    }
+}
+
+pub(crate) struct ShimDrain {
+    requests: mpsc::Sender<DrainRequest>,
+    state: Arc<ShimState>,
+}
+
+pub(crate) struct DrainRequest {
+    deadline: Instant,
+    session: uuid::Uuid,
+    command_seq: Option<u64>,
+    done: oneshot::Sender<CloseDrain>,
+}
+
+/// Keep the listener from admitting frames that completed after the read
+/// window until the hook task has sealed the closing commands.
+pub(crate) struct CloseDrain {
+    timed_out: bool,
+    _resume: Option<oneshot::Sender<()>>,
+}
+
+impl ShimDrain {
+    pub(crate) fn new(state: Arc<ShimState>) -> (Self, mpsc::Receiver<DrainRequest>) {
+        let (requests, receiver) = mpsc::channel(1);
+        (Self { requests, state }, receiver)
+    }
+
+    pub(crate) async fn pre_exec(&self, command: CommandId) {
+        if let Some(batch) = self.state.take_pending(command)
+            && let Err(e) = tokio::task::spawn_blocking({
+                let state = Arc::clone(&self.state);
+                move || state.ingest_pending(command, batch)
+            })
+            .await
+        {
+            warn!(%command, err = %e, "processing shim notes held for PreExec failed");
+        }
+    }
+
+    pub(crate) async fn drain(&self, session: uuid::Uuid, command_seq: Option<u64>) -> CloseDrain {
+        let (done, finished) = oneshot::channel();
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        if let Ok(Ok(())) = tokio::time::timeout_at(
+            deadline,
+            self.requests.send(DrainRequest {
+                deadline,
+                session,
+                command_seq,
+                done,
+            }),
+        )
+        .await
+            && let Ok(close) = finished.await
+        {
+            return close;
+        }
+        CloseDrain {
+            timed_out: true,
+            _resume: None,
+        }
+    }
+
+    pub(crate) fn seal(&self, command: CommandId, at: TimePoint, drain: &CloseDrain) {
+        self.state.seal(command, at, drain.timed_out);
+    }
+}
+
+struct ReadFrame {
+    stream: UnixStream,
+    peer_uid: Option<u32>,
+    bytes: Vec<u8>,
+    received: Instant,
+    ts: TimePoint,
+}
+
+#[derive(Default)]
+struct Connections {
+    reading: JoinSet<Option<ReadFrame>>,
+    ingesting: JoinSet<anyhow::Result<()>>,
+}
+
+impl Connections {
+    fn has_space(&self) -> bool {
+        self.reading.len() + self.ingesting.len() < MAX_CONNECTIONS
+    }
+
+    fn ingest(&mut self, frame: ReadFrame, state: &Arc<ShimState>) {
+        self.ingesting.spawn(ingest_frame(frame, Arc::clone(state)));
+    }
+}
 
 /// Listen on the shim socket inside `$XDG_RUNTIME_DIR/shit/shim.sock`,
 /// serving each accepted connection on its own tokio task. Returns when
@@ -67,10 +328,8 @@ const SHIM_BUF_MAX: usize = shit_proto::MAX_LARGE_FRAME_SIZE;
 pub async fn serve(
     cfg: &ResolvedConfig,
     shutdown: Arc<Notify>,
-    index: Arc<Index>,
-    blob_store: Arc<BlobStore>,
-    active: Arc<ActiveCommands>,
-    live_baseline: Arc<LiveBaseline>,
+    state: Arc<ShimState>,
+    mut requests: mpsc::Receiver<DrainRequest>,
 ) -> anyhow::Result<()> {
     let sock_path = shim_socket_path(cfg);
     if let Some(parent) = sock_path.parent() {
@@ -79,27 +338,39 @@ pub async fn serve(
     if Path::new(&sock_path).exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
-    let listener = UnixListener::bind(&sock_path)?;
+    let raw_listener = UnixListener::bind(&sock_path)?.into_std()?;
+    let listener = UnixListener::from_std(raw_listener.try_clone()?)?;
     use std::os::unix::fs::PermissionsExt;
     // 0o600 — only the daemon's user (the only user that should be
     // running their LD_PRELOAD shim'd commands) can write here.
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     info!(path = %sock_path.display(), "shim listener listening");
 
+    let mut connections = Connections::default();
     loop {
         tokio::select! {
-            res = listener.accept() => match res {
-                Ok((stream, _addr)) => {
-                    let index = Arc::clone(&index);
-                    let blob_store = Arc::clone(&blob_store);
-                    let active = Arc::clone(&active);
-                    let live_baseline = Arc::clone(&live_baseline);
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_one(stream, index, blob_store, active, live_baseline).await {
-                            debug!(err = %e, "shim client errored");
-                        }
-                    });
+            Some(request) = requests.recv() => {
+                let started = Instant::now();
+                let (timed_out, deferred) =
+                    drain_listener(&raw_listener, &state, &mut connections, &request, started).await;
+                let (resume, sealed) = oneshot::channel();
+                if request.done.send(CloseDrain { timed_out, _resume: Some(resume) }).is_ok() {
+                    let _ = sealed.await;
                 }
+                for frame in deferred {
+                    connections.ingest(frame, &state);
+                }
+            },
+            Some(result) = connections.reading.join_next(), if !connections.reading.is_empty() => {
+                if let Some(frame) = read_result(result) {
+                    connections.ingest(frame, &state);
+                }
+            }
+            Some(result) = connections.ingesting.join_next(), if !connections.ingesting.is_empty() => {
+                report_connection_result(result);
+            }
+            res = listener.accept(), if connections.has_space() => match res {
+                Ok((stream, _addr)) => { connections.reading.spawn(read_frame(stream)); }
                 Err(e) => {
                     warn!(err = %e, "shim accept failed");
                 }
@@ -113,15 +384,100 @@ pub async fn serve(
     }
 }
 
-/// Per-connection handler. One notification → resolve/reserve order →
-/// ack → best-effort ingest → close.
-async fn handle_one(
-    mut stream: UnixStream,
-    index: Arc<Index>,
-    blob_store: Arc<BlobStore>,
-    active: Arc<ActiveCommands>,
-    live_baseline: Arc<LiveBaseline>,
-) -> anyhow::Result<()> {
+fn read_result(result: Result<Option<ReadFrame>, tokio::task::JoinError>) -> Option<ReadFrame> {
+    match result {
+        Ok(frame) => frame,
+        Err(e) => {
+            warn!(err = %e, "shim frame reader failed");
+            None
+        }
+    }
+}
+
+fn report_connection_result(result: Result<anyhow::Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => debug!(err = %e, "shim client errored"),
+        Err(e) => warn!(err = %e, "shim connection task failed"),
+    }
+}
+
+async fn drain_listener(
+    listener: &std::os::unix::net::UnixListener,
+    state: &Arc<ShimState>,
+    connections: &mut Connections,
+    request: &DrainRequest,
+    started: Instant,
+) -> (bool, Vec<ReadFrame>) {
+    while let Some(result) = connections.ingesting.try_join_next() {
+        report_connection_result(result);
+    }
+    // Consult the kernel accept queue directly. The Tokio reactor may have
+    // received the hook wakeup before it sees readiness on the shim socket.
+    while connections.has_space() && Instant::now() < request.deadline {
+        match listener.accept() {
+            Ok((stream, _)) => match stream
+                .set_nonblocking(true)
+                .and_then(|()| UnixStream::from_std(stream))
+            {
+                Ok(stream) => {
+                    connections.reading.spawn(read_frame(stream));
+                }
+                Err(e) => warn!(err = %e, "could not register queued shim connection"),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => {
+                warn!(err = %e, "shim accept failed during drain");
+                break;
+            }
+        }
+    }
+    let mut deferred = Vec::new();
+    let mut admit = |frame: ReadFrame, connections: &mut Connections| {
+        if frame.received <= request.deadline {
+            connections.ingest(frame, state);
+        } else {
+            deferred.push(frame);
+        }
+    };
+    while Instant::now() < request.deadline
+        && let Ok(Some(result)) =
+            tokio::time::timeout_at(request.deadline, connections.reading.join_next()).await
+    {
+        if let Some(frame) = read_result(result) {
+            admit(frame, connections);
+        }
+    }
+    // A task may have read a complete frame before the cutoff but only
+    // have become visible to this join after the timer woke us.
+    while let Some(result) = connections.reading.try_join_next() {
+        if let Some(frame) = read_result(result) {
+            admit(frame, connections);
+        }
+    }
+
+    let read_finished = Instant::now();
+    let accepted = connections.ingesting.len();
+    let ingest_deadline = read_finished + INGEST_TIMEOUT;
+    while let Ok(Some(result)) =
+        tokio::time::timeout_at(ingest_deadline, connections.ingesting.join_next()).await
+    {
+        report_connection_result(result);
+    }
+    let timed_out = !connections.ingesting.is_empty();
+    debug!(
+        session = %request.session,
+        command_seq = request.command_seq.unwrap_or(0),
+        read_ms = read_finished.duration_since(started).as_secs_f64() * 1000.0,
+        ingest_ms = read_finished.elapsed().as_secs_f64() * 1000.0,
+        accepted,
+        timed_out,
+        "shim close drain"
+    );
+    (timed_out, deferred)
+}
+
+async fn read_frame(mut stream: UnixStream) -> Option<ReadFrame> {
     // W06.A.4.1: dynamic-allocation buffer. Read the 4-byte u32 BE
     // length prefix exactly, then allocate a buffer sized to the
     // declared frame and `read_exact` the body. Wire format:
@@ -155,11 +511,11 @@ async fn handle_one(
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             debug!(err = %e, "shim length-prefix read failed (peer hung up early?)");
-            return Ok(());
+            return None;
         }
         Err(_elapsed) => {
             debug!("shim length-prefix read timed out after 10s");
-            return Ok(());
+            return None;
         }
     }
     let body_len = u32::from_be_bytes(len_buf) as usize;
@@ -170,7 +526,7 @@ async fn handle_one(
             max = SHIM_BUF_MAX,
             "shim notification declared length exceeds SHIM_BUF_MAX"
         );
-        return Ok(());
+        return None;
     }
     let mut buf = vec![0u8; frame_total];
     buf[..4].copy_from_slice(&len_buf);
@@ -178,19 +534,57 @@ async fn handle_one(
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             warn!(err = %e, declared = frame_total, "shim body read failed");
-            return Ok(());
+            return None;
         }
         Err(_elapsed) => {
             warn!(declared = frame_total, "shim body read timed out after 10s");
-            return Ok(());
+            return None;
         }
     }
-    let total = frame_total;
-    if total == 0 {
-        return Ok(());
-    }
-    let note: ShimNotification = match decode_shim_notification(&buf[..total]) {
-        Ok(n) => n,
+    // Stamp a complete frame before dispatching potentially slow file and
+    // index operations to the blocking pool, and before any ACK.
+    Some(ReadFrame {
+        stream,
+        peer_uid,
+        bytes: buf,
+        received: Instant::now(),
+        ts: crate::server::next_ts(),
+    })
+}
+
+/// Resolve a complete frame before acknowledging it. Evidence is
+/// journaled before ACK, ordinary notifications after ACK.
+async fn ingest_frame(frame: ReadFrame, state: Arc<ShimState>) -> anyhow::Result<()> {
+    let ReadFrame {
+        mut stream,
+        peer_uid,
+        bytes,
+        ts,
+        ..
+    } = frame;
+    let prepared = tokio::task::spawn_blocking({
+        let state = Arc::clone(&state);
+        move || {
+            let note = decode_shim_notification(&bytes)?;
+            let unlink_stat = pre_syscall_unlink_stat(&note);
+            // Resolve before ACK so that unkeyed senders are still alive
+            // for the ancestry walk, and lstat before the real unlink runs.
+            let key = trusted_key(&note, peer_uid);
+            let resolution = resolve_command(note.pid, key, &state.active, &state.index);
+            Ok((
+                ReceivedNote {
+                    note,
+                    ts,
+                    unlink_stat,
+                    frame_size: bytes.len(),
+                },
+                resolution,
+            ))
+        }
+    })
+    .await?;
+    let (received, resolution) = match prepared {
+        Ok(prepared) => prepared,
         // L5: a shell started before an upgrade still has the old shim
         // loaded. Say so by name; its notifications cannot be read.
         Err(shit_proto::DecodeError::UnsupportedVersion(got)) => {
@@ -205,14 +599,21 @@ async fn handle_one(
             // command before acking (the caller may exit right after),
             // then ack Allow. Acks are version-1 frames, which every shim
             // reads, so the old shim does not wait out its timeout.
-            let command = peer_pid.and_then(|p| active.resolve_by_descendant(p));
+            let command = tokio::task::spawn_blocking({
+                let state = Arc::clone(&state);
+                move || peer_pid.and_then(|p| state.active.resolve_by_descendant(p))
+            })
+            .await?;
             if let Ok(frame) = encode_frame(&ShimAck::Allow) {
                 let _ = stream.write_all(&frame).await;
             }
             if let Some(command) = command {
-                journal_gap_once(&index, command, GapCause::OtherShimWire, || {
-                    other_wire_gap_detail(got)
-                });
+                tokio::task::spawn_blocking(move || {
+                    journal_gap_once(&state.index, command, GapCause::OtherShimWire, || {
+                        other_wire_gap_detail(got)
+                    });
+                })
+                .await?;
             }
             return Ok(());
         }
@@ -221,54 +622,19 @@ async fn handle_one(
             return Ok(());
         }
     };
-    debug!(
-        pid = note.pid,
-        syscall = %note.syscall,
-        arg = %note.arg,
-        has_pre_image = note.pre_image.is_some(),
-        command_key = ?note.command_key,
-        "shim pre-mutation"
-    );
-
-    // The shim notifies before the real unlink runs, so the path still
-    // exists here. Stat it first: a slow `resolve_by_descendant` below
-    // (a deep chain on a loaded host) can outlast the shim's 50 ms ack
-    // timeout, after which the syscall has run and the path is gone. By
-    // ingest time only the wire's Regular default would be left.
-    let unlink_stat = pre_syscall_unlink_stat(&note);
-
-    // Resolve the command BEFORE acking. The shim returns to the
-    // calling process immediately after we ack, the real syscall
-    // fires, and the process (e.g. `install` invoked by `make`) often
-    // terminates within milliseconds. A note with a command key does
-    // not need the sender alive (R8, #210). One without a key falls
-    // back to the pid walk, which needs every ancestor alive, so it
-    // runs here while the shim is still waiting for the ack.
-    //
-    // Reserve journal order before allowing the intercepted syscall to
-    // run. Ingestion itself remains fail-open and happens after the ACK,
-    // but later helper/shim events can no longer overtake this pre-
-    // mutation snapshot in the planner's logical clock. L5 (review round
-    // 5, item 2): reserved before the pid resolution. The watch check
-    // compares it with the command's PostExec: a note stamped earlier was
-    // sent while the kernel tier watched, however late it is ingested.
-    let ingest_ts = crate::server::next_ts();
-    let key = trusted_key(&note, peer_uid);
-    // R8 review, item 6: the key check reads SQLite and the pid walk
-    // reads /proc or libproc. Neither runs on a runtime worker.
-    let resolution = {
-        let (active, index, pid) = (Arc::clone(&active), Arc::clone(&index), note.pid);
-        tokio::task::spawn_blocking(move || resolve_command(pid, key, &active, &index))
-            .await
-            .unwrap_or_else(|e| {
-                warn!(err = %e, pid = note.pid, "shim note resolution task failed");
-                Resolution::Unattributed
-            })
-    };
-
-    // Ack — never block the user's command on journaling. We're
-    // fail-open by design: even if the journal write below errors,
-    // the syscall proceeds.
+    let pid = received.note.pid;
+    let evidence = received.note.obs.is_some();
+    debug!(pid, syscall = %received.note.syscall, arg = %received.note.arg,
+        has_pre_image = received.note.pre_image.is_some(), command_key = ?received.note.command_key,
+        "shim pre-mutation");
+    let mut received = Some(received);
+    // A caller can issue PostExec as soon as its last syscall returns.
+    // Journal an evidence note before acknowledging it to that caller.
+    if evidence && let Some(received) = received.take() {
+        let state = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || state.ingest(received, resolution)).await?;
+    }
+    // Ack ordinary notes before ingesting their pre-images.
     let ack = ShimAck::Allow;
     let frame = encode_frame(&ack)?;
     // A write error here means the shim gave up waiting (50ms ack
@@ -277,31 +643,19 @@ async fn handle_one(
     // early would silently drop the event (macOS create/overwrite
     // smokes regressed on this under slow pid resolution).
     if let Err(e) = stream.write_all(&frame).await {
-        debug!(err = %e, pid = note.pid, "shim ack write failed; ingesting anyway");
+        debug!(err = %e, pid, "shim ack write failed; ingesting anyway");
     }
 
-    match resolution {
-        Resolution::Closed(command) => {
-            ingest_late_note(&note, command, ingest_ts, &index, &live_baseline);
-        }
-        Resolution::Command(command) => ingest_notification(
-            &note,
-            Some(command),
-            ingest_ts,
-            unlink_stat,
-            &index,
-            &blob_store,
-            &live_baseline,
-        ),
-        Resolution::Unattributed => ingest_notification(
-            &note,
-            None,
-            ingest_ts,
-            unlink_stat,
-            &index,
-            &blob_store,
-            &live_baseline,
-        ),
+    if let Some(received) = received {
+        tokio::task::spawn_blocking(move || state.ingest(received, resolution)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn handle_one(stream: UnixStream, state: Arc<ShimState>) -> anyhow::Result<()> {
+    if let Some(frame) = read_frame(stream).await {
+        ingest_frame(frame, state).await?;
     }
     Ok(())
 }
@@ -315,6 +669,8 @@ pub(crate) enum Resolution {
     /// superseded by a newer command of its session, when the note
     /// arrived. See [`ingest_late_note`].
     Closed(shit_planner::events::CommandId),
+    /// A trusted key belongs to a newer command whose PreExec has not run yet.
+    Pending(CommandId),
     /// Neither the key nor the pid ancestry names a command.
     Unattributed,
 }
@@ -357,7 +713,8 @@ fn trusted_key(
 /// - A key for a command that closed, or that a newer command of its
 ///   session superseded, less than [`LATE_KEY_WINDOW`] ago is
 ///   [`Resolution::Closed`].
-/// - Any other key (unknown, too old, a dead shell's open command) is
+/// - A key for a future command of a known session waits for its PreExec.
+/// - Any other key (unrecognized session, too old, a dead shell's open command) is
 ///   ignored and the note falls back to the pid walk.
 /// - A live sender whose ancestry reaches another session's shell
 ///   (tmux started from a hooked shell, then used from another) goes to
@@ -400,6 +757,7 @@ pub(crate) fn resolve_command(
             }
             Resolution::Closed(command)
         }
+        KeyState::AwaitingPreExec => Resolution::Pending(command),
         KeyState::Unusable => unusable(),
     }
 }
@@ -454,6 +812,7 @@ enum KeyState {
     /// It closed, or was superseded, within [`LATE_KEY_WINDOW`], at
     /// this wall time when known.
     RecentlyClosed(Option<u64>),
+    AwaitingPreExec,
     /// Unknown, closed too long ago, or open on a shell that is gone.
     Unusable,
 }
@@ -467,6 +826,12 @@ fn judge_key(
 ) -> KeyState {
     use shit_planner::PlannerStore;
     let Some(record) = index.command_by_id(command) else {
+        if index
+            .latest_command_for_session(command.session)
+            .is_some_and(|latest| latest.command.seq < command.seq)
+        {
+            return KeyState::AwaitingPreExec;
+        }
         return KeyState::Unusable;
     };
     let closed_recently = |closed_unix_nanos: u64| {
@@ -623,7 +988,7 @@ fn late_note_left_to_kernel(
     if note.failure.is_some() {
         return false;
     }
-    let path = Path::new(&note.arg);
+    let path = shit_proto::wire_path::decode(&note.arg);
     if !path.is_absolute() {
         return false;
     }
@@ -634,8 +999,8 @@ fn late_note_left_to_kernel(
     }
     let in_command_watch = cfg!(target_os = "linux")
         && create
-        && live_baseline.defer_create_to_kernel(command, path, at);
-    in_command_watch || live_baseline.path_in_watched_subtree(path)
+        && live_baseline.defer_create_to_kernel(command, &path, at);
+    in_command_watch || live_baseline.path_in_watched_subtree(&path)
 }
 
 /// Why a command got a capture-gap refusal from this listener.
@@ -645,6 +1010,10 @@ enum GapCause {
     LateNote,
     /// A shim of another wire version wrote for the command.
     OtherShimWire,
+    /// A fully received note could not be journaled before the close cutoff.
+    CloseDrain,
+    /// Some notifications waiting for PreExec exceeded the queue budget.
+    PendingOverflow,
 }
 
 type GapSet = std::collections::HashSet<(shit_planner::events::CommandId, GapCause)>;
@@ -1019,6 +1388,7 @@ pub(crate) fn ingest_notification(
     // A pre-call note of a rename-family call: journal the rows it wrote
     // under the call's id.
     if note.call_id != 0
+        && is_rename_note(&note.syscall)
         && let Some(command) = resolved
         && !ids.is_empty()
     {
@@ -1087,6 +1457,78 @@ fn put(
     Ok(id)
 }
 
+fn is_rename_note(syscall: &str) -> bool {
+    matches!(syscall, "rename" | "renameat" | "renameat2")
+}
+
+fn rename_note_paths(note: &ShimNotification) -> Option<(PathBuf, PathBuf)> {
+    if let Some(obs) = &note.obs
+        && let (Some(from), Some(to)) = (&obs.from, &obs.to)
+    {
+        return Some((
+            shit_proto::wire_path::decode(&from.path),
+            shit_proto::wire_path::decode(&to.path),
+        ));
+    }
+    let (from, to) = note.arg.split_once('\t')?;
+    if to.contains('\t') {
+        return None;
+    }
+    Some((PathBuf::from(from), PathBuf::from(to)))
+}
+
+fn shim_evidence(
+    command: shit_planner::events::CommandId,
+    ts: shit_planner::TimePoint,
+    fact: shit_proto::entry_evidence::Fact<String>,
+) -> CaptureEvent {
+    CaptureEvent {
+        id: EventId(0),
+        command,
+        ts,
+        partial: false,
+        kind: CaptureEventKind::EntryEvidence(fact.map_paths(|path| {
+            shit_planner::events::EvidencePath(shit_proto::wire_path::decode(&path))
+        })),
+    }
+}
+
+fn journal_create_evidence(
+    note: &ShimNotification,
+    command: shit_planner::events::CommandId,
+    ts: shit_planner::TimePoint,
+    index: &Index,
+) -> Option<InodeRef> {
+    use shit_proto::entry_evidence::{Fact, Operation, Phase, State, Tier};
+    let kind = match note.syscall.as_str() {
+        "open_create" => Operation::Create,
+        "mkdir" | "mkdirat" => Operation::Mkdir,
+        _ => return None,
+    };
+    let obs = note.obs.as_ref()?;
+    let to = obs.to.as_ref()?;
+    let id = to.after.id()?;
+    if note.failure.is_some()
+        || obs.phase != Phase::Success
+        || obs.op != kind
+        || !matches!(obs.tier, Tier::Preload | Tier::Dyld)
+        || obs.pid != Some(note.pid)
+        || to.parent.is_none()
+        || to.before != State::Absent
+        || id.inode == 0
+        || !shit_proto::wire_path::decode(&to.path).is_absolute()
+        || to.path != note.arg
+    {
+        return None;
+    }
+    let evidence = shim_evidence(command, ts, Fact::Birth { obs: obs.clone() });
+    if let Err(err) = index.put_event(&evidence) {
+        warn!(%err, %command, "cannot journal successful shim create");
+        return None;
+    }
+    Some(InodeRef::new(id.dev, id.inode))
+}
+
 /// L5 (PR B): journal what a rename-family call did.
 fn journal_rename_outcome(
     note: &ShimNotification,
@@ -1095,6 +1537,7 @@ fn journal_rename_outcome(
     ts: shit_planner::time::TimePoint,
     index: &Index,
 ) {
+    use shit_proto::entry_evidence::{Fact, Operation, Phase, State, Tier};
     let event = CaptureEvent {
         id: EventId(0),
         command,
@@ -1107,7 +1550,29 @@ fn journal_rename_outcome(
             source: InodeRef::new(out.source_dev, out.source_inode),
         },
     };
-    if let Err(e) = index.put_event(&event) {
+    let mut rows = vec![event];
+    if out.errno == 0
+        && is_rename_note(&note.syscall)
+        && let Some(obs) = &note.obs
+        && obs.op == Operation::Rename
+        && obs.phase == Phase::Success
+        && matches!(obs.tier, Tier::Preload | Tier::Dyld)
+        && obs.pid == Some(note.pid)
+        && obs.call_id == Some(note.call_id)
+        && let (Some(from), Some(to)) = (&obs.from, &obs.to)
+        && from.after == State::Absent
+        && let Some(id) = from.before.id()
+        && id.dev == out.source_dev
+        && id.inode == out.source_inode
+        && to.after.id() == Some(id)
+    {
+        rows.push(shim_evidence(
+            command,
+            ts,
+            Fact::Transfer { obs: obs.clone() },
+        ));
+    }
+    if let Err(e) = index.put_event_batch(&rows) {
         warn!(err = %e, pid = note.pid, "shim notify: RenameOutcome journal failed");
     }
 }
@@ -1136,6 +1601,8 @@ fn ingest_note(
         warn_unattributed(note);
         return;
     };
+
+    let created = journal_create_evidence(note, command, ingest_ts, index);
 
     // AU10 — when the shim reported a structured capture failure
     // (canonicalize_path tripping its load-bearing fallback is the
@@ -1304,9 +1771,10 @@ fn ingest_note(
     // record of the same create, and undo would unlink the path twice
     // (the second one a conflict). Outside the root the shim is the only
     // record. The BSD baseline gate below is the same rule for kqueue.
+    let note_path = shit_proto::wire_path::decode(&note.arg);
     let create_in_command_watch = cfg!(target_os = "linux")
         && matches!(note.syscall.as_str(), "open_create" | "mkdir" | "mkdirat")
-        && live_baseline.defer_create_to_kernel(command, Path::new(&note.arg), ingest_ts);
+        && live_baseline.defer_create_to_kernel(command, &note_path, ingest_ts);
     if note.syscall == "open_create" {
         // AR05.1: the shim saw the path absent before an O_CREAT open
         // that then succeeded. On in-watch paths the dir-diff Create event
@@ -1325,7 +1793,7 @@ fn ingest_note(
         // LiveBaseline's cached cwds and suppress when the wire arg
         // falls inside any of them — kqueue dir-diff is
         // authoritative there.
-        if live_baseline.path_in_watched_subtree(Path::new(&note.arg)) || create_in_command_watch {
+        if live_baseline.path_in_watched_subtree(&note_path) || create_in_command_watch {
             debug!(
                 pid = note.pid,
                 syscall = %note.syscall,
@@ -1337,7 +1805,7 @@ fn ingest_note(
         // A relative path would be resolved against the daemon's cwd at
         // undo time; the shim's CaptureRefused marker (if any) is the only
         // record we keep for it.
-        if !Path::new(&note.arg).is_absolute() {
+        if !note_path.is_absolute() {
             debug!(pid = note.pid, arg = %note.arg, "shim notify: relative Create path; dropping");
             return;
         }
@@ -1355,8 +1823,8 @@ fn ingest_note(
             ts: ingest_ts,
             partial: false,
             kind: CaptureEventKind::TreeOp(TreeOp::Create {
-                inode: InodeRef::new(0, 0),
-                path: PathBuf::from(&note.arg),
+                inode: created.unwrap_or_else(|| InodeRef::new(0, 0)),
+                path: note_path.clone(),
                 kind: FileKind::Regular,
                 mode: 0o644,
             }),
@@ -1442,8 +1910,8 @@ fn ingest_note(
             ..
         }) = &note.pre_stat
         && FileKind::from_mode(*mode) == Some(FileKind::Symlink)
-        && let Some((_, to)) = note.arg.split_once('\t')
-        && Path::new(to).is_absolute()
+        && let Some((_, to)) = rename_note_paths(note)
+        && to.is_absolute()
     {
         let event = CaptureEvent {
             id: EventId(0),
@@ -1452,7 +1920,7 @@ fn ingest_note(
             partial: false,
             kind: CaptureEventKind::TreeOp(TreeOp::SymlinkRemoved {
                 target: target.clone(),
-                path: PathBuf::from(to),
+                path: to,
             }),
         };
         if let Err(e) = put(index, ids, &event) {
@@ -1478,9 +1946,19 @@ fn ingest_note(
     // Fall through to journal the TreeOp::Unlink below.
     let racy_unlink = racy_unlink_reason(note, unlink_stat.as_ref());
 
-    let Some(kind) =
+    let kind = if is_rename_note(&note.syscall) {
+        rename_note_paths(note).map(|(from, to)| {
+            CaptureEventKind::TreeOp(TreeOp::Rename {
+                from,
+                to,
+                // rename_calls binds the source reported by the outcome.
+                inode: InodeRef::new(0, 0),
+            })
+        })
+    } else {
         classify_tree_op(&note.syscall, &note.arg).map(|k| apply_unlink_stat(k, unlink_stat))
-    else {
+    };
+    let Some(mut kind) = kind else {
         // Fd-based content syscalls (ftruncate, pwrite, mmap_shared_w)
         // have no path in the wire payload; they need fd→path resolution
         // which is FreeBSD-specific (procstat/kvm). Deferred.
@@ -1539,7 +2017,7 @@ fn ingest_note(
             partial: false,
             kind: CaptureEventKind::CaptureRefused {
                 class: "capture-incomplete".to_string(),
-                path: PathBuf::from(&note.arg),
+                path: note_path.clone(),
                 detail,
             },
         };
@@ -1571,7 +2049,7 @@ fn ingest_note(
     if matches!(
         note.syscall.as_str(),
         "link" | "linkat" | "mkdir" | "mkdirat"
-    ) && (live_baseline.path_in_watched_subtree(Path::new(&note.arg)) || create_in_command_watch)
+    ) && (live_baseline.path_in_watched_subtree(&note_path) || create_in_command_watch)
     {
         debug!(
             pid = note.pid,
@@ -1580,6 +2058,12 @@ fn ingest_note(
             "shim notify: Create path is in-watch; defer to the kernel tier"
         );
         return;
+    }
+
+    if let Some(created) = created
+        && let CaptureEventKind::TreeOp(TreeOp::Create { inode, .. }) = &mut kind
+    {
+        *inode = created;
     }
 
     let event = CaptureEvent {
@@ -1701,7 +2185,7 @@ fn ingest_pre_image_with_source(
         acl: None,
         flags: pre.flags,
     };
-    let path = PathBuf::from(&pre.path);
+    let path = shit_proto::wire_path::decode(&pre.path);
     let event = CaptureEvent {
         id: EventId(0),
         command,
@@ -1720,7 +2204,18 @@ fn ingest_pre_image_with_source(
             source,
         },
     };
-    put(index, ids, &event).map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    let image = put(index, ids, &event).map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    if let Some(observed) = pre.observed {
+        put(
+            index,
+            ids,
+            &CaptureEvent {
+                kind: CaptureEventKind::FilePreImageObservation { image, observed },
+                ..event
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("put_event: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1728,16 +2223,12 @@ fn ingest_pre_image_with_source(
 /// event. Returns `None` for non-TreeOp syscalls — the caller routes
 /// pre-image syscalls separately.
 ///
-/// Inodes are best-effort: for `Rename` we stat the destination
-/// (which is the inode-preserved post-state, so stat-after-syscall
-/// works). For `Unlink` the path is gone by ingest time so we use
-/// `InodeRef::new(0, 0)` as a sentinel — the planner doesn't
-/// require a valid inode for the Unlink-inverse-is-RecreatePath
-/// path.
+/// Unlinks carry a sentinel here. The caller attaches the pre-call stat
+/// before it journals the event.
 fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
     match syscall {
         "unlink" | "unlinkat" | "rmdir" | "unlinkat_dir" => {
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             // G02: shim doesn't carry kind/mode in its notification
             // wire (the shim's notify happens pre-syscall and
             // doesn't fstat). Default to Regular/0o100644, matching
@@ -1758,18 +2249,6 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
                 mode,
             }))
         }
-        "rename" | "renameat" | "renameat2" => {
-            // The shim packs `from\tto` into a single arg field
-            // (see `crates/shit-preload-shim/src/lib.rs` rename
-            // interposer).
-            let (from, to) = arg.split_once('\t')?;
-            let inode = inode_of(to).unwrap_or_else(|| InodeRef::new(0, 0));
-            Some(CaptureEventKind::TreeOp(TreeOp::Rename {
-                from: PathBuf::from(from),
-                to: PathBuf::from(to),
-                inode,
-            }))
-        }
         "mkfifo" | "mkfifoat" => {
             // W09.10.1 — FreeBSD kqueue NOTE_WRITE on the parent dir
             // doesn't fire for FIFO/special-file creation, so the
@@ -1781,7 +2260,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
             // exist at ingest time → inode_of returns None → sentinel
             // (0,0). The executor's TreeOp::Create reverse only uses
             // the path, so the sentinel is fine.
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             let inode = inode_of(arg).unwrap_or_else(|| InodeRef::new(0, 0));
             Some(CaptureEventKind::TreeOp(TreeOp::Create {
                 inode,
@@ -1798,7 +2277,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
             // never touch it. kind=Regular matches the typical
             // hardlink target (links to dirs are forbidden on
             // macOS unless via special privilege).
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             let inode = inode_of(arg).unwrap_or_else(|| InodeRef::new(0, 0));
             Some(CaptureEventKind::TreeOp(TreeOp::Create {
                 inode,
@@ -1813,7 +2292,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
             // that return EEXIST no longer fabricate Create events
             // for pre-existing parent directories. In-watch creates
             // are gated above; this classifies the out-of-watch path.
-            let path = PathBuf::from(arg);
+            let path = shit_proto::wire_path::decode(arg);
             let inode = inode_of(arg).unwrap_or_else(|| InodeRef::new(0, 0));
             Some(CaptureEventKind::TreeOp(TreeOp::Create {
                 inode,
@@ -1831,7 +2310,7 @@ fn classify_tree_op(syscall: &str, arg: &str) -> Option<CaptureEventKind> {
 /// already moved it; the planner handles missing inodes gracefully).
 fn inode_of(path: &str) -> Option<InodeRef> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(shit_proto::wire_path::decode(path)).ok()?;
     Some(InodeRef::new(meta.dev(), meta.ino()))
 }
 
@@ -1882,7 +2361,8 @@ fn build_xattrs_target(
 #[cfg(target_os = "macos")]
 fn read_all_user_xattrs(path: &str) -> BTreeMap<String, Vec<u8>> {
     use std::ffi::CString;
-    let Ok(c_path) = CString::new(path) else {
+    let path = shit_proto::wire_path::decode(path);
+    let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
         return BTreeMap::new();
     };
     // First call sizes the buffer. XATTR_NOFOLLOW so we operate on
@@ -1964,7 +2444,7 @@ fn read_all_user_xattrs(path: &str) -> BTreeMap<String, Vec<u8>> {
 
 #[cfg(target_os = "freebsd")]
 fn read_all_user_xattrs(path: &str) -> BTreeMap<String, Vec<u8>> {
-    crate::xattr::read_user_xattrs_at_path(std::path::Path::new(path))
+    crate::xattr::read_user_xattrs_at_path(&shit_proto::wire_path::decode(path))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
@@ -2088,6 +2568,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         }
     }
 
@@ -2124,10 +2605,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             handle_one(
                 stream,
-                index,
-                blob_store,
-                active,
-                Arc::new(LiveBaseline::new()),
+                Arc::new(ShimState::new(
+                    index,
+                    blob_store,
+                    active,
+                    Arc::new(LiveBaseline::new()),
+                )),
             )
             .await
             .unwrap();
@@ -2143,6 +2626,174 @@ mod tests {
         .await
         .unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_journals_queued_note_and_holds_the_next_command_key() {
+        use std::io::Write;
+
+        let (tmp, index, command) = keyed_fixture(false);
+        let pid = std::process::id();
+        let active = Arc::new(ActiveCommands::new());
+        active.insert(pid, command);
+        let state = Arc::new(ShimState::new(
+            Arc::clone(&index),
+            fresh_blob_store(tmp.path()),
+            active,
+            Arc::new(LiveBaseline::new()),
+        ));
+        let next = CommandId {
+            seq: command.seq + 1,
+            ..command
+        };
+        let sock = tmp.path().join("drain.sock");
+        let listener = UnixListener::bind(&sock).unwrap().into_std().unwrap();
+        let paths = [tmp.path().join("current"), tmp.path().join("next")];
+        for (key, path) in [command, next].into_iter().zip(&paths) {
+            let mut note = mkfifo_note(pid, path.to_str().unwrap());
+            note.command_key = Some(key_of(key));
+            StdUnixStream::connect(&sock)
+                .unwrap()
+                .write_all(&shit_proto::encode_shim_frame(&note).unwrap())
+                .unwrap();
+        }
+        let (done, _) = oneshot::channel();
+        let started = Instant::now();
+        let (timed_out, deferred) = drain_listener(
+            &listener,
+            &state,
+            &mut Connections::default(),
+            &DrainRequest {
+                deadline: started + Duration::from_secs(2),
+                session: command.session,
+                command_seq: Some(command.seq),
+                done,
+            },
+            started,
+        )
+        .await;
+        assert!(!timed_out && deferred.is_empty());
+        let current = kinds_of(&index, command);
+        assert!(
+            matches!(current.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path, .. })] if path == &paths[0]),
+            "{current:?}"
+        );
+
+        put_keyed_command(&index, next, pid, now_nanos(), None);
+        let (shim, _requests) = ShimDrain::new(state);
+        shim.pre_exec(next).await;
+        let later = kinds_of(&index, next);
+        assert!(
+            matches!(later.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path, .. })] if path == &paths[1]),
+            "{later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_a_read_frame_to_finish_slow_ingest() {
+        use std::io::Write;
+
+        let (tmp, index, command) = keyed_fixture(false);
+        let mut state = ShimState::new(
+            Arc::clone(&index),
+            fresh_blob_store(tmp.path()),
+            Arc::new(ActiveCommands::new()),
+            Arc::new(LiveBaseline::new()),
+        );
+        state.ingest_delay = DRAIN_TIMEOUT + Duration::from_millis(30);
+        let state = Arc::new(state);
+        let sock = tmp.path().join("slow.sock");
+        let listener = UnixListener::bind(&sock).unwrap().into_std().unwrap();
+        let path = tmp.path().join("slow");
+        let mut note = mkfifo_note(exited_pid(), path.to_str().unwrap());
+        note.command_key = Some(key_of(command));
+        StdUnixStream::connect(&sock)
+            .unwrap()
+            .write_all(&shit_proto::encode_shim_frame(&note).unwrap())
+            .unwrap();
+
+        let (done, _) = oneshot::channel();
+        let started = Instant::now();
+        let (timed_out, deferred) = drain_listener(
+            &listener,
+            &state,
+            &mut Connections::default(),
+            &DrainRequest {
+                deadline: started + DRAIN_TIMEOUT,
+                session: command.session,
+                command_seq: Some(command.seq),
+                done,
+            },
+            started,
+        )
+        .await;
+        assert!(started.elapsed() > DRAIN_TIMEOUT);
+        assert!(!timed_out && deferred.is_empty());
+        state.seal(command, crate::server::next_ts(), timed_out);
+        let kinds = kinds_of(&index, command);
+        assert!(
+            matches!(kinds.as_slice(), [CaptureEventKind::TreeOp(TreeOp::Create { path: created, .. })] if created == &path),
+            "{kinds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_leaves_a_partial_frame_to_be_acked_and_classified_late() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (tmp, index, command) = keyed_fixture(false);
+        let state = Arc::new(ShimState::new(
+            Arc::clone(&index),
+            fresh_blob_store(tmp.path()),
+            Arc::new(ActiveCommands::new()),
+            Arc::new(LiveBaseline::new()),
+        ));
+        let sock = tmp.path().join("partial.sock");
+        let listener = UnixListener::bind(&sock).unwrap().into_std().unwrap();
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let mut note = mkfifo_note(exited_pid(), tmp.path().join("late").to_str().unwrap());
+        note.command_key = Some(key_of(command));
+        let frame = shit_proto::encode_shim_frame(&note).unwrap();
+        client.write_all(&frame[..4]).await.unwrap();
+
+        let (done, _) = oneshot::channel();
+        let mut connections = Connections::default();
+        let started = Instant::now();
+        let (timed_out, deferred) = tokio::time::timeout(
+            Duration::from_secs(1),
+            drain_listener(
+                &listener,
+                &state,
+                &mut connections,
+                &DrainRequest {
+                    deadline: started + DRAIN_TIMEOUT,
+                    session: command.session,
+                    command_seq: Some(command.seq),
+                    done,
+                },
+                started,
+            ),
+        )
+        .await
+        .expect("an incomplete frame delayed the close");
+        assert!(!timed_out && deferred.is_empty());
+        assert_eq!(connections.reading.len(), 1);
+        state.seal(command, crate::server::next_ts(), timed_out);
+        client.write_all(&frame[4..]).await.unwrap();
+        let late = connections
+            .reading
+            .join_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        ingest_frame(late, state).await.unwrap();
+        let mut ack = Vec::new();
+        client.read_to_end(&mut ack).await.unwrap();
+        assert!(matches!(decode_frame(&ack).unwrap(), ShimAck::Allow));
+        let kinds = kinds_of(&index, command);
+        assert!(has_gap(&kinds), "{kinds:?}");
+        assert_eq!(kinds.len(), 1);
     }
 
     /// R8 (#251): the peer's uid is readable after the peer hung up, as a
@@ -2631,9 +3282,12 @@ mod tests {
         let live_baseline = Arc::new(LiveBaseline::new());
         let _accept = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_one(stream, index, blob_store, active, live_baseline)
-                .await
-                .unwrap();
+            handle_one(
+                stream,
+                Arc::new(ShimState::new(index, blob_store, active, live_baseline)),
+            )
+            .await
+            .unwrap();
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2655,6 +3309,7 @@ mod tests {
                 call_id: 0,
                 outcome: None,
                 command_key: None,
+                obs: None,
             };
             let frame = shit_proto::encode_shim_frame(&note).unwrap();
             s.write_all(&frame).unwrap();
@@ -2714,6 +3369,7 @@ mod tests {
             bytes: b"hello".to_vec(),
             xattr: None,
             flags: 0,
+            observed: None,
         };
         let reserved_ts = TimePoint::new(777, 42);
         ingest_pre_image(
@@ -2793,6 +3449,7 @@ mod tests {
                 bytes: Vec::new(),
                 xattr: None,
                 flags: 7,
+                observed: None,
             }),
             extra_pre_images: Vec::new(),
             failure: None,
@@ -2800,6 +3457,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let reserved_ts = TimePoint::new(778, 43);
 
@@ -2873,6 +3531,7 @@ mod tests {
             bytes: bytes.to_vec(),
             xattr: None,
             flags: 0,
+            observed: None,
         }
     }
 
@@ -2899,6 +3558,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         ingest_notification(
             &note,
@@ -2976,6 +3636,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let fifo = tmp.path().join("p");
         let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
@@ -3043,6 +3704,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let stat = pre_syscall_unlink_stat(&note);
         let (_t, index, blob_store, command) = ingest_fixture("rm link");
@@ -3083,6 +3745,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
             pre_stat: Some(shit_proto::ShimStat {
                 dev: 1,
                 inode: 2,
@@ -3127,6 +3790,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
             pre_stat: Some(shit_proto::ShimStat {
                 dev: 0x803,
                 inode: 77,
@@ -3164,6 +3828,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         let (_tmp, index, blob_store, command) = ingest_fixture("rm -rf d");
         ingest_notification(
@@ -3310,6 +3975,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         }
     }
 
@@ -3575,10 +4241,12 @@ mod tests {
             let theirs = UnixStream::from_std(theirs).unwrap();
             rt.spawn(handle_one(
                 theirs,
-                index,
-                blobs,
-                active,
-                Arc::new(LiveBaseline::new()),
+                Arc::new(ShimState::new(
+                    index,
+                    blobs,
+                    active,
+                    Arc::new(LiveBaseline::new()),
+                )),
             ))
         };
         let mut ours = ours;
@@ -3906,6 +4574,7 @@ mod tests {
             call_id: 0,
             outcome: None,
             command_key: None,
+            obs: None,
         };
         for (stat, want_mode) in [
             (

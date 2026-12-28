@@ -68,6 +68,8 @@ CRATE_NAME="hello_shit_$$"
 CRATE_DIR="${SHIT_SMOKE_TMP}/${CRATE_NAME}"
 CARGO_ROOT="${SHIT_SMOKE_TMP}/cargo-root"
 INSTALLED_BIN="${CARGO_ROOT}/bin/${CRATE_NAME}"
+# Keep Cargo's build-cache churn outside the watched source tree.
+export CARGO_TARGET_DIR="${SHIT_SMOKE_TMP}/cargo-target"
 
 mkdir -p "${CRATE_DIR}/src" "${CARGO_ROOT}/bin"
 
@@ -116,6 +118,14 @@ EOF
 # macOS sed: -i requires a backup-suffix arg. Empty string = no backup.
 sed -i '' 's/version = "0.1.0"/version = "0.2.0"/' "${CRATE_DIR}/Cargo.toml"
 
+# Prepare the v2 binary before recording the install. The hosted linker
+# rejects the ad-hoc-signed shim, so the traced install uses this cached build.
+smoke_log "pre-state: cargo build (v2) so linker runs without DYLD_INSERT"
+( cd "${CRATE_DIR}" && cargo build --release --quiet ) >"${SHIT_SMOKE_TMP}/cargo-build.log" 2>&1 || {
+    sed 's/^/    /' "${SHIT_SMOKE_TMP}/cargo-build.log" >&2
+    smoke_fail "pre-state cargo build (v2) failed"
+}
+
 smoke_start_shitd
 
 SESSION="$(python3 -c 'import uuid; print(uuid.uuid4())')"
@@ -133,33 +143,7 @@ smoke_log "PreExec seq=1 pid=${PID} cwd=${CRATE_DIR}"
     --cwd "${CRATE_DIR}" --shell bash --sock "${SHIT_HOOK_SOCK}"
 sleep 0.7
 
-# THE workload. cargo install --force overwrites v1 at INSTALLED_BIN.
-# The DYLD shim's rename interposer captures the OLD bytes as a
-# pre-image. shitd journals it. undo restores.
-#
-# macOS quirk: GHA macos-14's clang/ld is hardened-runtime with
-# library validation enabled. With DYLD_INSERT_LIBRARIES pointing
-# at our ad-hoc-signed shim, AMFI aborts the linker with SIGABRT
-# before cc gets to do anything ("error: linking with cc failed:
-# signal: 6 (SIGABRT)"). The dev-mac clang/ld has no hardened
-# runtime, so the issue is invisible locally.
-#
-# Workaround: cargo build the v2 binary FIRST, outside the DYLD
-# shim window. Then `cargo install --force` under shim picks up
-# the cached build artifact and just copies / renames it into
-# CARGO_ROOT/bin — the rename interposer fires on that overwrite
-# without the linker ever being invoked under shim.
-smoke_log "pre-shim cargo build (v2) so linker runs without DYLD_INSERT"
-set +e
-( cd "${CRATE_DIR}" && cargo build --release --quiet ) >"${SHIT_SMOKE_TMP}/cargo-build.log" 2>&1
-BUILD_RC=$?
-set -e
-if [ "${BUILD_RC}" -ne 0 ]; then
-    smoke_log "cargo build (v2) log:"
-    sed 's/^/    /' "${SHIT_SMOKE_TMP}/cargo-build.log" >&2
-    smoke_fail "pre-shim cargo build (v2) exited rc=${BUILD_RC}"
-fi
-
+# The rename interposer saves the v1 binary during the recorded install.
 smoke_log "DYLD_INSERT_LIBRARIES=${SHIM_LIB} cargo install --force (v2) into ${CARGO_ROOT}"
 # `set +e` so a non-zero cargo exit doesn't kill the script before
 # we dump the log.
@@ -226,6 +210,12 @@ POST_SHA="$(sha256_of "${INSTALLED_BIN}")"
 
 "${SHIT_BIN}" hook-send session-close --session "${SESSION}" --sock "${SHIT_HOOK_SOCK}"
 
+if [ "${SHIT_REQUIRE_OUTCOME_A:-}" = "1" ] &&
+    { [ "${UNDO_RC}" -ne 0 ] ||
+        ! grep -Eq '^[[:space:]]*undo report: .* refused=0 failed=0 conflicts=0([[:space:]]|$)' "${SHIT_SMOKE_TMP}/undo.log"; }; then
+    smoke_fail "SHIT_REQUIRE_OUTCOME_A=1: cargo install --force undo must exit 0 with no refusals, failures or conflicts"
+fi
+
 # Outcome A — full undo (v1 restored byte-identical).
 if [ "${POST_SHA}" = "${V1_SHA}" ] && [ "${POST_OUTPUT}" = "hello shit v1" ]; then
     smoke_log "OUTCOME A — full undo (binary restored to v1 byte-identical, output='${POST_OUTPUT}', shim hits=${SHIM_HITS})"
@@ -233,7 +223,11 @@ if [ "${POST_SHA}" = "${V1_SHA}" ] && [ "${POST_OUTPUT}" = "hello shit v1" ]; th
     exit 0
 fi
 
-# Outcome B — loud refusal acceptable.
+if [ "${SHIT_REQUIRE_OUTCOME_A:-}" = "1" ]; then
+    smoke_fail "SHIT_REQUIRE_OUTCOME_A=1: cargo install --force did not restore the v1 binary"
+fi
+
+# Outcome B — loud refusal acceptable outside strict verification.
 if [ "${UNDO_RC}" -ne 0 ] && grep -qE "out-of-scope|outside|refus|cargo-root|${CRATE_NAME}" "${SHIT_SMOKE_TMP}/undo.log"; then
     smoke_log "OUTCOME B — loud refusal (undo non-zero, log named the out-of-scope path)"
     smoke_log "PASS: cargo-install-force-undo-macos (Outcome B)"
