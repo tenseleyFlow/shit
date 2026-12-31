@@ -1,0 +1,10 @@
+<plist version="1.0"><dict>
+<key>Label</key><string>local.m7.once</string>
+<key>RunAtLoad</key><true/>
+<key>ProgramArguments</key><array>
+<string>/bin/sh</string><string>-c</string>
+<string>/usr/bin/id -u &amp;&amp; exec /usr/bin/tmutil localsnapshot</string>
+</array>
+<key>StandardOutPath</key><string>/var/root/m7-once.out</string>
+<key>StandardErrorPath</key><string>/var/root/m7-once.err</string>
+</dict></plist>
